@@ -514,7 +514,8 @@ public:
       Component* comp = it->component;
       const Rect to = it->to;
       const Rect now_ = Rect(lerp(it->from.x, it->to.x, f), lerp(it->from.y, it->to.y, f),
-                             lerp(it->from.w, it->to.w, f), lerp(it->from.h, it->to.h, f));
+                             (std::max)(0.0f, lerp(it->from.w, it->to.w, f)),
+                             (std::max)(0.0f, lerp(it->from.h, it->to.h, f)));
 
       if (finished) {
         // Snapped to the exact target, not to whatever the interpolation
@@ -703,6 +704,10 @@ public:
    */
   bool tick(double now) {
     bool moved = false;
+    // A setter or onFinished may delete this: a panel's fade and slide land in
+    // the same tick, and the first to say so takes the panel, animator and
+    // all, away. Nothing here is read after that.
+    const std::weak_ptr<char> alive = lifetime_.token;
     std::vector<int> finished;
 
     // A setter is user code and may start or cancel animations -- the class
@@ -743,17 +748,21 @@ public:
         // keeps a re-entrant setter from dangling this entry.
         animations_.erase(it);
         if (setter) setter(to);
+        if (alive.expired()) return true;
         finished.push_back(id);
       } else if (setter) {
         setter(value); // may mutate animations_; `it` is not used afterwards
+        if (alive.expired()) return true;
       }
       moved = true;
     }
 
     // AFTER the loop, so a callback that starts another animation cannot edit
     // the vector being walked.
-    if (onFinished)
-      for (int fid : finished) onFinished(fid);
+    for (int fid : finished) {
+      if (onFinished) onFinished(fid);
+      if (alive.expired()) return true;
+    }
     return moved;
   }
 
@@ -761,6 +770,14 @@ public:
   static double ease(double t, Easing easing) { return easeCurve(t, easing); }
 
 private:
+  /** Expires with the animator. A copy gets one of its own. */
+  struct Lifetime {
+    std::shared_ptr<char> token = std::make_shared<char>('\0');
+    Lifetime() = default;
+    Lifetime(const Lifetime&) {}
+    Lifetime& operator=(const Lifetime&) { return *this; }
+  };
+
   /** One value in flight, known by the id animate() returned. `start` already
    *  includes the delay. The shape is the spring if hasSpring, else the curve
    *  if hasCurve, else `easing`. */
@@ -777,6 +794,7 @@ private:
   };
 
   std::vector<Running> animations_;
+  Lifetime lifetime_;
   int nextId_ = 0;
 };
 

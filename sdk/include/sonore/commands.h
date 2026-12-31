@@ -123,7 +123,7 @@ struct Shortcut {
     return typed == character && shift == key.shiftDown;
   }
 
-  /** "Ctrl+Shift+S". For a menu item, a tooltip, or a mapping editor -- a
+  /** "Ctrl+Shift+S", in UTF-8. For a menu item, a tooltip, or a mapping editor -- a
    *  shortcut nobody can see is one nobody uses. */
   std::string describe() const {
     std::string out;
@@ -157,9 +157,31 @@ struct Shortcut {
       // even though the key itself is lowercase.
       const uint32_t shown =
           (character >= 'a' && character <= 'z') ? character - 'a' + 'A' : character;
-      out += (char) (shown < 128 ? shown : '?');
+      if (shown == ' ') out += "Space"; // nothing to see otherwise
+      else appendUtf8(out, shown);
     }
     return out;
+  }
+
+private:
+  static void appendUtf8(std::string& out, uint32_t c) {
+    if (c < 0x80) {
+      out += (char) c;
+    } else if (c < 0x800) {
+      out += (char) (0xC0 | (c >> 6));
+      out += (char) (0x80 | (c & 0x3F));
+    } else if ((c >= 0xD800 && c < 0xE000) || c > 0x10FFFF) {
+      out += '?'; // no character at all
+    } else if (c < 0x10000) {
+      out += (char) (0xE0 | (c >> 12));
+      out += (char) (0x80 | ((c >> 6) & 0x3F));
+      out += (char) (0x80 | (c & 0x3F));
+    } else {
+      out += (char) (0xF0 | (c >> 18));
+      out += (char) (0x80 | ((c >> 12) & 0x3F));
+      out += (char) (0x80 | ((c >> 6) & 0x3F));
+      out += (char) (0x80 | (c & 0x3F));
+    }
   }
 };
 
@@ -272,7 +294,9 @@ public:
   bool invoke(int id) {
     const Entry* entry = find(id);
     if (!entry || !entry->enabled) return false;
-    if (onInvoke) onInvoke(id);
+    // A copy: a "close" command may destroy this, and the function with it.
+    const std::function<void(int)> handler = onInvoke;
+    if (handler) handler(id);
     return true;
   }
 
@@ -291,7 +315,8 @@ public:
         // does nothing is indistinguishable from a broken keyboard; an
         // unconsumed one falls through to whatever else wanted it.
         if (!entry.enabled) return false;
-        if (onInvoke) onInvoke(entry.info.id);
+        const std::function<void(int)> handler = onInvoke; // as invoke()
+        if (handler) handler(entry.info.id);
         return true;
       }
     }
@@ -379,12 +404,16 @@ public:
    *
    * Only the mappings. The COMMANDS are the plugin's own and are registered in
    * code every time it loads -- writing them out would let a stale settings
-   * file resurrect a command a later version removed.
+   * file resurrect a command a later version removed. Their ids are listed,
+   * and used for one thing: loadMappings() can tell a command the user left
+   * without a key from one that did not exist yet.
    */
   std::string saveMappings() const {
     JsonValue root = JsonValue::object();
     JsonValue list = JsonValue::array();
+    JsonValue known = JsonValue::array();
     for (const Entry& entry : entries_) {
+      known.append(JsonValue((double) entry.info.id));
       for (const Shortcut& s : entry.shortcuts) {
         JsonValue item = JsonValue::object();
         item.set("command", JsonValue((double) entry.info.id));
@@ -397,6 +426,7 @@ public:
       }
     }
     root.set("shortcuts", std::move(list));
+    root.set("commands", std::move(known));
     return root.toString();
   }
 
@@ -406,6 +436,14 @@ public:
    * A mapping naming a command that no longer exists is SKIPPED rather than
    * failing the load: a plugin that removed a command should not refuse a
    * settings file over it, which would lose every other binding the user set.
+   *
+   * A command the file has never heard of, added since it was written, gets
+   * its default shortcuts where the user has not given the key to something
+   * else. A file from before the ids were listed cannot say which those are,
+   * and leaves every command it does not name without a key.
+   *
+   * Register every command BEFORE this: one registered later has its saved
+   * shortcuts skipped as unknown, and gets its defaults.
    */
   bool loadMappings(const std::string& text) {
     std::string error;
@@ -427,6 +465,16 @@ public:
       s.ctrl = item["ctrl"].asBool(false);
       s.alt = item["alt"].asBool(false);
       if (s.isValid()) addShortcut(id, s);
+    }
+    const JsonValue& known = root["commands"];
+    if (!known.isArray()) return true;
+    std::vector<int> ids;
+    for (size_t i = 0; i < known.size(); ++i) ids.push_back(known.at(i).asInt(0));
+    for (const Entry& entry : entries_) {
+      const int id = entry.info.id;
+      if (std::find(ids.begin(), ids.end(), id) != ids.end()) continue;
+      const std::vector<Shortcut> defaults = entry.defaults;
+      for (const Shortcut& s : defaults) applyDefault(id, s);
     }
     return true;
   }

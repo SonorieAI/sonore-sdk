@@ -11,6 +11,8 @@
 // every Tube Screamer analysis names (Yeh's thesis treats the op-amp as
 // ideal, which is what circuit.h's nullor is; the chip never rails in this
 // stage). The netlist below is that public schematic, solved whole at 4x.
+// In a 44.1 kHz session the oversampler takes 0.9 dB off at 18 kHz and 3.6 at
+// 20 (see OversamplerT).
 //
 // The TONE stage is deliberately STRUCTURAL, and says so: a single-knob
 // crossfade hinged at the same 723 Hz voicing. The tone control's real
@@ -38,9 +40,10 @@ namespace sonore {
  * One channel, per sample, a full-scale sample being one volt at the input.
  * Call setSampleRate() in prepare() and report latencySamples() to the
  * host. Drive, tone and level are 0..1. The setters and process() run on the
- * audio thread. The level glides; the drive moves a resistor. The same drive
- * again costs nothing; a new one re-factorises the circuit's matrix on the
- * next sample, so set it once a block, not per sample.
+ * audio thread. All three glide once audio runs: tone and level over 10 ms, the
+ * drive, which is a resistor in the circuit, in about a tenth of a second, with
+ * the matrix re-factorised every 16 samples meanwhile. The same drive again
+ * costs nothing.
  */
 class TubeScreamer {
 public:
@@ -52,14 +55,18 @@ public:
    *  factor() times it. Ends with reset(), so the circuit starts settled.
    *  Nothing is allocated. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     os_.shaper().ckt.setSampleRate((double) sr_ * (double) factor());
     tone_.setSampleRate(sr_);
     tone_.setCutoff(723.0f);
+    toneGlide_.setSampleRate(sr_);
     levelGlide_.setSampleRate(sr_);
+    share_ = potdetail::moveShare(sr_);
     reset();
   }
-  /** The drive pot, 0..1: 51k .. 551k of feedback resistance. */
+  /** The drive pot, 0..1: 51k .. 551k of feedback resistance. Turned while
+   *  audio runs it moves as the fuzz's pot does (fuzz.h): in one sample 0 -> 1
+   *  stepped a low note 13 times its largest natural step. */
   void setDrive(float amount) {
     // The same value is no change, as FuzzFace's knobs are. Every call moved
     // the resistor, so a drive set every sample to the value it already had
@@ -68,22 +75,30 @@ public:
     const float d = clampf(amount, 0.0f, 1.0f);
     if (d == drive_) return;
     drive_ = d;
-    applyDrive();
+    const bool running = levelGlide_.running; // process() has run since the last reset()
+    if (!drivePot_.moving()) untilMove_ = 0;
+    drivePot_.set((double) d, running);
+    if (!running) applyDrive();
   }
-  /** One knob, dark to bright, hinged at the stage's own 723 Hz. */
-  void setTone(float t) { toneAmt_ = clampf(t, 0.0f, 1.0f); }
+  /** One knob, dark to bright, hinged at the stage's own 723 Hz. Glides once
+   *  audio runs, as the level does: a low note clipped is mostly what this
+   *  weighs, and 0 -> 1 in one sample stepped it 14 times its natural bend. */
+  void setTone(float t) { toneGlide_.set(clampf(t, 0.0f, 1.0f)); }
   /** The volume pot, 0..1. Glides once audio runs (see Glide): in one
    *  sample 0.1 -> 1 stepped the output 17 times its largest natural step. */
   void setLevel(float level) {
     level_ = clampf(level, 0.0f, 1.0f);
     levelGlide_.set(level_);
   }
-  /** Silence: clears the oversampler and the tone filter, solves the
-   *  circuit's resting state against a silent input, and lands the level on
-   *  its setting. */
+  /** Silence: clears the oversampler and the tone filter, lands the drive, the
+   *  tone and the level on their settings, and solves the circuit's resting
+   *  state against a silent input. */
   void reset() {
+    drivePot_.land();
+    applyDrive();
     os_.reset();
     tone_.reset();
+    toneGlide_.snap();
     levelGlide_.snap();
   }
   /** The oversampling the circuit runs at: 4x. */
@@ -95,9 +110,14 @@ public:
   /** One sample (1.0 is one volt at the input) through the clipping stage,
    *  the tone control and the level. No allocation; the audio thread. */
   inline float process(float x) {
+    if (drivePot_.moving() && --untilMove_ <= 0) {
+      drivePot_.move(share_);
+      applyDrive();
+      untilMove_ = potdetail::kMoveEvery;
+    }
     const float y = os_.process(x);
     const float lp = tone_.lp(y);
-    return levelGlide_.next() * (lp + toneAmt_ * (y - lp));
+    return levelGlide_.next() * (lp + toneGlide_.next() * (y - lp));
   }
 
 private:
@@ -147,14 +167,17 @@ private:
     applyDrive(); // not setDrive(drive_): the same value, so it would skip
   }
 
-  /** The drive pot's resistance into the netlist. */
-  void applyDrive() { os_.shaper().ckt.setResistor(rDrive_, 1.0 + (double) drive_ * 500e3); }
+  /** The drive pot's resistance into the netlist, as far as it has come. */
+  void applyDrive() { os_.shaper().ckt.setResistor(rDrive_, 1.0 + drivePot_.wiper * 500e3); }
 
   Oversampled<Core, 2> os_;
   OnePole tone_;
   int rDrive_ = -1;
-  float sr_ = 48000.0f, drive_ = 0.5f, toneAmt_ = 0.5f, level_ = 0.5f;
-  Glide levelGlide_{0.5f, 0.5f};
+  float sr_ = 48000.0f, drive_ = 0.5f, level_ = 0.5f;
+  potdetail::TurnedPot drivePot_{0.5};
+  double share_ = potdetail::moveShare(48000.0f);
+  int untilMove_ = 0;
+  Glide toneGlide_{0.5f, 0.5f}, levelGlide_{0.5f, 0.5f};
 };
 
 } // namespace sonore

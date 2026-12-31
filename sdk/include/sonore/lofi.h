@@ -82,10 +82,10 @@ public:
   /** The host's rate in Hz; one of 1 or less, or NaN, is taken as 48000.
    *  The hold rate is kept -- 48 kHz until setRate() says otherwise, which
    *  at a 96 kHz host already holds every second sample. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setRate(rateHz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setRate(rateHz_); }
   /** The rate to hold at. At or above the host's rate this is transparent. */
   void setRate(float hz) {
-    rateHz_ = hz < 1.0f ? 1.0f : hz;
+    rateHz_ = hz > 1.0f ? hz : 1.0f; // and a NaN to 1: in the phase it held one sample for ever
     inc_ = rateHz_ / sr_;
     if (inc_ > 1.0f) inc_ = 1.0f;
   }
@@ -135,7 +135,8 @@ public:
   }
 
   /** The input gain, linear (1, the default, is unity); a negative one
-   *  becomes 0. Above 1 the signal starts to fold. */
+   *  becomes 0. Above 1 the signal starts to fold. Applies on the next
+   *  sample, unsmoothed: a knob goes through a Smooth. */
   void setDrive(float gain) { drive_ = gain < 0.0f ? 0.0f : gain; }
   /** Added to the driven input before the fold, in the same full-scale units;
    *  0, the default, is a symmetric fold. Silence comes out as fold(bias), so
@@ -166,6 +167,10 @@ private:
  * number the plugin must report. The IIR flavour has none, at the cost of
  * phase linearity -- OversampledIir<> for when a parallel path does not need
  * to null.
+ *
+ * The default 33-tap filter takes 0.9 dB off at 18 kHz and 3.6 at 20 in a
+ * 44.1 kHz session; HalfBandFilter<65> as `Filter` takes 0.0 and 0.9 (see
+ * OversamplerT).
  */
 template <typename Shaper, int Stages = 2, typename Filter = HalfBandFilter<33>>
 class Oversampled {

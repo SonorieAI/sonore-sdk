@@ -47,10 +47,22 @@
 //
 // Either way the three renderer callbacks arrive on ONE thread, in order:
 // newOpenGLContextCreated once, renderOpenGL per frame, openGLContextClosing
-// once -- and the closing call always happens while the surface still exists,
-// including when the HOST destroys the editor window under us (the surface
-// hears its own destruction and shuts the renderer down inside it). After
-// closing returns there are no more GL calls on that context, ever.
+// once -- and the closing call happens while the surface still exists,
+// including when the editor window is closed with the context still attached
+// (the window says so before it goes, and the renderer is shut down inside
+// that). After closing returns there are no more GL calls on that context,
+// ever.
+//
+// One case is out of reach: on X11 a HOST that destroys its own window before
+// it closes the editor takes the surface with it, and X tells nobody until
+// afterwards. The render thread then makes the closing call without a surface;
+// with the render thread off it may not come at all, and the GL objects go
+// with the context.
+//
+// The message thread waits for the render thread in all of these, and in
+// detach(). A callback that waits for the message thread in turn -- a
+// MessageManagerLock, callFunctionOnMessageThread() -- hangs both, and a flag
+// the editor's destructor raises comes too late: the window closes before it.
 //
 // ── Ownership ───────────────────────────────────────────────────────────────
 //
@@ -62,12 +74,14 @@
 // objects die with the context anyway. Release them in openGLContextClosing.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
 #include <thread>
 
+#include "backing.h"
 #include "bitmap.h"
 #include "graphics.h"
 #include "maths3d.h"
@@ -315,33 +329,27 @@ struct SavedDrawState {
 
 /** Whether every pixel of a premultiplied image is fully transparent -- an
  *  image there is no point compositing at all. */
-inline bool isFullyTransparent(const Bitmap& b) {
-  const uint8_t* p = b.data();
-  for (size_t i = 3, n = b.sizeInBytes(); i < n; i += 4)
-    if (p[i] != 0) return false;
-  return true;
-}
-
 } // namespace gldetail
 
 /**
  * A GL context attached to a component in a native editor.
  *
  * Configure it (renderer, pixel format, version, threading), then attachTo the
- * component and the native window it is shown in -- the editor's own handle,
- * NativeWindow::handle() or NativeEditor::handle(). detach() before the
+ * component and the native window it is shown in: in a plugin's editor
+ * AudioProcessorEditor::nativeWindow(), from its editorTick(); in a window of
+ * your own that window's handle(). detach() before the
  * component goes away; the destructor detaches too, which covers a context
  * held as a member of the component it draws.
  *
  * On X11 there is no clock the surface can own: call tick() from the editor's
- * own tick, as the native editor's peer does for itself. Windows and macOS
- * tick the surface from a timer of its own.
+ * own editorTick(). Windows and macOS tick the surface from a timer of its
+ * own, and one more there does no harm.
  */
 class OpenGLContext {
 public:
   /** Unattached, with no renderer: the default pixel format, the
    *  compatibility profile, no multisampling, a render thread, vsync. */
-  OpenGLContext() {}
+  OpenGLContext() { attached(); } // the list first, so that it outlives this
   /** Not copyable: a context is one surface and one thread. */
   OpenGLContext(const OpenGLContext&) = delete;
   /** Not copyable. */
@@ -373,15 +381,41 @@ public:
    * Share textures, buffers and programs with another context: a raw HGLRC,
    * NSOpenGLContext* or GLXContext. Two editors of one plugin drawing the same
    * waveform texture want this; it must be set before attachTo, and the other
-   * context must outlive this one.
+   * context must outlive this one. On Windows it must also not be current on
+   * another thread while this attaches, or the driver may refuse; for one of
+   * these, setSharedContext sees to that.
    */
   void setNativeSharedContext(void* nativeContextToShareWith) {
     request_.shareWith = nativeContextToShareWith;
+    request_.withShareReleased = nullptr;
+    sharing_ = nativeContextToShareWith != nullptr;
   }
   /** The same, from another of these. It must already be attached. */
   void setSharedContext(const OpenGLContext* other) {
     request_.shareWith = other ? other->rawContext() : nullptr;
+    request_.withShareReleased = nullptr;
+    sharing_ = other != nullptr;
+    if (!other) return;
+    // On its own thread, between two of its frames. Const in the signature from
+    // when this only read it, and callers hold it so.
+    OpenGLContext* const sharer = const_cast<OpenGLContext*>(other);
+    sharer->sharing_ = true;
+    request_.withShareReleased = [sharer](const std::function<void()>& work) {
+      const bool ran = sharer->executeOnGLThread(
+          [&work](OpenGLContext& c) {
+            c.surface_->makeInactive();
+            work();
+            c.surface_->makeActive();
+          },
+          true);
+      if (!ran) work();
+    };
   }
+
+  /** Another context has this one's textures, or this one has another's. What
+   *  one makes, the other sees once the driver has it: OpenGLTexture sees to
+   *  that when it loads. After drawing into a shared framebuffer, glFinish(). */
+  bool isSharingObjects() const { return sharing_; }
 
   /** Whether the component's own paint() and children are drawn over the GL
    *  picture. On by default. */
@@ -492,6 +526,9 @@ public:
       functions_ = OpenGLFunctions();
       return false;
     }
+    nativeParent_ = nativeParent;
+    attached().push_back(this);
+    detail::addDetachHook(&OpenGLContext::windowClosing);
     followComponent();
     if (threaded_) startRenderThread();
     triggerRepaint();
@@ -500,8 +537,8 @@ public:
 
   /**
    * Stop rendering, let the renderer release its GL objects, and destroy the
-   * surface. Message thread. Safe to call twice, and safe after the host has
-   * already destroyed the window -- that case was handled when it happened.
+   * surface. Message thread. Safe to call twice, and safe after the window
+   * has closed -- that case was handled when it happened.
    * Never from the GL thread itself: it would wait for its own exit.
    */
   void detach() {
@@ -509,25 +546,15 @@ public:
       component_ = nullptr;
       return;
     }
-    {
-      // Not from the GL thread: it would wait for its own exit. The id is
-      // read under the lock the GL thread wrote it under; and renderThread_,
-      // the message thread's, is not read here at all, since this may be
-      // the GL thread asking.
-      std::lock_guard<std::mutex> lock(threadLock_);
-      if (glThreadId_ == std::this_thread::get_id()) return;
-    }
+    if (onRenderThread()) return; // it would wait for its own exit
+    attached().erase(std::remove(attached().begin(), attached().end(), this), attached().end());
     shutdownGL();
     surface_->destroy();
     surface_.reset();
     component_ = nullptr;
     surfaceGone_ = false;
     functions_ = OpenGLFunctions();
-    std::lock_guard<std::mutex> lock(imageLock_);
-    pendingImage_ = Bitmap();
-    imagePending_ = false;
-    staging_ = Bitmap();
-    lastPainted_ = Bitmap();
+    painted_.clear();
     uploadImage_ = Bitmap();
   }
 
@@ -559,7 +586,7 @@ public:
    * starts one. False otherwise -- a context is current on one thread at most.
    */
   bool makeActive() {
-    if (!surface_ || !surface_->isAlive() || !surface_->makeActive()) return false;
+    if (!surface_ || surfaceGone_ || !surface_->isAlive() || !surface_->makeActive()) return false;
     gldetail::currentContextSlot() = this;
     return true;
   }
@@ -625,7 +652,7 @@ public:
    * shut down before it ran.
    */
   bool executeOnGLThread(std::function<void(OpenGLContext&)> work, bool blockUntilFinished) {
-    if (!work || !surface_ || !surface_->isAlive()) return false;
+    if (!work || !surface_ || surfaceGone_ || !surface_->isAlive()) return false;
     if (isActive()) {
       work(*this);
       return true;
@@ -758,65 +785,67 @@ private:
     bool done = false;
   };
 
-  // ── Following the component ──────────────────────────────────────────────
+  // ── The window closing ───────────────────────────────────────────────────
 
-  static int roundToInt(float v) { return (int) std::floor(v + 0.5f); }
+  /** Every context with a surface, in the order they were attached. Message
+   *  thread. */
+  static std::vector<OpenGLContext*>& attached() {
+    static std::vector<OpenGLContext*> all;
+    return all;
+  }
+
+  /** The detach hook. A window destroys its children with it, and on X11 the
+   *  surface hears of that only afterwards, with the render thread in the
+   *  middle of a frame: the contexts in it are shut down before it goes. */
+  static void windowClosing(void* window) {
+    const std::vector<OpenGLContext*> all = attached();
+    const auto stillThere = [](OpenGLContext* c) {
+      return std::find(attached().begin(), attached().end(), c) != attached().end();
+    };
+    // The newest first: one that shares another's objects goes before it.
+    for (size_t i = all.size(); i-- > 0;) {
+      OpenGLContext* const c = all[i];
+      // A renderer's closing call may detach or delete another of them.
+      if (!stillThere(c) || c->nativeParent_ != window || c->onRenderThread()) continue;
+      c->surfaceDestroyed();
+      if (stillThere(c)) c->surface_->destroy();
+    }
+  }
+
+  /** The id is read under the lock the GL thread wrote it under; and
+   *  renderThread_, the message thread's, is not read here at all, since this
+   *  may be the GL thread asking. */
+  bool onRenderThread() {
+    std::lock_guard<std::mutex> lock(threadLock_);
+    return glThreadId_ == std::this_thread::get_id();
+  }
+
+  // ── Following the component ──────────────────────────────────────────────
 
   void followComponent() {
     if (!component_ || !surface_) return;
-    Component* root = component_->root();
-    const float s = surface_->scaleFor(*root);
-    const Point origin = component_->localToRoot({0.0f, 0.0f});
-    const Rect r(origin.x, origin.y, component_->bounds().w, component_->bounds().h);
-    // The visible part: the component's rectangle cut down by every ancestor,
-    // since a component scrolled half out of a viewport is drawn clipped by
-    // the software painter and the GL surface must agree.
-    Rect visible = r;
-    for (Component* p = component_->parent(); p != nullptr; p = p->parent()) {
-      const Point o = p->localToRoot({0.0f, 0.0f});
-      visible = visible.intersection(Rect(o.x, o.y, p->bounds().w, p->bounds().h));
-    }
-    const bool showing = component_->isShowing() && !r.isEmpty() && !visible.isEmpty();
-
-    // Edges rounded, not origin-and-size: a component at 10.4 with width 20.4
-    // ends at 30.8, and rounding the width separately would leave the surface
-    // a pixel short of where the software painter stopped.
-    const int left = roundToInt(r.x * s), top = roundToInt(r.y * s);
-    const int deviceW = roundToInt(r.right() * s) - left;
-    const int deviceH = roundToInt(r.bottom() * s) - top;
-
-    gldetail::SurfaceBounds b;
+    const float s = surface_->scaleFor(*component_->root());
 #if defined(__APPLE__)
-    // Points: AppKit positions subviews in the same units the tree is in.
-    b.x = roundToInt(r.x);
-    b.y = roundToInt(r.y);
-    b.w = roundToInt(r.right()) - b.x;
-    b.h = roundToInt(r.bottom()) - b.y;
+    const bool inPoints = true; // as AppKit positions subviews
 #else
-    b.x = left;
-    b.y = top;
-    b.w = deviceW;
-    b.h = deviceH;
-    if (showing && (visible.x != r.x || visible.y != r.y || visible.w != r.w || visible.h != r.h)) {
-      b.clipped = true;
-      const int cl = roundToInt(visible.x * s) - left, ct = roundToInt(visible.y * s) - top;
-      b.clip = PixelRect(cl, ct, roundToInt(visible.right() * s) - left - cl,
-                         roundToInt(visible.bottom() * s) - top - ct);
-    }
+    const bool inPoints = false;
 #endif
-    b.visible = showing;
-    surface_->setBounds(b);
-
-    const bool changed = deviceW != deviceWidth_ || deviceH != deviceHeight_ ||
+    const surfacedetail::Placement p = surfacedetail::placementOf(*component_, s, inPoints);
+    surface_->setBounds(p.bounds);
+#if defined(__APPLE__)
+    if (s != scale_) surface_->scaleChanged();
+#endif
+    const bool showing = p.bounds.visible;
+    const bool changed = p.deviceWidth != deviceWidth_ || p.deviceHeight != deviceHeight_ ||
                          showing != visible_ || s != scale_;
     scale_ = s;
-    logicalWidth_ = r.w;
-    logicalHeight_ = r.h;
-    deviceWidth_ = deviceW;
-    deviceHeight_ = deviceH;
+    logicalWidth_ = p.logicalWidth;
+    logicalHeight_ = p.logicalHeight;
+    deviceWidth_ = p.deviceWidth;
+    deviceHeight_ = p.deviceHeight;
     visible_ = showing;
     if (changed) {
-      lastComponentPaint_ = std::chrono::steady_clock::time_point();
+      painted_.paintSoon();
       triggerRepaint();
     }
   }
@@ -825,46 +854,12 @@ private:
 
   void paintComponentImageIfDue() {
     if (!componentPainting_ || !component_ || !visible_) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - lastComponentPaint_ < std::chrono::milliseconds(30)) return;
-    lastComponentPaint_ = now;
-    const int w = deviceWidth_, h = deviceHeight_;
-    if (w <= 0 || h <= 0) return;
-    if (staging_.width() != w || staging_.height() != h)
-      staging_.resize(w, h);
-    else
-      std::memset(staging_.data(), 0, staging_.sizeInBytes());
-    {
-      Graphics g(staging_);
-      g.addTransform(Transform::scaling(scale_, scale_));
-      component_->paintTree(g);
-    }
-    if (staging_.width() == lastPainted_.width() && staging_.height() == lastPainted_.height() &&
-        std::memcmp(staging_.data(), lastPainted_.data(), staging_.sizeInBytes()) == 0)
-      return;
-    std::swap(staging_, lastPainted_);
-    {
-      std::lock_guard<std::mutex> lock(imageLock_);
-      pendingImage_ = lastPainted_;
-      pendingImageEmpty_ = gldetail::isFullyTransparent(lastPainted_);
-      imagePending_ = true;
-    }
-    triggerRepaint();
+    if (painted_.paintIfDue(*component_, deviceWidth_, deviceHeight_, scale_)) triggerRepaint();
   }
 
   /** GL thread: the newest painted image, into the component texture. */
   void uploadPendingComponentImage() {
-    bool fresh = false;
-    {
-      std::lock_guard<std::mutex> lock(imageLock_);
-      if (imagePending_) {
-        std::swap(uploadImage_, pendingImage_);
-        componentImageEmpty_ = pendingImageEmpty_;
-        imagePending_ = false;
-        fresh = true;
-      }
-    }
-    if (!fresh || uploadImage_.isEmpty()) return;
+    if (!painted_.take(uploadImage_, componentImageEmpty_) || uploadImage_.isEmpty()) return;
     const OpenGLFunctions& gl = functions_;
     GLint previous = 0;
     gl.glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
@@ -926,6 +921,7 @@ private:
     }
     gl.glViewport(0, 0, w, h);
     if (OpenGLRenderer* r = renderer_) r->renderOpenGL();
+    if (!isAttached()) return; // on the message thread it may have closed the window
     if (componentPainting_) {
       // Into the WINDOW, whatever the renderer left bound: a renderer that
       // forgot to unbind its framebuffer must not take the overlay with it.
@@ -938,7 +934,7 @@ private:
   }
 
   void renderOnMessageThread() {
-    if (!surface_ || !surface_->isAlive() || inMessageThreadFrame_) return;
+    if (!surface_ || surfaceGone_ || !surface_->isAlive() || inMessageThreadFrame_) return;
     repaintRequested_ = false;
     inMessageThreadFrame_ = true;
     const gldetail::SavedCurrent saved = gldetail::saveCurrentGLContext();
@@ -1024,7 +1020,10 @@ private:
     surface_->unlockFrame();
     if (active) {
       gldetail::currentContextSlot() = this;
-      contextCreated();
+      {
+        const gldetail::ThreadPass pass;
+        contextCreated();
+      }
       auto lastFrame = std::chrono::steady_clock::now() - std::chrono::seconds(1);
       const auto minimumPeriod = std::chrono::milliseconds(4);
       for (;;) {
@@ -1042,6 +1041,7 @@ private:
           }
           if (stopRequested_) break;
         }
+        const gldetail::ThreadPass pass;
         runQueuedWork();
         const bool frame = repaintRequested_.exchange(false) || continuous_;
         if (frame) {
@@ -1051,18 +1051,21 @@ private:
           surface_->unlockFrame();
         }
       }
+      const gldetail::ThreadPass pass;
       runQueuedWork();
       contextClosing();
       surface_->makeInactive();
       gldetail::currentContextSlot() = nullptr;
     }
+    // Anything still queued will never run; its waiters are told so. Destroyed
+    // once the lock is released: what it captured may ask for this context.
+    std::deque<std::shared_ptr<WorkItem>> dropped;
     {
       std::lock_guard<std::mutex> lock(threadLock_);
       threadRunning_ = false;
       // No GL thread now: an id a later thread may be given is not this one.
       glThreadId_ = std::thread::id();
-      // Anything still queued will never run; its waiters are told so.
-      workQueue_.clear();
+      dropped.swap(workQueue_);
     }
     workDone_.notify_all();
   }
@@ -1097,6 +1100,7 @@ private:
 
   // Configuration
   gldetail::SurfaceRequest request_;
+  std::atomic<bool> sharing_{false}; // set by the message thread, read by the GL one
   std::atomic<OpenGLRenderer*> renderer_{nullptr};
   std::atomic<bool> componentPainting_{true};
   std::atomic<bool> continuous_{false};
@@ -1111,6 +1115,7 @@ private:
 
   // The surface and what it is attached to
   std::unique_ptr<gldetail::NativeSurface> surface_;
+  void* nativeParent_ = nullptr; // compared, never used: it may be gone
   Component* component_ = nullptr;
   bool surfaceGone_ = false;
   std::string error_;
@@ -1132,10 +1137,8 @@ private:
   gldetail::TextureQuad quad_;
 
   // The component image: painted on the message thread, uploaded on the GL one
-  std::chrono::steady_clock::time_point lastComponentPaint_;
-  Bitmap staging_, lastPainted_, pendingImage_, uploadImage_;
-  std::mutex imageLock_;
-  bool imagePending_ = false, pendingImageEmpty_ = true;
+  surfacedetail::PaintedComponent painted_;
+  Bitmap uploadImage_;
   bool componentImageEmpty_ = true;
   GLuint componentTexture_ = 0;
   int componentTextureWidth_ = 0, componentTextureHeight_ = 0;
@@ -1502,6 +1505,9 @@ public:
     gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                     pixels);
     gl.glBindTexture(GL_TEXTURE_2D, (GLuint) previous);
+    // Not there for a sharing context until the driver has it: the other
+    // editor was told there was no such texture, and drew nothing.
+    if (c->isSharingObjects()) gl.glFinish();
     width_ = width;
     height_ = height;
     return true;

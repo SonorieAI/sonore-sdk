@@ -53,7 +53,8 @@
 // size: every block costs at least one bit of DC data, so a 200-byte file
 // claiming 8000x8000 is refused rather than given 400 MB of coefficients. And
 // the scans are counted, because a progressive file is a list of passes over
-// the whole image and nothing in the format stops it repeating one forever.
+// the whole image and nothing in the format stops it repeating one forever;
+// those that refine are held to the 13 bits a coefficient has to refine.
 // Entropy data that runs out is not an error: what was decoded is kept, the
 // rest is grey, and the result says so in `warning` -- the same as libjpeg,
 // and what a half-downloaded photograph wants.
@@ -276,6 +277,7 @@ struct Component {
   bool quantLatched = false;
   int dcPredictor = 0;
   int dcTable = 0, acTable = 0;
+  int refined = 0; // coefficients of a block the refining scans have read
   std::vector<uint8_t> plane; // after the IDCT: blocksPerLine*8 wide
 };
 
@@ -748,6 +750,12 @@ private:
       if ((ss == 0) != (se == 0)) return fail("JPEG progressive scan mixes DC and AC");
       if (ss > 0 && count != 1) return fail("JPEG progressive AC scan has more than one component");
       if (al > 13 || ah > 13) return fail("JPEG progressive scan shifts past the coefficients");
+      // A refining scan reads every coefficient of its band again, for a few
+      // bytes of file: 250 of them held a 160 KB picture up for 13 s.
+      if (ss > 0 && ah > 0) {
+        scan[0]->refined += se - ss + 1;
+        if (scan[0]->refined > 63 * 13) return fail("JPEG refines its coefficients past their last bit");
+      }
     }
 
     // The quantization tables are fixed for a component at its first scan,

@@ -5,4 +5,5 @@
 // unsafe (C4996) fails this build. A project that does not take the define
 // from CMake -- a plain .vcxproj, another build system -- sees exactly this.
 #undef _CRT_SECURE_NO_WARNINGS
+#include <sonore/bluetooth_midi.h> // nothing in the SDK includes it, so the synth does not reach it
 #include "../examples/synth/plugin.cpp"

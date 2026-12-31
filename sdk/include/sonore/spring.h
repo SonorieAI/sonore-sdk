@@ -80,7 +80,7 @@ public:
    *  tank as reset() does. Nothing is allocated: the coils are fixed arrays.
    *  The channel count is not read: the tank is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) {
       damp_[c].setSampleRate(sr_);
       wireDamp_[c].setSampleRate(sr_);
@@ -124,10 +124,14 @@ public:
       left *= room / right;
       right = room;
     }
-    transit_[0] = clampf(left, 8.0f, room);
-    transit_[1] = clampf(right, 8.0f, room);
-    wireTransit_[0] = clampf(transit_[0] * 0.23f, 4.0f, (float) (MaxDelay - 8));
-    wireTransit_[1] = clampf(transit_[1] * 0.19f, 4.0f, (float) (MaxDelay - 8));
+    // To WHOLE samples: the coils are read linearly, and between two samples
+    // that is a lowpass, applied on every trip. At 44.1 kHz and the default size
+    // the right coil fell half way between and its top died in about half the
+    // left one's time, and a hair of the size knob moved it.
+    transit_[0] = std::round(clampf(left, 8.0f, room));
+    transit_[1] = std::round(clampf(right, 8.0f, room));
+    wireTransit_[0] = std::round(clampf(transit_[0] * 0.23f, 4.0f, room));
+    wireTransit_[1] = std::round(clampf(transit_[1] * 0.19f, 4.0f, room));
     // The dispersive sections: poles at the transition frequency, radius
     // from the tension. Allpass, so the loop gain is the feedback alone.
     //
@@ -142,8 +146,18 @@ public:
     const float r = std::exp(-kPi * bandwidthHz / sr_);
     const float fc = clampf(p.transitionHz, 200.0f, sr_ * 0.4f);
     const float theta = 2.0f * kPi * fc / sr_;
-    apA1_ = -2.0f * r * std::cos(theta);
-    apA2_ = r * r;
+    const float a1 = -2.0f * r * std::cos(theta), a2 = r * r;
+    if (a1 != apA1_ || a2 != apA2_) {
+      // Every section turned at once, still ringing: each keeps what it holds
+      // in terms of what it now is. As it was, that was full scale ten times
+      // over, going round the loop.
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({apA2_, apA1_, 1.0, apA1_, apA2_}, {a2, a1, 1.0, a1, a2}))
+        for (int c = 0; c < 2; ++c)
+          for (int s = 0; s < Stages; ++s) carry.apply(ap1_[c][s], ap2_[c][s]);
+      apA1_ = a1;
+      apA2_ = a2;
+    }
     // The spring rings at its transition frequency (Välimäki, Parker & Abel,
     // "Parametric spring reverberation effect", JAES 2010, shape the spectrum
     // with a resonance there). On the OUTPUT path, not in the loop: a peak
@@ -162,18 +176,37 @@ public:
     for (DryWetMixer& m : mixer_) m.setMix(clampf(p.mix, 0.0f, 1.0f));
   }
 
-  /** One coil's transit time in samples (0 = left, 1 = right). */
+  /** One coil's transit time in samples, a whole number (0 = left, 1 = right). */
   float transitSamples(int coil) const { return transit_[coil == 1 ? 1 : 0]; }
 
-  /** How long the tank rings, in samples, for the host's tail report: the
-   *  decay's time to `floorDb` (20 dB below the T60 by default) plus a whole
-   *  coil, capped at INT_MAX. */
+  /** How long the tank rings, in samples, for the host's tail report, capped
+   *  at INT_MAX: to `floorDb`, 20 dB below the T60 by default.
+   *
+   *  A trip is the coil AND what the sections hold back, which at the
+   *  transition frequency can be as long again, and it is the trips that lose
+   *  level: so the longest of them all, over the spectrum. Counted by the
+   *  decay alone it came out up to 30% short. */
   int tailSamples(float floorDb = -80.0f) const {
     // In double and capped, as the FDN's: a long enough decay ran the float
     // product past INT_MAX, which is undefined as an int.
     const double t60 = params_.decay > 0.05f ? (double) params_.decay : 0.05;
-    const double samples = t60 * (-floorDb / 60.0) * sr_ + MaxDelay;
-    return samples < 2147483647.0 ? (int) samples : 2147483647;
+    const double cutoff =
+        12000.0 * std::pow(1500.0 / 12000.0, (double) clampf(params_.damping, 0.0f, 1.0f));
+    const float centre = clampf(params_.transitionHz, 200.0f, sr_ * 0.4f);
+    // What the resonance lifts has further to fall.
+    const double fall = -(double) floorDb + clampf(params_.resonanceDb, 0.0f, 12.0f);
+    const double coil = transit_[0] > transit_[1] ? transit_[0] : transit_[1];
+    double longest = 0.0;
+    for (int i = -24; i <= 12; ++i) {
+      const float hz = centre * std::pow(2.0f, (float) i * 0.25f);
+      if (hz > sr_ * 0.45f) break;
+      const double trip = coil + chainGroupDelay(hz);
+      const double over = hz / cutoff;
+      const double lost = 60.0 * coil / (t60 * sr_) + 10.0 * std::log10(1.0 + over * over);
+      const double samples = (fall / lost + 1.0) * trip;
+      if (samples > longest) longest = samples;
+    }
+    return longest < 2147483646.0 ? (int) longest + 1 : 2147483647;
   }
 
   /** The chain's group delay at a frequency, in samples: what the

@@ -40,6 +40,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <vector>
 #include <chrono>
 #include <cstdlib>
@@ -47,9 +48,12 @@
 #include <type_traits>
 
 #include "denormals.h"
+#include "aligned_block.h"
 #include "load.h"
 #include "audio.h"
+#include "transport.h"
 #include "output_guard.h"
+#include "param_indication.h"
 #include "plugin.h"
 #include "state_bag.h"
 #include "presets.h"
@@ -115,6 +119,43 @@ using PlatformWebView = gtk::WebViewHost;
 #define SONORE_HAS_WEBVIEW_BACKEND 1
 #endif
 
+// ── What the plugin's own code throws ────────────────────────────────────────
+//
+// A constructor or a prepare() with more to allocate than there is memory for,
+// a loadState() that sizes a vector by a number out of a damaged session: each
+// is a C++ exception, and a host calls all of it through C functions, where
+// one that gets out ends the host and the song in it. So whatever is called
+// outside process() is called through here, and the host gets the failure its
+// format has for it. Not process() itself, which may not throw.
+
+/** What `work` returns, or `refusal` when it threw. In a build without
+ *  exceptions nothing can be caught, and an error ends the program there. */
+template <typename Result, typename Work>
+inline Result unlessThrown(Result refusal, Work&& work) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+  try {
+    return work();
+  } catch (...) {
+    return refusal;
+  }
+#else
+  (void) refusal;
+  return work();
+#endif
+}
+
+/** A new T, which holds the DSP, in a block of its own, for
+ *  detail::freeAlignedBlock() after its destructor. Null, with nothing left
+ *  behind, when there is no memory for it or its constructor threw. */
+template <typename T>
+inline T* makeInBlock() {
+  void* const block = ::sonore::detail::allocateAlignedBlock(sizeof(T), alignof(T));
+  if (!block) return nullptr;
+  T* const made = unlessThrown((T*) nullptr, [block] { return new (block) T(); });
+  if (!made) ::sonore::detail::freeAlignedBlock(block);
+  return made;
+}
+
 // ── Fixed capacities ─────────────────────────────────────────────────────────
 // Bounded so every per-block pointer table stays on the stack: 8 channels
 // covers 7.1, and past that the formats disagree about meaning anyway.
@@ -122,13 +163,14 @@ constexpr uint32_t kMaxAudioChannels = 8;
 constexpr uint32_t kMaxAuxOutputs = 32;
 
 // ── Does this DSP consume MIDI? ──────────────────────────────────────────────
-// Same compile-time detection the wasm ABI uses: a 3-arg process() means an
-// instrument. The dispatch lives in a template so `if constexpr` genuinely
+// Same compile-time detection the wasm ABI uses: a 3-arg process() reads the
+// notes. The dispatch lives in a template so `if constexpr` genuinely
 // discards the untaken branch: in a plain function both branches would still
 // have to type-check, which is exactly the mismatch this exists to avoid.
-/** Whether T is an instrument: true when it declares the three-argument
+/** Whether T reads MIDI: true when it declares the three-argument
  *  `process(AudioBlock<float>&, const float* params, MidiBuffer&)`. Every
- *  wrapper then gives it a MIDI input and hands it the block's events. */
+ *  wrapper then gives it a MIDI input and hands it the block's events. That
+ *  does not make it an instrument: the descriptor's isInstrument does. */
 template <typename T, typename = void>
 struct TakesMidi : std::false_type {};
 /** The match for TakesMidi: T declares the MIDI-taking process(). */
@@ -245,26 +287,60 @@ inline license::Gate& licenseGate() {
   return gate;
 }
 
+/** [main-thread] What brings a page up to date about the licence, or nothing
+ *  when it already is. `shown` is what the page has: -1 nothing yet, 0 the
+ *  activation overlay, 1 neither that nor a need for it. */
+inline std::string licenceScript(int& shown) {
+  const int want = licenseGate().licensed() ? 1 : 0;
+  if (shown == want) return std::string();
+  shown = want;
+  return want ? license::overlayResultScript(true, "") : license::overlayScript(licenseGate().machine());
+}
+
+/** [main-thread] Take the code a page sent, and what to tell that page. */
+inline std::string activationAnswer(int& shown, const std::string& pasted) {
+  std::string answer = license::handleActivate(licenseGate(), pasted);
+  shown = licenseGate().licensed() ? 1 : 0;
+  return answer;
+}
+
 /** [audio-thread] Degrade the main bus while unlicensed.
  *
  *  On the MAIN bus only, deliberately: it is what a listener hears, and a demo
  *  that also mangled a splitter's aux sends would be describing a broken
  *  plugin rather than an unactivated one. */
 template <typename Sample>
-inline void applyLicenceGate(AudioBlock<Sample>& block) {
+inline void applyLicenceGate(AudioBlock<Sample>& block, license::DemoClock* clock = nullptr) {
   license::Gate& gate = licenseGate();
   if (gate.licensed()) return;
   Sample* ptrs[kMaxAudioChannels];
   size_t n = block.getNumChannels();
   if (n > kMaxAudioChannels) n = kMaxAudioChannels;
   for (size_t i = 0; i < n; ++i) ptrs[i] = block.getChannelPointer(i);
-  gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples());
+  if (clock) gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples(), *clock);
+  else gate.demoBlock(ptrs, (int) n, (int) block.getNumSamples());
 }
 #endif
 
-/** Run a double-precision block through whichever double signature exists. */
+/** [main-thread] An editor is about to open, in any format. One that did not
+ *  look again would go on asking for a code somebody has given another host. */
+inline void editorOpening() {
+#if defined(SONORE_LICENSED_BUILD)
+  if (!licenseGate().licensed()) licenseGate().refresh();
+#endif
+}
+
+} // namespace clapwrap
+namespace license {
+struct DemoClock; // license_runtime.h, in a licensed build; otherwise never used
+}
+namespace clapwrap {
+
+/** Run a double-precision block through whichever double signature exists.
+ *  `demo` is the instance's demo clock (demoClockOf), in a licensed build. */
 template <typename T>
-inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* params) {
+inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* params,
+                        license::DemoClock* demo = nullptr) {
   // Flush-to-zero for this block. Measured at 2.82x on a filter cascade
   // decaying through silence -- see denormals.h. Every wrapper reaches the
   // DSP through one of these functions, so this is the whole surface.
@@ -279,7 +355,9 @@ inline void runDspCtx64(T& dsp, ProcessContextT<double>& ctx, const float* param
     (void) params;
   }
 #if defined(SONORE_LICENSED_BUILD)
-  applyLicenceGate(ctx.main);
+  applyLicenceGate(ctx.main, demo);
+#else
+  (void) demo;
 #endif
 }
 
@@ -316,9 +394,12 @@ inline uint32_t auxBusChannels(uint32_t index) {
   return (uint32_t) (n < 1 ? 1 : (n > (int) kMaxAudioChannels ? (int) kMaxAudioChannels : n));
 }
 
-/** The one entry point every wrapper calls. */
+/** The one entry point every wrapper calls. `demo` is the instance's demo
+ *  clock (demoClockOf), in a licensed build; without one the demo runs on a
+ *  clock all instances share. */
 template <typename T>
-inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params) {
+inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params,
+                      license::DemoClock* demo = nullptr) {
   // Flush-to-zero for this block. Measured at 2.82x on a filter cascade
   // decaying through silence -- see denormals.h. Every wrapper reaches the
   // DSP through one of these functions, so this is the whole surface.
@@ -329,10 +410,13 @@ inline void runDspCtx(T& dsp, ProcessContext& ctx, const float* params) {
     runDspSc(dsp, ctx.main, ctx.sidechain, params, ctx.midi);
   }
 #if defined(SONORE_LICENSED_BUILD)
-  // HERE rather than in each wrapper: this is the single function every format
-  // reaches the DSP through, so one line protects CLAP, VST3, AU, LV2 and the
-  // standalone at once -- and no future format can be added that forgets it.
-  applyLicenceGate(ctx.main);
+  // HERE rather than in each wrapper: this is the single function every
+  // plugin format reaches the DSP through, so one line protects CLAP, VST3,
+  // AU, LV2 and AAX at once -- and no future format can be added that forgets
+  // it. The standalone does not come this way and has a line of its own.
+  applyLicenceGate(ctx.main, demo);
+#else
+  (void) demo;
 #endif
 }
 
@@ -374,7 +458,7 @@ struct WantsHostInfo<
  *  on the main thread, and not at all by a host that never sets it. */
 template <typename T>
 inline void sendHostInfo(T& dsp, const HostInfo& info) {
-  if constexpr (WantsHostInfo<T>::value) dsp.setHostInfo(info);
+  if constexpr (WantsHostInfo<T>::value) unlessThrown(false, [&] { return (void) dsp.setHostInfo(info), true; });
   else (void) info, (void) dsp;
 }
 
@@ -392,7 +476,7 @@ struct WantsTrackInfo<
 
 template <typename T>
 inline void sendTrackInfo(T& dsp, const TrackInfo& info) {
-  if constexpr (WantsTrackInfo<T>::value) dsp.setTrackInfo(info);
+  if constexpr (WantsTrackInfo<T>::value) unlessThrown(false, [&] { return (void) dsp.setTrackInfo(info), true; });
   else (void) info, (void) dsp;
 }
 
@@ -424,7 +508,7 @@ struct WantsFile<T, std::void_t<decltype(std::declval<T&>().loadFile(
 
 template <typename T>
 inline void sendFile(T& dsp, const char* purpose, const char* path) {
-  if constexpr (WantsFile<T>::value) dsp.loadFile(purpose, path);
+  if constexpr (WantsFile<T>::value) unlessThrown(false, [&] { return (void) dsp.loadFile(purpose, path), true; });
   else (void) dsp, (void) purpose, (void) path;
 }
 
@@ -461,6 +545,7 @@ inline TransportInfo readTransport(const clap_event_transport_t* t) {
     info.loopEndBeats = (double) t->loop_end_beats / (double) CLAP_BEATTIME_FACTOR;
     info.hasLoop = info.loopEndBeats > info.loopStartBeats;
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 
@@ -498,6 +583,11 @@ constexpr uint32_t kStateVersion = 6;
  */
 enum class StateScope { Session, Preset, Restore };
 
+/** The editor's width and height in a blob that was saved as a preset: it
+ *  speaks for neither the window nor the bypass, however it is loaded. An older
+ *  build reads any size that is not a size as "keep yours". */
+constexpr int32_t kNoEditorSize = -1;
+
 /** The longest preset name or file name the v6 field carries. */
 constexpr uint32_t kMaxStatePresetText = 4096;
 
@@ -530,6 +620,49 @@ inline void clampEditorSize(uint32_t* width, uint32_t* height) {
 // Opt-in, detected the same way as every other capability in this SDK: a DSP
 // that declares saveState/loadState gets its bag serialised with the session,
 // and one that does not pays nothing.
+/** Do the DSP's keys have names -- a drum kit's, a key switch's? It declares
+ *  `std::string noteName(int key) const`, empty for a key that has none, and
+ *  a host writes them beside the keys of its piano roll: CLAP's note-name, and
+ *  a VST3 program list's pitch names, which only a plugin with factory presets
+ *  has. Asked on the main thread. Names that change with a loaded kit are
+ *  asked for again after a state load, and after `consumeStateDirty()`. */
+template <typename T, typename = void>
+struct HasNoteNames : std::false_type {};
+/** The match for HasNoteNames: T declares `noteName(int) const`. */
+template <typename T>
+struct HasNoteNames<T, std::void_t<decltype(std::string(std::declval<const T&>().noteName(0)))>>
+    : std::true_type {};
+
+/** [main-thread] A key's name, as well-formed UTF-8, or empty: for one that has
+ *  none, and where the DSP threw. */
+template <typename T>
+inline std::string noteNameOf(const T& dsp, int key) {
+  if constexpr (HasNoteNames<T>::value) {
+    if (key >= 0 && key < 128)
+      return unlessThrown(std::string(), [&] { return pathio::wellFormedUtf8(std::string(dsp.noteName(key))); });
+  } else {
+    (void) dsp;
+    (void) key;
+  }
+  return std::string();
+}
+
+/** [main-thread] All 128, as a number that moves when one of them does. */
+template <typename T>
+inline uint64_t noteNamesHash(const T& dsp) {
+  uint64_t h = 1469598103934665603ull; // FNV-1a
+  if constexpr (HasNoteNames<T>::value) {
+    for (int key = 0; key < 128; ++key) {
+      const std::string name = noteNameOf(dsp, key);
+      for (const char c : name) h = (h ^ (uint8_t) c) * 1099511628211ull;
+      h = (h ^ 0x100u) * 1099511628211ull;
+    }
+  } else {
+    (void) dsp;
+  }
+  return h;
+}
+
 /** Does the DSP say how many voices it has? A VoiceManager knows its own
  *  polyphony; a monophonic DSP has nothing to say and says nothing. */
 template <typename T, typename = void>
@@ -549,16 +682,6 @@ template <typename T>
 struct HasVoiceCount<T, std::void_t<decltype(std::declval<const T&>().voiceCount())>>
     : std::true_type {};
 
-/** …and how many are sounding right now. Detected, and NOT what CLAP's
- *  voice_count asks for -- that is the voices the patch can use, never the
- *  ones in use (see fillVoiceInfo) -- so no format reports it. */
-template <typename T, typename = void>
-struct HasActiveVoices : std::false_type {};
-/** The match for HasActiveVoices: T declares `activeVoices() const`. */
-template <typename T>
-struct HasActiveVoices<T, std::void_t<decltype(std::declval<const T&>().activeVoices())>>
-    : std::true_type {};
-
 /** Does the DSP have a pitch-bend range of its own -- a "bend range" control
  *  -- for MIDI that is not MPE? Optional:
  *  `float pitchBendRange(const float* params) const`, in semitones, given the
@@ -575,10 +698,6 @@ struct HasPitchBendRange<
     T, std::void_t<decltype(std::declval<const T&>().pitchBendRange((const float*) nullptr))>>
     : std::true_type {};
 
-/** [audio-thread] The DSP's bend range, to the decoder, before it reads the
- *  block's MIDI, from the block's own parameter values. The formats reach it
- *  through decodeMpe(); the standalone, which runs a DSP outside an
- *  Instance's process path, calls it itself. */
 /** A DSP still declaring the hook's first form, `pitchBendRange() const`. */
 template <typename T, typename = void>
 struct HasOldPitchBendRange : std::false_type {};
@@ -587,6 +706,10 @@ template <typename T>
 struct HasOldPitchBendRange<T, std::void_t<decltype(std::declval<const T&>().pitchBendRange())>>
     : std::true_type {};
 
+/** [audio-thread] The DSP's bend range, to the decoder, before it reads the
+ *  block's MIDI, from the block's own parameter values. The formats reach it
+ *  through decodeMpe(); the standalone, which runs a DSP outside an
+ *  Instance's process path, calls it itself. */
 template <typename T>
 inline void syncBendRange(const T& dsp, MpeDecoder& mpe, const float* params) {
   static_assert(!HasOldPitchBendRange<T>::value || HasPitchBendRange<T>::value,
@@ -621,23 +744,29 @@ template <typename T>
 struct HasStateBag<T, std::void_t<decltype(std::declval<const T&>().saveState(
                           std::declval<StateBag&>()))>> : std::true_type {};
 
+/** False, with `bag` empty, when the DSP threw. */
 template <typename T>
-inline void saveDspState(const T& dsp, StateBag& bag) {
+inline bool saveDspState(const T& dsp, StateBag& bag) {
   if constexpr (HasStateBag<T>::value) {
-    dsp.saveState(bag);
+    if (unlessThrown(false, [&] { return (void) dsp.saveState(bag), true; })) return true;
+    bag = StateBag();
+    return false;
   } else {
     (void) dsp;
     (void) bag;
+    return true;
   }
 }
 
+/** False when the DSP threw, which leaves it with whatever it had taken. */
 template <typename T>
-inline void loadDspState(T& dsp, const StateBag& bag) {
+inline bool loadDspState(T& dsp, const StateBag& bag) {
   if constexpr (HasStateBag<T>::value) {
-    dsp.loadState(bag);
+    return unlessThrown(false, [&] { return (void) dsp.loadState(bag), true; });
   } else {
     (void) dsp;
     (void) bag;
+    return true;
   }
 }
 
@@ -741,6 +870,7 @@ struct SharedFlag {
  *  main thread; bypassCapture() and bypassApply() then run on every block. */
 struct BypassState {
   SharedFlag engaged;   // what the host asked for, from whichever thread asked
+  bool now = false;     // and what that was when this block began (bypassCapture)
   float mix = 0.0f;     // crossfade position: 0 = processing, 1 = fully dry
   float step = 0.001f;  // per-sample ramp increment (~20 ms)
   uint32_t delay = 0;   // dry-path delay = reported DSP latency
@@ -759,7 +889,8 @@ struct BypassState {
   std::vector<RingSample> ring[kMaxAudioChannels];
 
   /** `room` is how far the delay may grow while running (see follow()); 0
-   *  for a format whose host re-activates when the latency moves. */
+   *  for a format whose host re-activates when the latency moves, and for a
+   *  DSP that reports none. */
   void prepare(double sampleRate, uint32_t maxFramesPerBlock, uint32_t latencySamples,
                uint32_t numChannels = 2, uint32_t room = 0) {
     delay = latencySamples;
@@ -778,17 +909,21 @@ struct BypassState {
       if (c < channels && n > 0) ring[c].assign(n, RingSample());
       else ring[c].clear();
     pos = 0;
-    mix = engaged ? 1.0f : 0.0f;
+    now = engaged;
+    mix = now ? 1.0f : 0.0f;
   }
 
-  bool idle() const { return !engaged && mix <= 0.0f; }
+  bool idle() const { return !now && mix <= 0.0f; }
 
   /** [audio-thread] The DSP's latency as it is now. LV2 and AU have no
    *  restart: a host reads the new latency while the plugin runs and
    *  re-compensates there and then. The dry path stayed at the latency of
    *  the last activation, so a plugin whose latency moved was bypassed out
    *  of time with everything else -- 200 samples late after a look-ahead
-   *  went from 100 to 300. As far as the ring reaches, which prepare()'s
+   *  went from 100 to 300. A VST3 host is asked to restart the plugin, and
+   *  may read the new latency and leave it at that. Not for CLAP, where the
+   *  latency is the activation's until the next one (latencyGet).
+   *  As far as the ring reaches, which prepare()'s
    *  `room` sets; nothing is allocated here. */
   void follow(uint32_t latencySamples) {
     const size_t size = ring[0].size();
@@ -805,7 +940,10 @@ struct BypassState {
   }
 };
 
-/** Stash the dry input BEFORE the DSP runs (the wrappers process in place).
+/** Stash the dry input BEFORE the DSP runs (the wrappers process in place),
+ *  and settle whether this block is bypassed: once, here. A VST3 host presses
+ *  the button on its main thread, and pressed while the DSP ran it began the
+ *  fade against a ring nothing had been stashed in, whatever that last held.
  *  With zero latency this may be skipped while idle -- the block an engage
  *  arrives in still captures in time. With latency it runs every block, or
  *  the first `delay` samples after an engage would crossfade against stale
@@ -813,6 +951,7 @@ struct BypassState {
 template <typename Sample>
 inline void bypassCapture(BypassState& b, Sample* const* chans, uint32_t numChannels,
                           uint32_t frames) {
+  b.now = b.engaged;
   if (kDesc.isInstrument || b.ring[0].empty()) return;
   if (b.idle() && b.delay == 0) return;
   const size_t size = b.ring[0].size();
@@ -863,7 +1002,7 @@ inline void bypassApply(BypassState& b, Sample* const* chans, uint32_t numChanne
     if (haveRing) b.pos = (uint32_t) ((b.pos + frames) % b.ring[0].size());
     return;
   }
-  const float target = b.engaged ? 1.0f : 0.0f;
+  const float target = b.now ? 1.0f : 0.0f;
   float mix = b.mix;
   if (kDesc.isInstrument || !haveRing) {
     for (uint32_t i = 0; i < frames; ++i) {
@@ -921,6 +1060,83 @@ struct AuxScratch {
     return ptrs[b];
   }
 };
+
+// The host's buses as the DSP is handed them. A bus a host keeps switched off
+// still has its channel count and its array of channels, with nothing in the
+// array: VST3 and CLAP hosts both do that. Only the array itself was looked
+// at, so the first block after a bus was switched off had the wrapper or the
+// DSP write to address zero, and the host went with it.
+
+/** The main output: up to `want` of the host's channels, the ones past those
+ *  silenced. A channel that is not there ends the bus, unless `spare` holds
+ *  one (a plugin with aux outputs, which play on without the main one):
+ *  what goes there is heard by nobody. 0 is nowhere to play. */
+template <typename Sample>
+uint32_t mainOutputRows(Sample* const* host, uint32_t hostChannels, uint32_t want, uint32_t frames,
+                        std::vector<Sample>& spare, Sample** rows) {
+  if (!host) hostChannels = 0;
+  if (want > kMaxAudioChannels) want = kMaxAudioChannels;
+  const bool covered = want > 0 && spare.size() >= (size_t) want * frames;
+  if (want > hostChannels && (hostChannels > 0 || !covered)) want = hostChannels;
+  uint32_t n = 0;
+  for (; n < want; ++n) {
+    Sample* const row = n < hostChannels ? host[n] : nullptr;
+    if (!row && !covered) break;
+    rows[n] = row ? row : spare.data() + (size_t) n * frames;
+  }
+  // The host's, and undefined on entry: a stereo plugin on a four-channel bus
+  // played the host's stale memory on the other two.
+  for (uint32_t c = n; c < hostChannels; ++c)
+    if (host[c]) std::memset(host[c], 0, sizeof(Sample) * frames);
+  return n;
+}
+
+/** The main input, copied to where the DSP works (nothing to copy when the
+ *  host already gave one buffer for both). A bus narrower than the output
+ *  repeats its last channel. Silence for what is not there -- no input, one
+ *  without channels, a channel without a buffer, an instrument's (`host`
+ *  null) -- and not what the host's output buffer held. */
+template <typename Sample>
+void mainInputRows(Sample* const* host, uint32_t hostChannels, Sample** rows, uint32_t n, uint32_t frames) {
+  for (uint32_t c = 0; c < n; ++c) {
+    const Sample* const src =
+        host && hostChannels > 0 ? host[c < hostChannels ? c : hostChannels - 1] : nullptr;
+    if (!src) std::memset(rows[c], 0, sizeof(Sample) * frames);
+    else if (src != rows[c]) std::memcpy(rows[c], src, sizeof(Sample) * frames);
+  }
+}
+
+/** The sidechain, always two channels wide: mono is on both, and silence
+ *  where the host has nothing. `rows` is the caller's, and holds two. */
+template <typename Sample>
+AudioBlock<Sample> sidechainBlock(Sample* const* host, uint32_t hostChannels, std::vector<Sample>& silence,
+                                  Sample** rows, uint32_t frames) {
+  rows[0] = rows[1] = silence.empty() ? nullptr : silence.data();
+  if (host && hostChannels > 0) {
+    if (host[0]) rows[0] = host[0];
+    if (Sample* const right = host[hostChannels > 1 ? 1 : 0]) rows[1] = right;
+  }
+  const bool routed = rows[0] && rows[1];
+  return AudioBlock<Sample>(rows, routed ? 2 : 0, routed ? (size_t) frames : 0);
+}
+
+/** One aux output, at most `want` wide, its channels in `row`; zero wide when
+ *  the host does not use it. */
+template <typename Sample>
+AudioBlock<Sample> auxOutputBlock(Sample* const* host, uint32_t hostChannels, uint32_t want, Sample** row,
+                                  uint32_t frames) {
+  uint32_t width = host ? hostChannels : 0;
+  if (width > want) width = want;
+  if (width > kMaxAudioChannels) width = kMaxAudioChannels;
+  bool whole = true;
+  for (uint32_t c = 0; c < width; ++c) whole = whole && host[c];
+  for (uint32_t c = 0; c < width; ++c) {
+    if (whole) row[c] = host[c];
+    else if (host[c]) std::memset(host[c], 0, sizeof(Sample) * frames);
+  }
+  if (!whole) width = 0;
+  return AudioBlock<Sample>(row, width, width ? (size_t) frames : 0);
+}
 } // namespace processdetail
 
 /**
@@ -941,6 +1157,11 @@ struct AuxScratch {
 struct Instance {
   clap_plugin_t plugin{};
   const clap_host_t* host = nullptr;
+  /** Gone when this is, for a caller that a host may have closed the plugin
+   *  under; see fileForPage. */
+  std::shared_ptr<int> alive = std::make_shared<int>(0);
+  /** [main-thread] Its page's file dialog is up. */
+  bool choosingFile = false;
 
   SonoreDsp dsp{};
   /** The parameters as the host last set them, readable from any thread. */
@@ -952,14 +1173,22 @@ struct Instance {
    *  preset loaded on the main thread while audio runs. */
   std::atomic<uint32_t> paramsSeq{0};
   bool paramsSnapped = false; // paramsBlock has been filled at least once
+  /** What the DSP last reported for each parameter it owns (see HasReadout),
+   *  kept apart from `params`: a meter that moves is not a setting that
+   *  changed, for a session, a preset or an undo step. */
+  SharedParam readings[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  std::atomic<bool> readingsTaken{false};
+  /** [audio-thread] What the host has been told of them. */
+  float readingTold[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  bool readingKnown[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   MidiBuffer midi;
   /** Which key and channel each recent note_id was played on, so a note-off,
    *  a choke, an expression or a modulation that names only the id reaches
    *  that one note. A note takes its id's old slot, a free one, or past 64
-   *  the oldest, and keeps it until the host has let it go and the DSP has
-   *  reported it ended (NOTE_END): a pad held under a long run of shorter
-   *  notes keeps its name, and so does a note in its release. An id no slot
-   *  holds is ignored. */
+   *  the oldest the host has let go, and keeps it until the host has let it
+   *  go and the DSP has reported it ended (NOTE_END): a pad held under a long
+   *  run of shorter notes keeps its name, and so does a note in its release.
+   *  An id no slot holds is ignored. */
   struct NoteIdSlot {
     int32_t id = -1;
     int16_t key = -1, channel = -1;
@@ -978,12 +1207,17 @@ struct Instance {
    *  host (NOTE_END). */
   NoteIdBuffer noteIdsIn;
   NoteIdBuffer endedNotes;
+  /** The block's note-offs that are chokes of one note, for the DSP
+   *  (ProcessContext::chokes). */
+  NoteIdBuffer chokesIn;
   /** The host's modulation: per note, for the DSP (ProcessContext::
    *  paramMods); for the whole plugin, an offset per parameter the wrapper
    *  adds to what the DSP is handed. Audio thread only. */
   ParamModBuffer paramMods;
   /** The plugin-wide offset on each parameter, as the host last sent it. */
   float paramMod[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
+  /** Whether that offset was ever anything but 0. */
+  bool paramModSeen[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** paramsBlock with paramMod added, when any offset is set. */
   float paramsModulated[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** The DSP's voiceCount() as the last block left it, published for the
@@ -991,6 +1225,10 @@ struct Instance {
    *  is still to be told it moved. */
   SharedParam voiceCountNow;
   SharedFlag voiceInfoDirty;
+  /** [main-thread] The note names as the host last asked for them. One that
+   *  never did is not told that they changed. */
+  uint64_t noteNamesAsked = 0;
+  bool askedNoteNames = false;
   /** What the DSP emitted this block, drained to the host after process. */
   MidiBuffer midiOut;
   /** Per-note expression for this block, and the decoder that fills it from
@@ -1020,10 +1258,16 @@ struct Instance {
    *  activation performed in ANOTHER instance -- or another host -- reaches
    *  this editor without it having to be reopened. */
   int licenseUi = -1;
+  /** This instance's place in the demo (license::DemoClock). */
+  license::DemoClock demo;
 #endif
 
   double sampleRate = 48000.0;
   bool activated = false;
+  /** The DSP threw as it was made ready, so it is not run, and plays silence,
+   *  until it has been: see makeReady(). A host may go on calling process()
+   *  after an activation that failed, and LV2 has no way to say that it did. */
+  SharedFlag dspFailed;
   /** Set when the DSP reports its own state moved, cleared when the host has
    *  been told. Not cleared on the audio thread, because mark_dirty is
    *  [main-thread] and dropping the flag before telling anyone is dropping a
@@ -1116,6 +1360,11 @@ struct Instance {
    *  "silence-filled", so a DSP reading sidechain[i] for every i was
    *  correct in a 32-bit host and read past the stack in a 64-bit one. */
   std::vector<double> scSilence64;
+  /** Where the main output goes while the host has it switched off and an aux
+   *  output still plays (processdetail::mainOutputRows). Empty without aux
+   *  outputs. Sized at activate, by prepareSpareOutput. */
+  std::vector<float> spareOut;
+  std::vector<double> spareOut64;
   /** Last latency handed to the host, so a change is reported once. */
   uint32_t reportedLatency = 0;
 
@@ -1164,17 +1413,30 @@ struct Instance {
    *  parameter broadcast every frame. */
   float uiEcho[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   bool uiEchoValid = false;
+  /** [main-thread] What the host says of each parameter for its control to
+   *  show, and whether the page is still to be told. */
+  ParamIndication indications[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  bool indicationNews[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1]{};
   /** The meter and load calls the page last ran, so a page showing a
    *  plugin at rest is not woken thirty times a second to be told the same
    *  numbers. The renderer is a process of its own, and an idle web editor
    *  kept it at 1.3-1.6% of a core doing exactly that. Cleared with the
    *  page (pageReady), which then needs everything again. */
   std::string uiLastMeter, uiLastLoad, uiLastSpectrum;
+  /** The page asked for the user's presets (sonore.onPresets). Until it does,
+   *  the folder is not read and the state not hashed for it. The rest is what
+   *  it was last told, and when to look again. */
+  bool pagePresets = false, pageHasPresetList = false;
+  uint64_t pagePresetsRevision = 0;  ///< PresetManager::revision() of the list it has.
+  uint32_t pagePresetsTick = 0;      ///< Counts uiTickScript() calls.
+  std::string uiLastPreset;          ///< The current preset, as last sent.
   /** The parent the host handed to set_parent, kept so a PARKED webview can
    *  be re-attached on show. See guiHide for what parking is and why. */
   void* guiParentHandle = nullptr;
   /** When the host hid the editor (steady-clock ms), 0 while visible. */
   int64_t guiHiddenAtMs = 0;
+  /** Answers for the page that came while it was hidden; see answerPage. */
+  std::string pageOwed;
   /** The webview was destroyed after sitting hidden past the grace period.
    *  The GUI is still "created" as far as the host knows; show() rebuilds. */
   bool webviewParked = false;
@@ -1208,8 +1470,89 @@ struct Instance {
    *  through their own objects: IComponentHandler, AU property listeners. */
   void (*onOwnStateLoad)(void* context) = nullptr;
   void (*onPresetSelected)(void* context) = nullptr;
+  /** [main-thread] The whole set is about to be written (writeParamsTogether),
+   *  for a format whose edits come back to it through the host. */
+  void (*onParamsReplaced)(void* context) = nullptr;
   void* formatContext = nullptr;
 };
+
+// ── Readouts ─────────────────────────────────────────────────────────────────
+//
+// A read-only parameter is a value the DSP owns: a gain reduction, a detected
+// pitch. The flag told a host not to write it and gave the DSP no way to say
+// what it was, so every one of them sat at its default for ever. See
+// ParamInfo::readOnly.
+
+/** Whether T reports its read-only parameters: true when it declares
+ *
+ *      float readout(int index) const { return index == kReduction ? gr : 0.0f; }
+ *
+ *  Asked for each read-only parameter after every block, on the audio thread.
+ *  Without the const it is not seen, which a static_assert below reports. */
+template <typename T, typename = void>
+struct HasReadout : std::false_type {};
+/** The match for HasReadout: T declares `readout(int) const`. */
+template <typename T>
+struct HasReadout<T, std::void_t<decltype(std::declval<const T&>().readout(0))>> : std::true_type {};
+
+/** The DSP's reading for parameter `index`, 0 when it declares none. */
+template <typename T>
+inline float dspReadout(const T& dsp, int index) {
+  if constexpr (HasReadout<T>::value) {
+    return (float) dsp.readout(index);
+  } else {
+    (void) dsp;
+    (void) index;
+    return 0.0f;
+  }
+}
+
+/** Is parameter `index` the DSP's to move? Both halves: a plugin that sets the
+ *  flag and declares no readout() keeps the behaviour it always had. */
+inline bool isReadout(int index) {
+  return HasReadout<SonoreDsp>::value && index >= 0 && index < SONORE_NUM_PARAMS &&
+         index < kDesc.numParams && kDesc.params[index].readOnly;
+}
+
+/** [any thread] What parameter `index` SHOWS, to a host, a page or the native
+ *  editor: the DSP's reading for one it owns, the setting for any other. */
+inline float shownValue(const Instance& inst, int index) {
+  if (!isReadout(index)) return inst.params[index];
+  return inst.readingsTaken.load(std::memory_order_acquire) ? (float) inst.readings[index]
+                                                            : kDesc.params[index].defaultValue;
+}
+
+/** [any thread] What parameter `index` is SET to, for the DSP, a session and a
+ *  preset. One the DSP owns is not set to anything: always its default,
+ *  whatever a host wrote -- a VST3 host hands a reading back through
+ *  setParamNormalized -- so an untouched project saves the same bytes twice. */
+inline float settingOf(const Instance& inst, int index) {
+  return isReadout(index) ? kDesc.params[index].defaultValue : (float) inst.params[index];
+}
+
+/** [audio-thread] After the DSP has run: take its readings, and hand the ones
+ *  that moved to `tell(index, value)`. False from `tell` means the host did
+ *  not take it, and it is offered again next block. */
+template <typename Tell>
+inline void publishReadouts(Instance* inst, Tell&& tell) {
+  if (!HasReadout<SonoreDsp>::value) return;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    if (!isReadout(i)) continue;
+    // The clamp a host's value goes through: a NaN is not a reading either.
+    const float value = clampToRange(kDesc.params[i], dspReadout(inst->dsp, i));
+    inst->readings[i] = value;
+    if (inst->readingKnown[i] && inst->readingTold[i] == value) continue;
+    if (!tell(i, value)) continue;
+    inst->readingTold[i] = value;
+    inst->readingKnown[i] = true;
+  }
+  inst->readingsTaken.store(true, std::memory_order_release);
+}
+
+/** The same for a format whose host comes and reads the value. */
+inline void publishReadouts(Instance* inst) {
+  publishReadouts(inst, [](int, float) { return true; });
+}
 
 /** [audio-thread] Copy the shared parameters into the block's own array.
  *  One relaxed load per parameter, once per block; the DSP then reads plain
@@ -1224,7 +1567,7 @@ struct Instance {
 inline void snapshotParams(Instance* inst) {
   const uint32_t before = inst->paramsSeq.load(std::memory_order_acquire);
   float fresh[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) fresh[i] = inst->params[i];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) fresh[i] = settingOf(*inst, i);
   std::atomic_thread_fence(std::memory_order_acquire);
   const uint32_t after = inst->paramsSeq.load(std::memory_order_relaxed);
   if (((before & 1u) != 0 || before != after) && inst->paramsSnapped) return;
@@ -1237,11 +1580,12 @@ inline void snapshotParams(Instance* inst) {
  *  set when a copy is torn -- except on the very first block, which had no
  *  set to keep and took the torn copy as it was. Under load that was one
  *  block in about 800,000 in the state-race test: the first one after
- *  activation, with a state loading beside it. Done where the first prepare
- *  is, on the main thread, where a state load cannot be half-way through. */
+ *  activation, with a state loading beside it. prepareDsp() takes one, and the
+ *  first is on the main thread, where a state load cannot be half-way through;
+ *  this is for the phone apps, whose page opens before their audio does. */
 inline void primeParamsBlock(Instance* inst) {
   if (inst->paramsSnapped) return;
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = inst->params[i];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->paramsBlock[i] = settingOf(*inst, i);
   inst->paramsSnapped = true;
 }
 
@@ -1257,11 +1601,13 @@ inline void primeParamsBlock(Instance* inst) {
 template <typename Write>
 inline void writeParamsTogether(Instance* inst, Write&& write) {
   inst->uiEvents.supersedeParamEdits();
+  if (inst->onParamsReplaced) inst->onParamsReplaced(inst->formatContext);
   const uint32_t seq = inst->paramsSeq.load(std::memory_order_relaxed);
   inst->paramsSeq.store(seq + 1, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
   write();
   inst->paramsSeq.store(seq + 2, std::memory_order_release);
+  inst->presets.noteStateLoaded(); // for an editor that follows the parameters one by one
 }
 
 inline Instance* self(const clap_plugin_t* p) {
@@ -1342,11 +1688,10 @@ inline bool paramsGetInfo(const clap_plugin_t* plugin, uint32_t index, clap_para
   info->min_value = p.minValue;
   info->max_value = p.maxValue;
   info->default_value = p.defaultValue;
-  std::snprintf(info->name, sizeof(info->name), "%s", p.label);
+  copyUtf8(info->name, sizeof(info->name), p.label);
   // CLAP spells the hierarchy as a slash-separated module path; a host builds
   // its tree from it. One level is all a parameter table expresses.
-  if (p.group && p.group[0]) std::snprintf(info->module, sizeof(info->module), "%s", p.group);
-  else info->module[0] = '\0';
+  copyUtf8(info->module, sizeof(info->module), p.group);
   (void) plugin;
   return true;
 }
@@ -1357,7 +1702,7 @@ inline bool paramsGetValue(const clap_plugin_t* plugin, clap_id id, double* out)
     return true;
   }
   if (id >= (uint32_t) SONORE_NUM_PARAMS) return false;
-  *out = (double) self(plugin)->params[id];
+  *out = (double) shownValue(*self(plugin), (int) id);
   return true;
 }
 
@@ -1411,6 +1756,20 @@ inline int eventTime(const clap_event_header_t* hdr, uint32_t frames) {
   return (int) (hdr->time < frames ? hdr->time : frames - 1);
 }
 
+/** Has the note the host named `id` been let go, or ended, while another holds
+ *  its key down? What is still sent for it is then nothing MIDI can say: by
+ *  the key alone it is the other note's. */
+inline bool keyIsAnothers(const Instance& inst, int32_t id, int key, int channel) {
+  if (id < 0) return false;
+  bool another = false;
+  for (const Instance::NoteIdSlot& s : inst.noteIds) {
+    if (s.id < 0 || s.released) continue;
+    if (s.id == id) return false;
+    if (s.key == key && s.channel == channel) another = true;
+  }
+  return another;
+}
+
 /** Apply one event to our state. Shared by process() and flush() so a parameter
  *  can never mean two different things depending on which path delivered it.
  *  `frames` is the block the event belongs to: 0 from flush. */
@@ -1444,7 +1803,10 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       // The plugin-wide offset is kept either way: added to what process() is
       // handed, or for a parameter modulated per note, handed to its voices
       // again whenever queued events are thrown away (requeueWideMods).
-      if (wide) inst->paramMod[e->param_id] = amount;
+      if (wide) {
+        inst->paramMod[e->param_id] = amount;
+        if (amount != 0.0f) inst->paramModSeen[e->param_id] = true;
+      }
       if (!p.modulatablePerNote) break;
       // A parameter modulated per note has its plugin-wide offset handed to
       // the voices as well, as an entry naming no note: a note's own amount
@@ -1475,23 +1837,33 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
     }
     case CLAP_EVENT_NOTE_ON: {
       const auto* e = eventAs<clap_event_note_t>(hdr);
-      if (!e || e->key < 0) break;
+      // A key or channel no port has, as the VST3 build refuses one. MIDI
+      // keeps seven and four bits of them, so key 300 played key 44 and
+      // channel 40 channel 8: another note, which this note's own note-off
+      // would then never end.
+      if (!e || e->key < 0 || e->key > 127 || e->channel > 15) break;
       const int ch = e->channel < 0 ? 0 : e->channel;
-      const int vel = (int) (e->velocity * 127.0 + 0.5);
-      inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, vel < 1 ? 1 : vel), time);
+      inst->midi.addEvent(MidiMessage::noteOn(ch, e->key, MidiMessage::velocityFrom(e->velocity, 1)), time);
       // Every note-on, named or not, so the DSP pairs each with its own.
       inst->noteIdsIn.add(time, e->key, ch, e->note_id);
+      if (e->note_id < 0) inst->expression.noteStarted(e->key, ch);
       if (e->note_id >= 0) {
         // The id's own slot if it has one -- a host may use an id again once
         // the note is released, and two slots under one id would steer an
         // event for the new note by the old note's key -- else a free one,
-        // else the oldest.
+        // else the oldest the host has let go, else the oldest. A DSP that
+        // reports no note ends never frees a slot, and the oldest alone was
+        // the pad still held: its note-off by id was then dropped.
         int pick = -1;
         for (int k = 0; k < 64 && pick < 0; ++k)
           if (inst->noteIds[k].id == e->note_id) pick = k;
         for (int k = 0; k < 64 && pick < 0; ++k) {
           const int at = (inst->noteIdNext + k) % 64;
           if (inst->noteIds[at].id < 0) pick = at;
+        }
+        for (int k = 0; k < 64 && pick < 0; ++k) {
+          const int at = (inst->noteIdNext + k) % 64;
+          if (inst->noteIds[at].released) pick = at;
         }
         if (pick < 0) pick = inst->noteIdNext;
         inst->noteIdNext = (pick + 1) % 64;
@@ -1508,6 +1880,14 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       const auto* e = eventAs<clap_event_note_t>(hdr);
       if (!e) break;
       int key = e->key, channel = e->channel;
+      // A key or channel past MIDI's is not the wildcard -1. Masked to seven
+      // and four bits, key 300 ended key 44, a note the player still held.
+      // Found by the note's id where it names one; dropped where not.
+      if (key > 127 || channel > 15) {
+        if (e->note_id < 0) break;
+        if (key > 127) key = -1;
+        if (channel > 15) channel = -1;
+      }
       // A note_id names ONE voice. With the key or channel left open it was
       // read as the wildcard it is without one, and a choke meant for a single
       // note silenced the whole chord. Resolved through the ids the note-ons
@@ -1549,7 +1929,10 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
           const int cc = hdr->type == CLAP_EVENT_NOTE_CHOKE ? 120 : 123;
           inst->midi.addEvent(MidiMessage::controlChange(ch, cc, 0), time);
         } else {
-          inst->midi.addEvent(MidiMessage::noteOff(ch, key), time);
+          inst->midi.addEvent(MidiMessage::noteOff(ch, key, MidiMessage::velocityFrom(e->velocity)), time);
+          // MIDI has no choke for one key, so the DSP is told beside it that
+          // this note-off is one: silence now, no release, no pedal.
+          if (hdr->type == CLAP_EVENT_NOTE_CHOKE) inst->chokesIn.add(time, key, ch, e->note_id);
         }
       }
       break;
@@ -1563,17 +1946,18 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
       // a key's pressure as this expression, and it was dropped for every DSP
       // that had not declared MPE, so one reading aftertouch from its MIDI
       // heard none in this format alone; the VST3 build hands its poly
-      // pressure over in both forms. Both forms here too.
+      // pressure over in both forms. Both forms here too -- but for a note in
+      // its release whose key is another's by now, which would be given it.
       if (!kDesc.supportsMpe && e->expression_id != CLAP_NOTE_EXPRESSION_PRESSURE) break;
       NoteExpressionBuffer::Entry entry;
       entry.noteId = e->note_id;
       entry.key = e->key;
       entry.channel = e->channel;
       // A note_id names one voice, and a host may name it by that alone, key
-      // and channel left open. A DSP finds the voice by key and channel, so
-      // they come from the ids the note-ons carried, as a note-off's do:
-      // passed on as -1, the expression reached no voice at all. An id
-      // nobody played is dropped, not aimed at every note.
+      // and channel left open. A DSP finds a voice it has no id for by key and
+      // channel, so they come from the ids the note-ons carried, as a
+      // note-off's do: passed on as -1, the expression reached no voice at
+      // all. An id nobody played is dropped, not aimed at every note.
       if (e->note_id >= 0 && (e->key < 0 || e->channel < 0)) {
         const Instance::NoteIdSlot* slot = nullptr;
         for (const Instance::NoteIdSlot& s : inst->noteIds)
@@ -1583,10 +1967,11 @@ inline void applyEvent(Instance* inst, const clap_event_header_t* hdr, uint32_t 
         if (entry.channel < 0) entry.channel = slot->channel;
       }
       if (e->expression_id == CLAP_NOTE_EXPRESSION_PRESSURE && entry.key >= 0 && entry.key < 128 &&
-          entry.channel >= 0 && entry.channel < 16) {
+          entry.channel >= 0 && entry.channel < 16 && !keyIsAnothers(*inst, e->note_id, entry.key, entry.channel)) {
         const double v = e->value > 0.0 ? (e->value < 1.0 ? e->value : 1.0) : 0.0; // NaN is 0
         inst->midi.addEvent(MidiMessage::polyPressure(entry.channel, entry.key, (int) (v * 127.0 + 0.5)),
                             time);
+        if (kDesc.supportsMpe) inst->mpe.hostPressed(entry.channel, entry.key); // the exact one is below
       }
       if (!kDesc.supportsMpe) break;
       entry.expression = (uint8_t) e->expression_id;
@@ -1629,6 +2014,7 @@ inline void discardEvents(Instance* inst) {
   inst->midi.clear();
   inst->expression.clear();
   inst->noteIdsIn.clear();
+  inst->chokesIn.clear();
   inst->paramMods.clear();
 }
 
@@ -1663,15 +2049,20 @@ inline const float* dspParams(Instance* inst) {
 /** [audio-thread] The plugin-wide offsets of the parameters modulated per
  *  note, queued for the voices again: what was queued has just been thrown
  *  away (an activation, a reset, a block with no output), and a host does
- *  not resend a modulation that has not moved. */
+ *  not resend a modulation that has not moved. One back at 0 too: the voices
+ *  keep the last one they heard, and a 0 thrown away left every note
+ *  modulated. After the others, and never one that was always 0, for the
+ *  buffer has to hold what the host sends for the block as well. */
 inline void requeueWideMods(Instance* inst) {
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-    if (!kDesc.params[i].modulatablePerNote || inst->paramMod[i] == 0.0f) continue;
-    ParamModBuffer::Entry wide;
-    wide.param = i;
-    wide.amount = inst->paramMod[i];
-    inst->paramMods.addEvent(wide);
-  }
+  for (const bool zeros : {false, true})
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+      if (!kDesc.params[i].modulatablePerNote || !inst->paramModSeen[i] || (inst->paramMod[i] == 0.0f) != zeros)
+        continue;
+      ParamModBuffer::Entry wide;
+      wide.param = i;
+      wide.amount = inst->paramMod[i];
+      inst->paramMods.addEvent(wide);
+    }
 }
 
 /** [audio-thread] MPE's channel-per-note MIDI into per-note expression, for a
@@ -1739,6 +2130,9 @@ inline void drainUiEvents(Instance* inst, const clap_output_events_t* out) {
       case UiEventQueue::Event::Kind::NoteOff:
         inst->midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
         break;
+      case UiEventQueue::Event::Kind::Midi:
+        inst->midi.addEvent(e.message(), 0);
+        break;
     }
   }
 }
@@ -1758,10 +2152,10 @@ inline void paramsFlush(const clap_plugin_t* plugin, const clap_input_events_t* 
   for (uint32_t i = 0; i < n; ++i) applyEvent(inst, in->get(in, i), 0);
   // A parameter written while idle can move the latency. Not announced here,
   // whatever the plugin's state: asked for, and said in activate.
-  requestRestartIfLatencyChanged(inst);
+  unlessThrown(false, [inst] { return requestRestartIfLatencyChanged(inst), true; });
   // Anything the DSP has been sitting on can be handed over now rather than
   // waiting for a process call that may not come while the transport is stopped.
-  if (dspConsumeStateDirty(inst->dsp)) inst->stateDirty = true;
+  if (unlessThrown(false, [inst] { return dspConsumeStateDirty(inst->dsp); })) inst->stateDirty = true;
   // But flush is [active ? audio-thread : main-thread], and mark_dirty is
   // [main-thread]. The first version of this assumed flush was always the main
   // thread and called mark_dirty straight through -- an audio-thread violation
@@ -1809,17 +2203,20 @@ inline bool audioPortsGet(const clap_plugin_t* plugin, uint32_t index, bool isIn
   // Ids are stable and unique across directions: 0 main in, 1 main out,
   // 2 sidechain, 16+ aux outs. A host stores these in its routing.
   info->id = isInput ? (sidechain ? 2 : 0) : (auxOut ? 16 + (index - 1) : 1);
-  std::snprintf(info->name, sizeof(info->name), "%s",
-                sidechain  ? "Sidechain"
-                : auxOut   ? kDesc.auxOutputs[index - 1].name
-                : isInput  ? "Input"
-                           : "Output");
+  copyUtf8(info->name, sizeof(info->name),
+           sidechain  ? "Sidechain"
+           : auxOut   ? kDesc.auxOutputs[index - 1].name
+           : isInput  ? "Input"
+                      : "Output");
   info->channel_count = width;
   // The first port of each direction is MAIN; the sidechain and the aux outs
   // are ports hosts route explicitly. clap-validator's config tests filter on
   // this flag, so a main input without it reads as "no main input" to a host.
   info->flags = (sidechain || auxOut) ? 0u : (uint32_t) CLAP_AUDIO_PORT_IS_MAIN;
-  if (supportsDouble()) info->flags |= (uint32_t) CLAP_AUDIO_PORT_SUPPORTS_64BITS;
+  // One size for every port of a block: process() runs at one precision, and
+  // a port in the other would be read as silence.
+  if (supportsDouble())
+    info->flags |= (uint32_t) (CLAP_AUDIO_PORT_SUPPORTS_64BITS | CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE);
   info->port_type = width == 1   ? CLAP_PORT_MONO
                     : width == 2 ? CLAP_PORT_STEREO
                                  : CLAP_PORT_SURROUND;
@@ -1933,7 +2330,48 @@ inline bool audioPortsActivationSetActive(const clap_plugin_t* plugin, bool isIn
 // ProcessContext reads ctx.offline every block; one using the simple
 // process() signature hears about it from prepare(), at its next activation.
 
-/** Re-run prepare() with the settings the host ACTUALLY negotiated.
+
+/** The instance's demo clock in a licensed build, for runDspCtx(); nothing in
+ *  any other, where there is no demo. */
+inline license::DemoClock* demoClockOf(Instance& inst) {
+#if defined(SONORE_LICENSED_BUILD)
+  return &inst.demo;
+#else
+  (void) inst;
+  return nullptr;
+#endif
+}
+
+/** Whether anything can be made ready for this. Every format took the rate
+ *  and the block as the host gave them: a rate that is no number tunes every
+ *  filter to one for good, an infinite one sizes a delay line past memory,
+ *  and buffers for four thousand million samples are a bad_alloc that no
+ *  host expects out of a C function -- the process ends. */
+inline bool canPrepareFor(double sampleRate, uint32_t maxFrames) {
+  return sampleRate >= 1.0 && sampleRate <= 1.0e7 && maxFrames <= (1u << 22);
+}
+
+/** Do what makes an instance ready to play -- prepareDsp() and the buffers that
+ *  go with it -- and say whether it is: not when any of it threw. */
+template <typename Work>
+inline bool makeReady(Instance* inst, Work&& work) {
+  const bool ready = unlessThrown(false, [&] { return work(), true; });
+  inst->dspFailed = !ready;
+  return ready;
+}
+
+/** [audio-thread] Whether the DSP can be given this block. Where it could not
+ *  be made ready, the block is silence on every output. */
+template <typename Context>
+inline bool canRunDsp(const Instance* inst, Context& ctx) {
+  if (!inst->dspFailed) return true;
+  ctx.main.clear();
+  for (size_t b = 0; b < ctx.numAux; ++b) ctx.aux[b].clear();
+  return false;
+}
+
+/** Re-run prepare() with the settings the host ACTUALLY negotiated. Called
+ *  through makeReady(): what prepare() throws comes out of here.
  *
  *  Worth having for a second reason: the reset path used to build a
  *  ProcessSpec from DEFAULTS -- 128 samples, 2 channels -- whatever the
@@ -1945,13 +2383,19 @@ inline void prepareDsp(Instance* inst) {
   // than in each wrapper because every format prepares through this function,
   // and one that forgot would strand a note in exactly one host.
   inst->notes.allOff();
+  inst->mpe.forgetNotes();
   ProcessSpec spec;
   spec.sampleRate = inst->sampleRate;
   spec.maximumBlockSize = inst->maxFrames;
   spec.numChannels = inst->mainChannels;
   spec.offline = inst->offline;
+  // Taken now, not left over from the last block: a session loaded since is
+  // what a latency or a tail that follows a control has to be worked out
+  // from, and the host asks for both before the first block. It is also the
+  // whole set that block falls back on (see snapshotParams).
+  snapshotParams(inst);
+  spec.params = inst->paramsBlock;
   inst->dsp.prepare(spec);
-  primeParamsBlock(inst);
   // The load meter judges each block against its deadline, which is frames
   // over THIS rate. Nothing ever told it, so it assumed 48 kHz in every
   // format: at 96 kHz the editor showed half the real load.
@@ -1959,6 +2403,7 @@ inline void prepareDsp(Instance* inst) {
 #if defined(SONORE_LICENSED_BUILD)
   // Every format prepares through this function, so this is the whole surface.
   licenseGate().setSampleRate(inst->sampleRate);
+  inst->demo.sampleRate = inst->sampleRate;
 #endif
 }
 
@@ -1970,13 +2415,21 @@ template <typename T>
 inline void resetDspOf(T& dsp, Instance* inst) {
   if constexpr (HasReset<T>::value) {
     inst->notes.allOff();
+    inst->mpe.forgetNotes();
     dsp.reset();
   } else {
     (void) dsp;
     prepareDsp(inst);
   }
 }
-inline void resetDsp(Instance* inst) { resetDspOf(inst->dsp, inst); }
+/** False when the DSP threw: it is then silent until it is prepared again. */
+inline bool resetDsp(Instance* inst) {
+  // One that prepare() threw in has nothing to start over: a reset() of its
+  // own would only make it look ready, and a prepare() from here leaves out the
+  // buffers an activation makes beside it.
+  if (inst->dspFailed) return false;
+  return makeReady(inst, [inst] { resetDspOf(inst->dsp, inst); });
+}
 
 inline bool renderHasHardRealtimeRequirement(const clap_plugin_t*) {
   // False: nothing here is a proxy for a piece of hardware. Answering true
@@ -2048,7 +2501,7 @@ inline const clap_plugin_render_t kRenderExt = {renderHasHardRealtimeRequirement
 template <typename T>
 inline bool fillVoiceInfo(const T& dsp, clap_voice_info_t* info, int count = 0) {
   if constexpr (HasVoiceCapacity<T>::value) {
-    const int capacity = dsp.voiceCapacity();
+    const int capacity = unlessThrown(0, [&] { return (int) dsp.voiceCapacity(); });
     if (capacity <= 0) return false;
     info->voice_capacity = (uint32_t) capacity;
     // The voices the patch can use: a DSP with a Voices control says how many
@@ -2104,6 +2557,62 @@ inline void announceVoiceInfoIfChanged(Instance* inst) {
 
 inline const clap_plugin_voice_info_t kVoiceInfoExt = {voiceInfoGet};
 
+// ── Note names: what a key plays, beside the piano roll ──────────────────────
+
+inline uint32_t noteNameCount(const clap_plugin_t* plugin) {
+  Instance* inst = self(plugin);
+  inst->askedNoteNames = true;
+  inst->noteNamesAsked = noteNamesHash(inst->dsp);
+  uint32_t n = 0;
+  for (int key = 0; key < 128; ++key) n += noteNameOf(inst->dsp, key).empty() ? 0u : 1u;
+  return n;
+}
+
+inline bool noteNameGet(const clap_plugin_t* plugin, uint32_t index, clap_note_name_t* out) {
+  if (!out) return false;
+  const Instance* inst = self(plugin);
+  for (int key = 0; key < 128; ++key) {
+    const std::string name = noteNameOf(inst->dsp, key);
+    if (name.empty() || index-- > 0) continue;
+    std::memset(out, 0, sizeof(*out));
+    size_t n = name.size();
+    if (n > sizeof(out->name) - 1) {
+      n = sizeof(out->name) - 1;
+      while (n > 0 && ((uint8_t) name[n] & 0xC0u) == 0x80u) --n; // not through a character
+    }
+    std::memcpy(out->name, name.data(), n);
+    out->port = -1;
+    out->channel = -1;
+    out->key = (int16_t) key;
+    return true;
+  }
+  return false;
+}
+
+/** [main-thread] Whether the names moved since the host asked for them, said
+ *  once for each time they do. */
+inline bool noteNamesMoved(Instance* inst) {
+  if constexpr (HasNoteNames<SonoreDsp>::value) {
+    if (!inst->askedNoteNames) return false;
+    const uint64_t now = noteNamesHash(inst->dsp);
+    if (now == inst->noteNamesAsked) return false;
+    inst->noteNamesAsked = now;
+    return true;
+  } else {
+    (void) inst;
+    return false;
+  }
+}
+
+inline void announceNoteNamesIfChanged(Instance* inst) {
+  if (!inst->host || !noteNamesMoved(inst)) return;
+  if (const auto* ext = static_cast<const clap_host_note_name_t*>(
+          inst->host->get_extension(inst->host, CLAP_EXT_NOTE_NAME)))
+    if (ext->changed) ext->changed(inst->host);
+}
+
+inline const clap_plugin_note_name_t kNoteNameExt = {noteNameCount, noteNameGet};
+
 // ── Remote controls: how the plugin looks on a hardware controller ───────────
 //
 // A host with an eight-knob controller has to decide which eight. Without this
@@ -2153,6 +2662,13 @@ inline int descriptorGroupOf(int index) {
   return index >= 0 && index < (int) of.size() ? of[(size_t) index] : -1;
 }
 
+/** Is there anything for a hardware knob to do with parameter `index`? Not
+ *  with a meter, and one the plugin hides has no name to put under it. Both
+ *  had a knob each, and a page of meters was a page of dead ones. */
+inline bool turnsOnAController(int index) {
+  return !kDesc.params[index].readOnly && !kDesc.params[index].hidden;
+}
+
 /** Which parameters belong on page `pageIndex`, and what to call it.
  *  Returns false when the page does not exist. */
 inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t* page) {
@@ -2164,14 +2680,13 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
   // goes wrong, and there are never enough pages for the walk to cost
   // anything.
   uint32_t page_ = 0;
-  auto emit = [&](const char* section, int which, int ofGroup, const int* ids, int count) {
+  auto addPage = [&](const char* section, int which, int ofGroup, const int* ids, int count) {
     std::memset(page, 0, sizeof(*page));
     page->page_id = page_;
     if (section && section[0]) {
-      std::snprintf(page->section_name, sizeof(page->section_name), "%s", section);
-      if (ofGroup > 1)
-        std::snprintf(page->page_name, sizeof(page->page_name), "%s %d", section, which + 1);
-      else std::snprintf(page->page_name, sizeof(page->page_name), "%s", section);
+      copyUtf8(page->section_name, sizeof(page->section_name), section);
+      const size_t n = copyUtf8(page->page_name, sizeof(page->page_name), section);
+      if (ofGroup > 1) std::snprintf(page->page_name + n, sizeof(page->page_name) - n, " %d", which + 1);
     } else {
       std::snprintf(page->page_name, sizeof(page->page_name), "Page %d", which + 1);
     }
@@ -2187,17 +2702,17 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     for (int g = 0; g < groups.count; ++g) {
       int inGroup = 0;
       for (int i = 0; i < kDesc.numParams; ++i)
-        if (descriptorGroupOf(i) == g) ++inGroup;
+        if (descriptorGroupOf(i) == g && turnsOnAController(i)) ++inGroup;
       const int pagesHere = (inGroup + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
       for (int sub = 0; sub < pagesHere; ++sub) {
         if (page_ == pageIndex) {
           int n = 0, seen = 0;
           for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
-            if (descriptorGroupOf(i) != g) continue;
+            if (descriptorGroupOf(i) != g || !turnsOnAController(i)) continue;
             if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
             ids[n++] = i;
           }
-          emit(groups.names[g], sub, pagesHere, ids, n);
+          addPage(groups.names[g], sub, pagesHere, ids, n);
           return true;
         }
         ++page_;
@@ -2207,17 +2722,17 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
     // controller simply cannot reach them.
     int ungrouped = 0;
     for (int i = 0; i < kDesc.numParams; ++i)
-      if (descriptorGroupOf(i) < 0) ++ungrouped;
+      if (descriptorGroupOf(i) < 0 && turnsOnAController(i)) ++ungrouped;
     const int extra = (ungrouped + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
     for (int sub = 0; sub < extra; ++sub) {
       if (page_ == pageIndex) {
         int n = 0, seen = 0;
         for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
-          if (descriptorGroupOf(i) >= 0) continue;
+          if (descriptorGroupOf(i) >= 0 || !turnsOnAController(i)) continue;
           if (seen++ < sub * CLAP_REMOTE_CONTROLS_COUNT) continue;
           ids[n++] = i;
         }
-        emit("", sub, extra, ids, n);
+        addPage("", sub, extra, ids, n);
         return true;
       }
       ++page_;
@@ -2226,15 +2741,19 @@ inline bool remoteControlsPageAt(uint32_t pageIndex, clap_remote_controls_page_t
   }
 
   // No groups: plain pages of eight, in declaration order.
-  const int total = kDesc.numParams;
+  int total = 0;
+  for (int i = 0; i < kDesc.numParams; ++i)
+    if (turnsOnAController(i)) ++total;
   const int pages = (total + CLAP_REMOTE_CONTROLS_COUNT - 1) / CLAP_REMOTE_CONTROLS_COUNT;
   if ((int) pageIndex >= pages) return false;
-  int n = 0;
-  for (int i = (int) pageIndex * CLAP_REMOTE_CONTROLS_COUNT;
-       i < total && n < CLAP_REMOTE_CONTROLS_COUNT; ++i)
+  int n = 0, seen = 0;
+  for (int i = 0; i < kDesc.numParams && n < CLAP_REMOTE_CONTROLS_COUNT; ++i) {
+    if (!turnsOnAController(i)) continue;
+    if (seen++ < (int) pageIndex * CLAP_REMOTE_CONTROLS_COUNT) continue;
     ids[n++] = i;
+  }
   page_ = pageIndex;
-  emit("", (int) pageIndex, pages, ids, n);
+  addPage("", (int) pageIndex, pages, ids, n);
   return true;
 }
 
@@ -2430,8 +2949,11 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
                          : selection.origin == PresetManager::Origin::User  ? 2
                                                                             : 0;
   const int32_t factoryIndex = origin == 1 ? (int32_t) selection.factoryIndex : -1;
-  const std::string name = origin ? selection.name.substr(0, kMaxStatePresetText) : std::string();
-  const std::string file = origin == 2 ? selection.fileName.substr(0, kMaxStatePresetText) : std::string();
+  const auto fitted = [](const std::string& text) {
+    return text.substr(0, utf8Cut(text.data(), text.size(), kMaxStatePresetText));
+  };
+  const std::string name = origin ? fitted(selection.name) : std::string();
+  const std::string file = origin == 2 ? fitted(selection.fileName) : std::string();
   const uint32_t nameLength = (uint32_t) name.size(), fileLength = (uint32_t) file.size();
   const uint64_t baseline = origin ? selection.baseline : 0;
   if (!write(&origin, 1) || !write(&factoryIndex, sizeof(factoryIndex)) || !write(&nameLength, 4) ||
@@ -2457,25 +2979,70 @@ inline bool writeStateFields(Put&& put, const float* values, uint8_t bypassByte,
  *
  * `put` and `get` move bytes and return how many they moved; zero means the
  * stream is finished. Everything else about the format lives here, once.
+ * `scope` Preset leaves out what is the session's: see kNoEditorSize.
+ *
+ * For a format that has the host carry files, LV2: `saved` is given the bag
+ * that was written, and `onBag` may change one read before the DSP has it.
+ * `settings` and `bypassed`, when given, are the parameters' values and the
+ * bypass to write, for a format where the host may have set one the DSP does
+ * not have yet: VST3 and AUv3. `bypassed`, when loadStateBody is given one,
+ * gets a session's bypass in place of the instance: AUv3, whose host has it.
+ *
+ * Either is false when the DSP's saveState() or loadState() threw, or there was
+ * no memory for what it keeps, as for a stream that would not take the bytes
+ * and a blob that is damaged.
  */
 template <typename Put>
-inline bool saveStateBody(const Instance* inst, Put&& put) {
+inline bool saveStateBody(const Instance* inst, Put&& put, StateScope scope = StateScope::Session,
+                          StateBag* saved = nullptr, const float* settings = nullptr,
+                          const bool* bypassed = nullptr) {
   float values[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
-  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = inst->params[i];
-  StateBag bag;
-  saveDspState(inst->dsp, bag);
-  std::vector<uint8_t> bagBytes;
-  bag.serialise(bagBytes);
-  return writeStateFields(put, values, (uint8_t) (inst->bypass.engaged ? 1 : 0),
-                          inst->selectedPreset.load(std::memory_order_relaxed),
-                          (int32_t) inst->guiWidth, (int32_t) inst->guiHeight, inst->presets.selection(),
-                          &bagBytes);
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values[i] = settings ? settings[i] : settingOf(*inst, i);
+  // All of it, not the DSP's part alone: a bag that holds a recording is copied
+  // twice on its way out, and may be more than there is memory for.
+  return unlessThrown(false, [&] {
+    StateBag bag;
+    if (!saveDspState(inst->dsp, bag)) return false;
+    std::vector<uint8_t> bagBytes;
+    bag.serialise(bagBytes);
+    if (saved) *saved = bag;
+    const bool session = scope == StateScope::Session;
+    const bool bypass = bypassed ? *bypassed : (bool) inst->bypass.engaged;
+    return writeStateFields(put, values, (uint8_t) (session && bypass ? 1 : 0),
+                            inst->selectedPreset.load(std::memory_order_relaxed),
+                            session ? (int32_t) inst->guiWidth : kNoEditorSize,
+                            session ? (int32_t) inst->guiHeight : kNoEditorSize, inst->presets.selection(),
+                            &bagBytes);
+  });
 }
 
-inline uint64_t presetSoundHash(const Instance* inst, int numParams = SONORE_NUM_PARAMS);
+/** Where the factory preset a session was saved on, at `index` and called
+ *  `name`, is in THIS build's list, which an update may have added to or put
+ *  in another order: at `index` still, if that is its name there, or at the
+ *  first of that name. -1 when none has it. A session that has no name for it
+ *  leaves only the index. */
+inline int factoryPresetSavedAt(int32_t index, const std::string& name) {
+  const bool listed = kDesc.presets && index >= 0 && index < kDesc.numPresets;
+  const std::string saved = cleanPresetName(name);
+  if (saved.empty()) return listed ? (int) index : -1;
+  const auto isAt = [&](int i) {
+    const char* listedAs = kDesc.presets[i].name; // may be null
+    return listedAs && cleanPresetName(listedAs) == saved;
+  };
+  if (listed && isAt((int) index)) return (int) index;
+  for (int i = 0; kDesc.presets && i < kDesc.numPresets; ++i)
+    if (isAt(i)) return i;
+  return -1;
+}
 
+inline uint64_t presetSoundHash(const Instance* inst);
+inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag);
+inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag);
+
+/** loadStateBody(), which catches what this throws while it reads. */
 template <typename Get>
-inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session) {
+inline bool readStateBody(Instance* inst, Get&& get, StateScope scope,
+                          const std::function<void(StateBag&)>& onBag, bool* bypassed) {
   // A stream is allowed to return short reads, and treating one as EOF is how
   // half a session silently disappears.
   auto readExactly = [&](void* dst, size_t size) {
@@ -2504,6 +3071,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   // applied -- the half-applied load the refusal exists to prevent, found by
   // feeding the loader every truncation of a real session in the host test.
   float staged[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  std::vector<float> written; // as the blob has them, for the hash it was saved with
 
   // A parameter count mismatch is NOT fatal: load what both sides share and
   // leave the rest at its default, so an added control can't orphan a session.
@@ -2516,6 +3084,7 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // turns a NaN -- a blob is bytes, and bytes can spell one -- into the
     // default instead of the DSP's next buffer index.
     if (i < shared) staged[i] = clampToRange(kDesc.params[i], v);
+    written.push_back(v);
   }
   // Anything the blob never heard of goes to its DEFAULT. It looks harmless
   // because a host usually loads into a fresh instance where those already
@@ -2542,9 +3111,8 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   // and silent output is the version of that bug a user notices immediately
   // and cannot explain.
 
-  int32_t selectedPreset = 0;
+  int32_t selectedPreset = 0, preset = 0;
   if (h.version >= 4) {
-    int32_t preset = 0;
     if (!readExactly(&preset, sizeof(preset))) return false;
     // Restored, and NOT applied. The parameters have just been loaded from
     // the blob and they are the truth; re-applying the preset would throw
@@ -2561,6 +3129,9 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   if (h.version >= 5) {
     int32_t editorSize[2] = {0, 0};
     if (!readExactly(editorSize, sizeof(editorSize))) return false;
+    // Saved as a preset, and one however it is loaded.
+    if (scope == StateScope::Session && editorSize[0] == kNoEditorSize && editorSize[1] == kNoEditorSize)
+      scope = StateScope::Restore;
     // Sanity-checked rather than trusted. A blob that has been through a
     // careless host, or a session written by a build with a different
     // default, can carry a size no screen has -- and a window restored at
@@ -2600,12 +3171,24 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     if (!readExactly(&baseline, sizeof(baseline))) return false;
     // An origin this build does not know is no selection at all -- shown as
     // nothing rather than as a guess.
-    if (origin == 1 && factoryIndex >= 0 && factoryIndex < kDesc.numPresets) {
-      selection.origin = PresetManager::Origin::Factory;
-      selection.factoryIndex = factoryIndex;
+    if (origin == 1) {
+      // By name, as a preset file finds its own (PresetManager::loadFile):
+      // the index is where it was in the list of the build that saved this.
+      // By index alone the bar named one preset, Next went on from another
+      // and VST3 reported that one as its program.
+      const int at = factoryPresetSavedAt(factoryIndex, name);
+      if (preset == factoryIndex) selectedPreset = at >= 0 ? at : 0;
+      if (at >= 0) {
+        selection.origin = PresetManager::Origin::Factory;
+        selection.factoryIndex = at;
+      } else if (!name.empty()) {
+        // Gone, or called something else now: its name stays on the bar, and
+        // it is in no row of the list.
+        selection.origin = PresetManager::Origin::User;
+      }
     } else if (origin == 2) {
       selection.origin = PresetManager::Origin::User;
-      selection.fileName = cleanPresetName(file);
+      selection.fileName = file; // as the folder has it, which need not be a name we would give
     }
     if (selection.origin != PresetManager::Origin::Unset) {
       selection.name = name;
@@ -2641,19 +3224,35 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     }
   }
 
-  // Nothing above touched the instance. From here on nothing can fail.
+  // Whether the sound was the preset's when this was saved: only the blob can
+  // say, and before the DSP has its state. See below. By either hash: a
+  // session from before the parameters' copies were left out has the other.
+  const bool unmodified =
+      selection.origin != PresetManager::Origin::Unset &&
+      (soundHashOf(written, bag) == selection.baseline || wholeSoundHashOf(written, bag) == selection.baseline);
+
+  // Nothing above touched the instance. From here on only the DSP can fail,
+  // and what is replaced is kept for that.
+  float previous[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) previous[i] = inst->params[i];
+  const int32_t previousPreset = inst->selectedPreset.load(std::memory_order_relaxed);
+  const bool previousBypass = inst->bypass.engaged;
+  const uint32_t previousWidth = inst->guiWidth, previousHeight = inst->guiHeight;
   writeParamsTogether(inst, [&] {
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = staged[i];
   });
   inst->selectedPreset.store(selectedPreset, std::memory_order_relaxed);
   // The session's own, from a session only: see StateScope.
   if (scope == StateScope::Session) {
-    inst->bypass.engaged = bypassEngaged;
+    if (bypassed) *bypassed = bypassEngaged;
+    else inst->bypass.engaged = bypassEngaged;
     inst->guiWidth = guiWidth;
     inst->guiHeight = guiHeight;
   }
+  bool taken = true;
   if (h.version >= 3 && HasStateBag<SonoreDsp>::value) {
-    if (haveBag) loadDspState(inst->dsp, bag);
+    if (haveBag && onBag) taken = unlessThrown(false, [&] { return onBag(bag), true; });
+    if (haveBag && taken) taken = loadDspState(inst->dsp, bag);
     inst->uiStateDirty = true; // an open editor is now showing the wrong session
   } else if (HasStateBag<SonoreDsp>::value) {
     // An older blob carries no bag, which means the DSP's own state is not
@@ -2663,21 +3262,33 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
     // session goes back to its built-in sound instead of keeping a file the
     // session never mentioned.
     StateBag empty;
-    loadDspState(inst->dsp, empty);
+    taken = loadDspState(inst->dsp, empty);
+  }
+  if (!taken) {
+    // Refused, so the settings are what the host still has them as. What the
+    // DSP had taken by then is its own; an open editor is shown it.
+    writeParamsTogether(inst, [&] {
+      for (int i = 0; i < SONORE_NUM_PARAMS; ++i) inst->params[i] = previous[i];
+    });
+    inst->selectedPreset.store(previousPreset, std::memory_order_relaxed);
+    if (scope == StateScope::Session && !bypassed) inst->bypass.engaged = previousBypass;
+    inst->guiWidth = previousWidth;
+    inst->guiHeight = previousHeight;
+    inst->uiStateDirty = true;
+    inst->uiEchoValid = false;
+    return false;
   }
   if (scope != StateScope::Preset) {
-    // A session from a build with fewer parameters carries that build's
-    // hash, which covered its values only: every session reopened "modified"
-    // after an update added a parameter, though the user had changed
-    // nothing. Over the values it knew, and the DSP's state just restored,
-    // the hash it saved is either matched -- the sound was the preset's, and
-    // the baseline becomes this build's hash of it -- or not, and the
-    // session was modified and stays so. After the DSP's load, so the hash
-    // reads the state the session carries.
-    if (selection.origin != PresetManager::Origin::Unset &&
-        h.numParams < (uint32_t) SONORE_NUM_PARAMS &&
-        presetSoundHash(inst, (int) h.numParams) == selection.baseline)
-      selection.baseline = presetSoundHash(inst);
+    // What this instance says of the sound now need not be what the session
+    // said: an update adds a parameter or saves one more key, and a sampler
+    // finds its file in another folder, or not at all. Compared with the
+    // saved hash, each of those reopened as "modified", though the user had
+    // changed nothing. So the session is asked by its own bytes: where they
+    // match its hash, the sound was the preset's, and the baseline is this
+    // instance's hash of it. Where they do not, it was modified and stays so.
+    // The session is loaded by now, whatever this throws.
+    if (unmodified)
+      selection.baseline = unlessThrown(selection.baseline, [inst] { return presetSoundHash(inst); });
     inst->presets.restoreSelection(selection);
   }
   // The page holds its own copy of the values and would keep showing the old
@@ -2686,20 +3297,28 @@ inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateSco
   return true;
 }
 
-inline bool stateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+template <typename Get>
+inline bool loadStateBody(Instance* inst, Get&& get, StateScope scope = StateScope::Session,
+                          const std::function<void(StateBag&)>& onBag = nullptr, bool* bypassed = nullptr) {
+  return unlessThrown(false, [&] { return readStateBody(inst, get, scope, onBag, bypassed); });
+}
+
+inline bool stateSaveFor(const clap_plugin_t* plugin, const clap_ostream_t* stream, StateScope scope) {
   Instance* inst = self(plugin);
   return saveStateBody(inst, [stream](const void* data, size_t size) -> size_t {
     const int64_t wrote = stream->write(stream, data, size);
     return wrote > 0 ? (size_t) wrote : 0;
-  });
+  }, scope);
 }
 
-inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
+inline void announceRestoredPreset(Instance* inst); // with the presets, below
+
+inline bool stateLoadFor(const clap_plugin_t* plugin, const clap_istream_t* stream, StateScope scope) {
   Instance* inst = self(plugin);
   if (!loadStateBody(inst, [stream](void* data, size_t size) -> size_t {
         const int64_t got = stream->read(stream, data, size);
         return got > 0 ? (size_t) got : 0;
-      }))
+      }, scope))
     return false;
 
   // The host assumes parameter values only move when IT moves them; a state
@@ -2713,10 +3332,35 @@ inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream)
             inst->host->get_extension(inst->host, CLAP_EXT_PARAMS)))
       hostParams->rescan(inst->host, CLAP_PARAM_RESCAN_VALUES);
   }
+  announceNoteNamesIfChanged(inst);
+  announceRestoredPreset(inst);
   return true;
 }
 
+inline bool stateSave(const clap_plugin_t* plugin, const clap_ostream_t* stream) {
+  return stateSaveFor(plugin, stream, StateScope::Session);
+}
+inline bool stateLoad(const clap_plugin_t* plugin, const clap_istream_t* stream) {
+  return stateLoadFor(plugin, stream, StateScope::Session);
+}
+
 inline const clap_plugin_state_t kStateExt = {stateSave, stateLoad};
+
+// clap.state-context: the same blob, with the host's word on what it is for. A
+// preset the host keeps -- in its own browser, under its own name -- brings its
+// sound, and neither bypasses the track it is loaded on nor resizes the window.
+// A project and a duplicate are the whole of it.
+inline bool stateContextSave(const clap_plugin_t* plugin, const clap_ostream_t* stream, uint32_t context) {
+  return stateSaveFor(plugin, stream,
+                      context == CLAP_STATE_CONTEXT_FOR_PRESET ? StateScope::Preset : StateScope::Session);
+}
+inline bool stateContextLoad(const clap_plugin_t* plugin, const clap_istream_t* stream, uint32_t context) {
+  // Restore: which preset of ours it was made from is the sound's to say.
+  return stateLoadFor(plugin, stream,
+                      context == CLAP_STATE_CONTEXT_FOR_PRESET ? StateScope::Restore : StateScope::Session);
+}
+
+inline const clap_plugin_state_context_t kStateContextExt = {stateContextSave, stateContextLoad};
 
 // ── User presets ─────────────────────────────────────────────────────────────
 //
@@ -2729,6 +3373,54 @@ inline const clap_plugin_state_t kStateExt = {stateSave, stateLoad};
 // afterwards: the HOST did not ask for this, so it has to be told its
 // parameters moved, the way each format says it (announceOwnStateLoad).
 
+/** Where the bag begins in a state blob, or 0: one that has none, or is not
+ *  a blob this build reads. */
+inline size_t stateBagAt(const std::vector<uint8_t>& blob) {
+  StateHeader h{};
+  if (blob.size() < sizeof(h)) return 0;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  if (std::memcmp(h.magic, "SNRS", 4) != 0 || h.version < 3 || h.version > kStateVersion ||
+      h.numParams > (uint32_t) kMaxParams)
+    return 0;
+  size_t at = sizeof(h) + 4 * (size_t) h.numParams + 1; // the values and the bypass
+  if (h.version >= 4) at += 4;                          // the factory preset
+  if (h.version >= 5) at += 8;                          // the editor's size
+  if (h.version >= 6) {
+    at += 5; // the selection: origin and index, two texts, and the hash
+    for (int text = 0; text < 2; ++text) {
+      uint32_t length = 0;
+      if (at + 4 > blob.size()) return 0;
+      std::memcpy(&length, blob.data() + at, 4);
+      if (length > kMaxStatePresetText) return 0;
+      at += 4 + (size_t) length;
+    }
+    at += 8;
+  }
+  return at < blob.size() ? at : 0;
+}
+
+/** [main-thread] The files a preset's state names, by setFile(), that are not
+ *  where it says: named where they are when they are in `folder`, the
+ *  preset's own. A preset sent with its sample beside it played the demo. */
+inline void findStateFilesIn(std::vector<uint8_t>& blob, const std::string& folder) {
+  const size_t at = stateBagAt(blob);
+  StateBag bag;
+  if (at == 0 || folder.empty() || !bag.deserialise(blob.data() + at, blob.size() - at)) return;
+  bool moved = false;
+  for (size_t i = 0; i < bag.size(); ++i) {
+    if (!bag.isFile(i)) continue;
+    const std::string key(bag.keyAt(i));
+    const std::string path = bag.getString(key.c_str(), "");
+    const std::string found = findMovedFile(path, {folder});
+    if (found.empty() || found == path) continue;
+    bag.setFile(key.c_str(), found);
+    moved = true;
+  }
+  if (!moved) return;
+  blob.resize(at);
+  bag.serialise(blob);
+}
+
 /** [main-thread] The blob, exactly as the host's save path writes it. */
 inline bool captureStateBlob(const Instance* inst, std::vector<uint8_t>& out) {
   out.clear();
@@ -2739,29 +3431,105 @@ inline bool captureStateBlob(const Instance* inst, std::vector<uint8_t>& out) {
   });
 }
 
+/** `bag` without the copies of our parameters an AudioProcessorValueTreeState
+ *  puts in it: copyState()'s "param.<id>", in a bag that has its "@type". And
+ *  the same in an entry that is such a bag whole, as setBytes() nests one, but
+ *  no deeper: a blob may come from anywhere. */
+inline StateBag withoutParameterCopies(const StateBag& bag, bool nested = true) {
+  const bool tree = bag.has("@type");
+  StateBag out;
+  int next = 0; // copyState() writes them in the table's order
+  for (size_t i = 0; i < bag.size(); ++i) {
+    const std::string& key = bag.keyAt(i);
+    if (tree && key.compare(0, 6, "param.") == 0) {
+      const auto isKey = [&key](int p) { return key.compare(6, std::string::npos, kDesc.params[p].id) == 0; };
+      int at = next < SONORE_NUM_PARAMS && isKey(next) ? next : 0;
+      while (at < SONORE_NUM_PARAMS && !isKey(at)) ++at;
+      if (at < SONORE_NUM_PARAMS) {
+        next = at + 1;
+        continue;
+      }
+    }
+    // copyState() writes "@type" first, which tells its bag from a sample's
+    // bytes without a try at reading them.
+    const std::vector<uint8_t>* bytes = nested ? bag.getBytes(key.c_str()) : nullptr;
+    StateBag inner;
+    size_t end = 0;
+    if (bytes && bytes->size() > 13 && std::memcmp(bytes->data() + 4, "\5\0\0\0@type", 9) == 0 &&
+        inner.deserialise(bytes->data(), bytes->size(), &end) && end == bytes->size()) {
+      std::vector<uint8_t> rest;
+      withoutParameterCopies(inner, false).serialise(rest);
+      out.setBytes(key.c_str(), rest.data(), rest.size());
+    } else {
+      out.copyEntry(key.c_str(), bag);
+    }
+  }
+  return out;
+}
+
 /**
  * [main-thread] A hash of the SOUND: the parameters and the DSP's own state,
  * not the editor size, the bypass or the selection. What "modified" is
  * judged by, so resizing the window or bypassing the track does not mark a
- * preset changed. `numParams` fewer than this build's is the hash an older
- * build with that many parameters gave the same sound.
+ * preset changed. Saved with a session, so it stays as it is.
+ *
+ * The parameters once: a DSP that saves its AudioProcessorValueTreeState has
+ * them in its bag again, and there they follow a preset only with the next
+ * block, so every factory preset read as modified a moment after it was
+ * loaded.
  */
-inline uint64_t presetSoundHash(const Instance* inst, int numParams) {
+inline uint64_t soundHashOf(const std::vector<float>& values, const StateBag& bag) {
+  return wholeSoundHashOf(values, withoutParameterCopies(bag));
+}
+
+/** [main-thread] The same with whatever the bag holds: what sessions were
+ *  saved with before. A bag without a tree in it hashes the same by both. */
+inline uint64_t wholeSoundHashOf(const std::vector<float>& values, const StateBag& bag) {
   uint64_t h = 1469598103934665603ull; // FNV-1a
   auto mix = [&h](const void* data, size_t size) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
   };
-  for (int i = 0; i < SONORE_NUM_PARAMS && i < numParams; ++i) {
-    const float v = inst->params[i];
-    mix(&v, sizeof(v));
-  }
-  StateBag bag;
-  saveDspState(inst->dsp, bag);
+  for (const float v : values) mix(&v, sizeof(v));
   std::vector<uint8_t> bytes;
-  bag.serialise(bytes);
+  bag.serialise(bytes, /*marks=*/false); // what it was before a build that marks them
   mix(bytes.data(), bytes.size());
   return h;
+}
+
+/** [main-thread] soundHashOf() what this instance plays now. */
+inline uint64_t presetSoundHash(const Instance* inst) {
+  std::vector<float> values;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) values.push_back(settingOf(*inst, i));
+  StateBag bag;
+  saveDspState(inst->dsp, bag);
+  return soundHashOf(values, bag);
+}
+
+/** [main-thread] soundHashOf() what a state blob holds, as this build would
+ *  play it: a parameter the blob is older than stands at its default. False
+ *  for one that would be refused. */
+inline bool stateSoundHash(const std::vector<uint8_t>& blob, uint64_t* hash) {
+  StateHeader h{};
+  if (blob.size() < sizeof(h)) return false;
+  std::memcpy(&h, blob.data(), sizeof(h));
+  if (std::memcmp(h.magic, "SNRS", 4) != 0 || h.version > kStateVersion || h.numParams > (uint32_t) kMaxParams ||
+      blob.size() < sizeof(h) + 4 * (size_t) h.numParams)
+    return false;
+  std::vector<float> values;
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    float v = kDesc.params[i].defaultValue;
+    if ((uint32_t) i < h.numParams) {
+      std::memcpy(&v, blob.data() + sizeof(h) + 4 * (size_t) i, 4);
+      v = clampToRange(kDesc.params[i], v);
+    }
+    values.push_back(v);
+  }
+  StateBag bag;
+  const size_t at = stateBagAt(blob);
+  if (at != 0 && !bag.deserialise(blob.data() + at, blob.size() - at)) return false;
+  *hash = soundHashOf(values, bag);
+  return true;
 }
 
 /**
@@ -2869,15 +3637,10 @@ inline std::string factoryPresetFile(int index) {
   return fileExists(path) ? path : std::string();
 }
 
-/**
- * [main-thread] After the PLUGIN loaded a preset (its own browser, not the
- * host's): tell a CLAP host which one, through clap_host_preset_load's
- * "loaded", so the host's preset browser can show the same preset as the
- * plugin's. A preset the host loaded through preset-load is not reported
- * back -- the host already knows.
- */
-inline void announcePresetToHost(Instance* inst, const PresetManager::Selection& selection) {
-  if (inst->onPresetSelected) inst->onPresetSelected(inst->formatContext);
+/** [main-thread] Tell a CLAP host which preset the plugin is on, through
+ *  clap_host_preset_load's "loaded", so that the host's preset browser can
+ *  show the same one as the plugin's. */
+inline void tellClapHostThePreset(Instance* inst, const PresetManager::Selection& selection) {
   if (!inst->host) return;
   const auto* ext = static_cast<const clap_host_preset_load_t*>(
       inst->host->get_extension(inst->host, CLAP_EXT_PRESET_LOAD));
@@ -2899,6 +3662,14 @@ inline void announcePresetToHost(Instance* inst, const PresetManager::Selection&
   }
 }
 
+/** [main-thread] After the PLUGIN loaded a preset (its own browser, not the
+ *  host's). A preset the host loaded through preset-load is not reported
+ *  back -- the host already knows. */
+inline void announcePresetToHost(Instance* inst, const PresetManager::Selection& selection) {
+  if (inst->onPresetSelected) inst->onPresetSelected(inst->formatContext);
+  tellClapHostThePreset(inst, selection);
+}
+
 /** The descriptor's identity, as the preset files carry it. */
 inline PresetManager::Identity presetIdentity() {
   PresetManager::Identity id;
@@ -2917,6 +3688,7 @@ inline PresetManager& presetsOf(Instance* inst) {
   PresetManager& presets = inst->presets;
   if (presets.isConfigured()) return presets;
   presets.configure(presetIdentity());
+  presets.store().setFileFinder(findStateFilesIn);
   PresetManager::Hooks hooks;
   hooks.saveState = [inst](std::vector<uint8_t>& out) { return captureStateBlob(inst, out); };
   hooks.loadState = [inst](const std::vector<uint8_t>& blob, PresetManager::LoadScope scope, std::string* why) {
@@ -2928,6 +3700,25 @@ inline PresetManager& presetsOf(Instance* inst) {
   hooks.loaded = [inst](const PresetManager::Selection& s) { announcePresetToHost(inst, s); };
   presets.setHooks(std::move(hooks));
   return presets;
+}
+
+/** [main-thread] After a session loaded: it says which preset it was made
+ *  from, and the host cannot read that. One of the user's that is not on
+ *  this computer is a file the host could not open, and goes unsaid. */
+inline void announceRestoredPreset(Instance* inst) {
+  const PresetManager::Selection selection = inst->presets.selection();
+  if (selection.origin == PresetManager::Origin::User) {
+    // Its folder is known once the presets are set up, which a plugin on none
+    // of the user's does without. A name, and not a way out of that folder:
+    // it came with the session.
+    if (selection.fileName.empty() || selection.fileName.find_first_of("/\\:") != std::string::npos ||
+        !fileExists(joinPath(presetsOf(inst).store().folder(), selection.fileName)))
+      return;
+  } else if (selection.origin == PresetManager::Origin::Factory &&
+             (!kDesc.presets || selection.factoryIndex < 0 || selection.factoryIndex >= kDesc.numPresets)) {
+    return;
+  }
+  tellClapHostThePreset(inst, selection);
 }
 
 // ── Latency ──────────────────────────────────────────────────────────────────
@@ -2942,7 +3733,9 @@ inline PresetManager& presetsOf(Instance* inst) {
 /** Whether T reports a latency: true when it declares
  *  `int latencySamples() const`, in samples at the current rate. The wrapper
  *  reports it to the host, delays the bypass dry path by it, and asks for a
- *  restart when it changes. Without the const it is not seen, which a
+ *  restart when it changes. It is read straight after prepare(), before any
+ *  block: one that follows a parameter is worked out there too, from
+ *  ProcessSpec::params. Without the const it is not seen, which a
  *  static_assert below reports. */
 template <typename T, typename = void>
 struct HasLatency : std::false_type {};
@@ -2960,6 +3753,13 @@ inline uint32_t dspLatency(const T& dsp) {
     (void) dsp;
     return 0;
   }
+}
+
+/** [main-thread] dspLatency() as a host asks for it, outside process(): 0 when
+ *  the DSP threw. */
+template <typename T>
+inline uint32_t askLatency(const T& dsp) {
+  return unlessThrown((uint32_t) 0, [&] { return dspLatency(dsp); });
 }
 
 // ── Gain reduction ───────────────────────────────────────────────────────────
@@ -3050,6 +3850,7 @@ inline void markDirtyIfNeeded(Instance* inst) {
     inst->stateDirty = false;
     return;
   }
+  announceNoteNamesIfChanged(inst); // a kit was loaded, say
   if (const auto* ext = static_cast<const clap_host_state_t*>(
           inst->host->get_extension(inst->host, CLAP_EXT_STATE))) {
     ext->mark_dirty(inst->host);
@@ -3111,7 +3912,7 @@ inline void reportOutputGuard(Instance* inst) {
  */
 inline void announceLatency(Instance* inst) {
   if (!HasLatency<SonoreDsp>::value) return;
-  const uint32_t latency = dspLatency(inst->dsp);
+  const uint32_t latency = askLatency(inst->dsp);
   if (latency == inst->reportedLatency) return;
   inst->reportedLatency = latency;
   if (!inst->host) return;
@@ -3142,8 +3943,13 @@ inline void requestRestartIfLatencyChanged(Instance* inst) {
   }
 }
 
+/** [main-thread] While the plugin is active, what it was activated with: CLAP
+ *  lets the latency move in activate() and nowhere else. It answered with the
+ *  DSP's of the moment, which a host that asks before it restarts the plugin
+ *  lined the song up by, with the bypass still as late as before. */
 inline uint32_t latencyGet(const clap_plugin_t* plugin) {
-  return dspLatency(self(plugin)->dsp);
+  const Instance* inst = self(plugin);
+  return inst->activated && HasLatency<SonoreDsp>::value ? inst->reportedLatency : askLatency(inst->dsp);
 }
 inline const clap_plugin_latency_t kLatencyExt = {latencyGet};
 
@@ -3154,8 +3960,10 @@ inline const clap_plugin_latency_t kLatencyExt = {latencyGet};
 // renders. Same trait pattern as latency: a DSP that rings declares
 // `tailSamples()`, everything else neither declares nor pays for it.
 /** Whether T rings on after its input stops: true when it declares
- *  `tailSamples() const`, in samples. Like latencySamples, a declaration
- *  without the const is not seen, and a static_assert below says so. */
+ *  `tailSamples() const`, in samples. Like latencySamples, it is read straight
+ *  after prepare(), so one that follows a parameter is worked out there from
+ *  ProcessSpec::params as well; and a declaration without the const is not
+ *  seen, and a static_assert below says so. */
 template <typename T, typename = void>
 struct HasTail : std::false_type {};
 /** The match for HasTail: T declares `tailSamples() const`. */
@@ -3186,6 +3994,47 @@ template <typename T, typename = void>
 struct AnyGainReduction : std::false_type {};
 template <typename T>
 struct AnyGainReduction<T, std::void_t<decltype(std::declval<T&>().gainReduction())>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyReadout : std::false_type {};
+template <typename T>
+struct AnyReadout<T, std::void_t<decltype(std::declval<T&>().readout(0))>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyNoteName : std::false_type {};
+template <typename T>
+struct AnyNoteName<T, std::void_t<decltype(std::declval<T&>().noteName(0))>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyLoadState : std::false_type {};
+template <typename T>
+struct AnyLoadState<T, std::void_t<decltype(std::declval<T&>().loadState(std::declval<StateBag&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyTransport : std::false_type {};
+template <typename T>
+struct AnyTransport<T, std::void_t<decltype(std::declval<T&>().setTransport(std::declval<TransportInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyHostInfo : std::false_type {};
+template <typename T>
+struct AnyHostInfo<T, std::void_t<decltype(std::declval<T&>().setHostInfo(std::declval<HostInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyTrackInfo : std::false_type {};
+template <typename T>
+struct AnyTrackInfo<T, std::void_t<decltype(std::declval<T&>().setTrackInfo(std::declval<TrackInfo&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyPitchBendRange : std::false_type {};
+template <typename T>
+struct AnyPitchBendRange<T, std::void_t<decltype(std::declval<T&>().pitchBendRange((float*) nullptr))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyVoiceCapacity : std::false_type {};
+template <typename T>
+struct AnyVoiceCapacity<T, std::void_t<decltype(std::declval<T&>().voiceCapacity())>> : std::true_type {};
+template <typename T, typename = void>
+struct AnyVoiceCount : std::false_type {};
+template <typename T>
+struct AnyVoiceCount<T, std::void_t<decltype(std::declval<T&>().voiceCount())>> : std::true_type {};
 } // namespace hookdetail
 static_assert(HasLatency<SonoreDsp>::value || !hookdetail::AnyLatency<SonoreDsp>::value,
               "SonoreDsp::latencySamples() must be const -- `int latencySamples() const` -- or no "
@@ -3199,16 +4048,67 @@ static_assert(HasStateBag<SonoreDsp>::value || !hookdetail::AnySaveState<SonoreD
 static_assert(HasGainReduction<SonoreDsp>::value || !hookdetail::AnyGainReduction<SonoreDsp>::value,
               "SonoreDsp::gainReduction() must be const -- `float gainReduction() const` -- or no "
               "wrapper sees it and the meter reads no reduction");
+static_assert(HasReadout<SonoreDsp>::value || !hookdetail::AnyReadout<SonoreDsp>::value,
+              "SonoreDsp::readout() must be const -- `float readout(int index) const` -- or no "
+              "wrapper sees it and every read-only parameter stays at its default");
+static_assert(HasNoteNames<SonoreDsp>::value || !hookdetail::AnyNoteName<SonoreDsp>::value,
+              "SonoreDsp::noteName() must be `std::string noteName(int key) const`, or no wrapper "
+              "sees it and the host's piano roll shows no names");
+static_assert(HasStateBag<SonoreDsp>::value || !hookdetail::AnyLoadState<SonoreDsp>::value,
+              "SonoreDsp::loadState() needs its other half -- `void saveState(sonore::StateBag&) const` "
+              "-- or nothing is saved and it is never called");
+static_assert(WantsTransport<SonoreDsp>::value || !hookdetail::AnyTransport<SonoreDsp>::value,
+              "SonoreDsp::setTransport() must take a const reference -- `void setTransport(const "
+              "sonore::TransportInfo&)` -- or no wrapper sees it and the tempo never arrives");
+static_assert(WantsHostInfo<SonoreDsp>::value || !hookdetail::AnyHostInfo<SonoreDsp>::value,
+              "SonoreDsp::setHostInfo() must take a const reference -- `void setHostInfo(const "
+              "sonore::HostInfo&)` -- or no wrapper sees it");
+static_assert(WantsTrackInfo<SonoreDsp>::value || !hookdetail::AnyTrackInfo<SonoreDsp>::value,
+              "SonoreDsp::setTrackInfo() must take a const reference -- `void setTrackInfo(const "
+              "sonore::TrackInfo&)` -- or no wrapper sees it");
+static_assert(HasPitchBendRange<SonoreDsp>::value || !hookdetail::AnyPitchBendRange<SonoreDsp>::value,
+              "SonoreDsp::pitchBendRange() must be `float pitchBendRange(const float* params) const`, "
+              "or no wrapper sees it and the wheel bends by 2 semitones");
+static_assert(HasVoiceCapacity<SonoreDsp>::value || !hookdetail::AnyVoiceCapacity<SonoreDsp>::value,
+              "SonoreDsp::voiceCapacity() must be const, or no wrapper sees it");
+static_assert(HasVoiceCount<SonoreDsp>::value || !hookdetail::AnyVoiceCount<SonoreDsp>::value,
+              "SonoreDsp::voiceCount() must be const, or no wrapper sees it");
+// The forms of process() are alternatives: one is called for a block, and what
+// another would have been handed is not. wasm_abi.h refuses the same two.
+static_assert(!TakesMidi<SonoreDsp>::value || !TakesSidechain<SonoreDsp>::value ||
+                  TakesContext<SonoreDsp>::value,
+              "SonoreDsp declares process() with a MidiBuffer& and process() with a sidechain, and "
+              "only one of them would be called. For both inputs at once declare `void "
+              "process(sonore::ProcessContext&, const float* params)`: it is handed the two");
+static_assert(!TakesDouble<SonoreDsp>::value || TakesDoubleCtx<SonoreDsp>::value ||
+                  !(TakesMidi<SonoreDsp>::value || TakesSidechain<SonoreDsp>::value ||
+                    TakesContext<SonoreDsp>::value),
+              "SonoreDsp::process(AudioBlock<double>&, const float*) is handed no MIDI, no sidechain "
+              "and no aux outputs, which the float form reads, so a 64-bit host would run the plugin "
+              "without them. Declare `void process(sonore::ProcessContextT<double>&, const float* "
+              "params)` instead");
 
 template <typename T>
 inline uint32_t dspTail(const T& dsp) {
   if constexpr (HasTail<T>::value) {
-    const int n = dsp.tailSamples();
-    return n > 0 ? (uint32_t) n : 0u;
+    // In the DSP's own type. Through an int, the largest uint32_t -- how a
+    // tail that never ends is usually said -- was -1, and told to the host as
+    // none at all: a drone was cut off where the song stopped. INT32_MAX and
+    // more is "infinite" to a CLAP host.
+    const auto n = dsp.tailSamples();
+    if (!(n > 0)) return 0u;
+    return (double) n >= 2147483647.0 ? 2147483647u : (uint32_t) n;
   } else {
     (void) dsp;
     return 0;
   }
+}
+
+/** [main-thread] dspTail() as a host asks for it, outside process(): 0 when the
+ *  DSP threw. */
+template <typename T>
+inline uint32_t askTail(const T& dsp) {
+  return unlessThrown((uint32_t) 0, [&] { return dspTail(dsp); });
 }
 
 /**
@@ -3248,7 +4148,7 @@ inline void announceTailIfChanged(Instance* inst) {
 }
 
 inline uint32_t tailGet(const clap_plugin_t* plugin) {
-  return dspTail(self(plugin)->dsp);
+  return askTail(self(plugin)->dsp);
 }
 inline const clap_plugin_tail_t kTailExt = {tailGet};
 
@@ -3322,11 +4222,32 @@ inline bool pluginInit(const clap_plugin_t* plugin) {
 inline void pluginDestroy(const clap_plugin_t* plugin) {
   Instance* inst = self(plugin);
   inst->~Instance();
-  std::free(inst);
+  ::sonore::detail::freeAlignedBlock(inst);
+}
+
+/** [main-thread, inactive] The spare main output, for the block size and the
+ *  width the instance has now. */
+inline void prepareSpareOutput(Instance* inst) {
+  if (numAuxOutputs() == 0) return;
+  const uint32_t channels = inst->mainChannels < kMaxAudioChannels ? inst->mainChannels : kMaxAudioChannels;
+  const size_t n = (size_t) channels * inst->maxFrames;
+  inst->spareOut.assign(n, 0.0f);
+  if constexpr (supportsDouble()) inst->spareOut64.assign(n, 0.0);
+}
+
+/** Whether a block is in 64 bits: as the first of its outputs that has any
+ *  buffers says. The main one may be switched off. */
+inline bool isDoubleBlock(const clap_process_t* process) {
+  for (uint32_t i = 0; i < process->audio_outputs_count; ++i) {
+    if (process->audio_outputs[i].data32) return false;
+    if (process->audio_outputs[i].data64) return true;
+  }
+  return false;
 }
 
 inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
                            uint32_t /*minFrames*/, uint32_t maxFrames) {
+  if (!canPrepareFor(sampleRate, maxFrames)) return false; // and nothing changed
   Instance* inst = self(plugin);
   inst->sampleRate = sampleRate;
   inst->maxFrames = maxFrames;
@@ -3340,11 +4261,16 @@ inline bool pluginActivate(const clap_plugin_t* plugin, double sampleRate,
   discardEvents(inst);
   forgetHostNotes(inst);
   requeueWideMods(inst);
-  prepareDsp(inst); // the one place allocation is allowed
-  inst->bypass.prepare(sampleRate, maxFrames, dspLatency(inst->dsp), inst->mainChannels);
-  if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
-  if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
-    inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
+  inst->activated = false; // and stays so when this fails
+  if (!makeReady(inst, [&] {
+        prepareDsp(inst); // the one place allocation is allowed
+        inst->bypass.prepare(sampleRate, maxFrames, dspLatency(inst->dsp), inst->mainChannels);
+        if (TakesSidechain<SonoreDsp>::value) inst->scSilence.assign(maxFrames > 0 ? maxFrames : 1, 0.0f);
+        if constexpr (TakesSidechain<SonoreDsp>::value && supportsDouble()) // see numAuxOutputs()
+          inst->scSilence64.assign(maxFrames > 0 ? maxFrames : 1, 0.0);
+        prepareSpareOutput(inst);
+      }))
+    return false;
   // The one moment changed() may be called.
   announceLatency(inst);
   inst->activated = true;
@@ -3359,8 +4285,10 @@ inline void pluginDeactivate(const clap_plugin_t* plugin) { self(plugin)->activa
 inline bool pluginStartProcessing(const clap_plugin_t*) { return true; }
 inline void pluginStopProcessing(const clap_plugin_t*) {}
 
-inline void pluginReset(const clap_plugin_t* plugin) {
-  Instance* inst = self(plugin);
+/** Everything the plugin remembers of what it has played, gone; everything it
+ *  has been set to, kept. CLAP's reset(), and what VST3 says by stopping the
+ *  processing. */
+inline void resetInstance(Instance* inst) {
   discardEvents(inst);
   forgetHostNotes(inst);
   requeueWideMods(inst);
@@ -3370,13 +4298,16 @@ inline void pluginReset(const clap_plugin_t* plugin) {
   // test caught the difference as telemetry that drifted by a few percent for
   // several blocks after every reset, which is the sort of wrongness that
   // never quite looks like a bug.
-  inst->bypass.mix = inst->bypass.engaged ? 1.0f : 0.0f;
+  inst->bypass.now = inst->bypass.engaged;
+  inst->bypass.mix = inst->bypass.now ? 1.0f : 0.0f;
   inst->bypass.pos = 0;
   for (uint32_t c = 0; c < kMaxAudioChannels; ++c)
     for (BypassState::RingSample& v : inst->bypass.ring[c]) v = 0;
   // On the audio thread: the DSP's reset() if it has one, prepare() if not.
   resetDsp(inst);
 }
+
+inline void pluginReset(const clap_plugin_t* plugin) { resetInstance(self(plugin)); }
 
 /** constant_mask is an OUTPUT field on an output buffer: the plugin says
  *  which channels it left constant. The main port always said 0; the aux
@@ -3477,6 +4408,26 @@ inline void finishProcess(Instance* inst, const clap_process_t* process, uint32_
       if (slot.released) slot.id = -1;
     }
   }
+
+  // The readings this block ended on, last in the list because they are last in
+  // time. Marked not to be recorded: a meter that moved is nobody's edit, and a
+  // host that wrote it down would play a gain reduction back at the plugin.
+  publishReadouts(inst, [process, frames](int index, float value) {
+    if (!process->out_events) return false;
+    clap_event_param_value_t ev{};
+    ev.header.size = sizeof(ev);
+    ev.header.time = frames - 1;
+    ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    ev.header.type = CLAP_EVENT_PARAM_VALUE;
+    ev.header.flags = CLAP_EVENT_DONT_RECORD;
+    ev.param_id = (clap_id) index;
+    ev.note_id = -1;
+    ev.port_index = -1;
+    ev.channel = -1;
+    ev.key = -1;
+    ev.value = value;
+    return process->out_events->try_push(process->out_events, &ev.header);
+  });
 
   // The latency may have moved this block. A plugin cannot announce that from
   // here -- it asks to be restarted, which is thread-safe and therefore legal
@@ -3580,62 +4531,33 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // the shared exact ring), aux buses, meters -- at the host's precision, and
   // finishProcess() after it, which this path once returned before.
   if constexpr (supportsDouble()) {
-    if (!out->data32 && out->data64 && out->channel_count >= 1) {
-      uint32_t nch64 = inst->mainChannels;
-      if (out->channel_count < nch64) nch64 = out->channel_count;
-      if (nch64 > kMaxAudioChannels) nch64 = kMaxAudioChannels;
+    if (isDoubleBlock(process)) {
       double* chans64[kMaxAudioChannels];
-      for (uint32_t c = 0; c < nch64; ++c) chans64[c] = out->data64[c];
-      for (uint32_t c = nch64; c < out->channel_count; ++c)
-        if (out->data64[c]) std::memset(out->data64[c], 0, sizeof(double) * frames);
-
-      if (kDesc.isInstrument) {
-        for (uint32_t c = 0; c < nch64; ++c)
-          std::memset(chans64[c], 0, sizeof(double) * frames);
-      } else if (process->audio_inputs_count > 0 && process->audio_inputs[0].data64 &&
-                 process->audio_inputs[0].channel_count > 0) {
-        const clap_audio_buffer_t* in = &process->audio_inputs[0];
-        for (uint32_t c = 0; c < nch64; ++c) {
-          const double* src = in->data64[c < in->channel_count ? c : in->channel_count - 1];
-          if (src && src != chans64[c]) std::memcpy(chans64[c], src, sizeof(double) * frames);
-        }
-      } else {
-        // No input to copy -- none connected, or one with no channels, whose
-        // count - 1 would have indexed channel 4294967295. Silence, not
-        // whatever the output buffer held.
-        for (uint32_t c = 0; c < nch64; ++c)
-          std::memset(chans64[c], 0, sizeof(double) * frames);
+      const uint32_t nch64 = processdetail::mainOutputRows(out->data64, out->channel_count, inst->mainChannels,
+                                                           frames, inst->spareOut64, chans64);
+      if (nch64 == 0) {
+        discardEvents(inst);
+        requeueWideMods(inst);
+        return CLAP_PROCESS_CONTINUE;
       }
+      const clap_audio_buffer_t* const in = !kDesc.isInstrument && process->audio_inputs_count > 0
+                                                ? &process->audio_inputs[0] : nullptr;
+      processdetail::mainInputRows(in ? in->data64 : nullptr, in ? in->channel_count : 0, chans64, nch64, frames);
 
       sendTransport(inst->dsp, readTransport(process->transport));
 
-      double* zero64 = inst->scSilence64.empty() ? nullptr : inst->scSilence64.data();
-      double* scChans64[2] = {zero64, zero64};
-      if (process->audio_inputs_count > 1 && process->audio_inputs[1].data64 &&
-          process->audio_inputs[1].channel_count > 0) {
-        const clap_audio_buffer_t* sc = &process->audio_inputs[1];
-        scChans64[0] = sc->data64[0];
-        scChans64[1] = sc->data64[sc->channel_count > 1 ? 1 : 0];
-      }
-      AudioBlock<double> scBlock64(scChans64, 2, scChans64[0] ? frames : 0);
+      const clap_audio_buffer_t* const sc = process->audio_inputs_count > 1 ? &process->audio_inputs[1] : nullptr;
+      double* scChans64[2];
+      AudioBlock<double> scBlock64 = processdetail::sidechainBlock(
+          sc ? sc->data64 : nullptr, sc ? sc->channel_count : 0, inst->scSilence64, scChans64, frames);
 
       AudioBlock<double>* const auxBlocks64 = inst->aux64.blocks;
       const uint32_t nAux64 = numAuxOutputs();
       for (uint32_t b = 0; b < nAux64; ++b) {
-        double** const auxRow = inst->aux64.row(b);
-        uint32_t width = 0;
-        const uint32_t portIndex = 1 + b;
-        if (portIndex < process->audio_outputs_count) {
-          const clap_audio_buffer_t& ab = process->audio_outputs[portIndex];
-          if (ab.data64) {
-            width = ab.channel_count;
-            const uint32_t want = auxBusChannels(b);
-            if (width > want) width = want;
-            if (width > kMaxAudioChannels) width = kMaxAudioChannels;
-            for (uint32_t c = 0; c < width; ++c) auxRow[c] = ab.data64[c];
-          }
-        }
-        auxBlocks64[b] = AudioBlock<double>(auxRow, width, width ? frames : 0);
+        const clap_audio_buffer_t* const ab =
+            1 + b < process->audio_outputs_count ? &process->audio_outputs[1 + b] : nullptr;
+        auxBlocks64[b] = processdetail::auxOutputBlock(ab ? ab->data64 : nullptr, ab ? ab->channel_count : 0,
+                                                       auxBusChannels(b), inst->aux64.row(b), frames);
       }
 
       uint8_t roles64[kMaxAudioChannels];
@@ -3652,11 +4574,12 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
                                     inst->offline,
                                     &inst->noteIdsIn,
                                     &inst->endedNotes,
-                                    &inst->paramMods};
+                                    &inst->paramMods,
+                                    &inst->chokesIn};
       bypassCapture(inst->bypass, chans64, nch64, frames);
       inst->spectrumIn.push(chans64, nch64, frames); // what the DSP is about to hear
       trackNotes(inst->notes, ctx64.midi);
-      runDspCtx64(inst->dsp, ctx64, blockParams);
+      if (canRunDsp(inst, ctx64)) runDspCtx64(inst->dsp, ctx64, blockParams, demoClockOf(*inst));
       bypassApply(inst->bypass, chans64, nch64, frames);
       guardOutputs(inst, chans64, nch64, auxBlocks64, nAux64, frames);
       inst->spectrumOut.push(chans64, nch64, frames);
@@ -3676,54 +4599,27 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
     }
   }
 
-  if (!out->data32 || out->channel_count < 1) {
+  // The block is as wide as BOTH sides agree on: the negotiated width, capped
+  // by what the host actually delivered this call.
+  float* chans[kMaxAudioChannels];
+  const uint32_t nch = processdetail::mainOutputRows(out->data32, out->channel_count, inst->mainChannels, frames,
+                                                     inst->spareOut, chans);
+  if (nch == 0) {
     discardEvents(inst);
     requeueWideMods(inst);
     return CLAP_PROCESS_CONTINUE;
   }
-
-  // The block is as wide as BOTH sides agree on: the negotiated width, capped
-  // by what the host actually delivered this call.
-  uint32_t nch = inst->mainChannels;
-  if (out->channel_count < nch) nch = out->channel_count;
-  if (nch > kMaxAudioChannels) nch = kMaxAudioChannels;
-  float* chans[kMaxAudioChannels];
-  for (uint32_t c = 0; c < nch; ++c) chans[c] = out->data32[c];
-  // Channels past the ones the DSP writes are the host's and undefined on
-  // entry. Silence, not whatever the buffer held: a stereo plugin on a
-  // four-channel bus played the host's stale memory on the other two.
-  for (uint32_t c = nch; c < out->channel_count; ++c)
-    if (out->data32[c]) std::memset(out->data32[c], 0, sizeof(float) * frames);
-
-  if (kDesc.isInstrument) {
-    // A synth writes; it never reads an input that doesn't exist.
-    for (uint32_t c = 0; c < nch; ++c) std::memset(chans[c], 0, sizeof(float) * frames);
-  } else if (process->audio_inputs_count > 0 && process->audio_inputs[0].data32 &&
-             process->audio_inputs[0].channel_count > 0) {
-    // Copy input to output when the host didn't give us in-place buffers.
-    const clap_audio_buffer_t* in = &process->audio_inputs[0];
-    for (uint32_t c = 0; c < nch; ++c) {
-      const float* src = in->data32[c < in->channel_count ? c : in->channel_count - 1];
-      if (src && src != chans[c]) std::memcpy(chans[c], src, sizeof(float) * frames);
-    }
-  } else {
-    // No input to copy -- none connected, or one with no channels, whose
-    // count - 1 would have indexed channel 4294967295. Silence, not whatever
-    // the output buffer held.
-    for (uint32_t c = 0; c < nch; ++c) std::memset(chans[c], 0, sizeof(float) * frames);
-  }
+  // A synth writes; it never reads an input that doesn't exist.
+  const clap_audio_buffer_t* const in = !kDesc.isInstrument && process->audio_inputs_count > 0
+                                            ? &process->audio_inputs[0] : nullptr;
+  processdetail::mainInputRows(in ? in->data32 : nullptr, in ? in->channel_count : 0, chans, nch, frames);
 
   sendTransport(inst->dsp, readTransport(process->transport));
 
-  float* zero = inst->scSilence.empty() ? nullptr : inst->scSilence.data();
-  float* scChans[2] = {zero, zero};
-  if (process->audio_inputs_count > 1 && process->audio_inputs[1].data32 &&
-      process->audio_inputs[1].channel_count > 0) {
-    const clap_audio_buffer_t* sc = &process->audio_inputs[1];
-    scChans[0] = sc->data32[0];
-    scChans[1] = sc->data32[sc->channel_count > 1 ? 1 : 0];
-  }
-  AudioBlock<float> scBlock(scChans, 2, scChans[0] ? frames : 0);
+  const clap_audio_buffer_t* const sc = process->audio_inputs_count > 1 ? &process->audio_inputs[1] : nullptr;
+  float* scChans[2];
+  AudioBlock<float> scBlock = processdetail::sidechainBlock(sc ? sc->data32 : nullptr, sc ? sc->channel_count : 0,
+                                                            inst->scSilence, scChans, frames);
 
   AudioBlock<float> block(chans, nch, frames);
 
@@ -3737,20 +4633,10 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   AudioBlock<float>* const auxBlocks = inst->aux32.blocks;
   const uint32_t nAux = numAuxOutputs();
   for (uint32_t b = 0; b < nAux; ++b) {
-    float** const auxRow = inst->aux32.row(b);
-    const uint32_t portIndex = 1 + b;
-    uint32_t width = 0;
-    if (portIndex < process->audio_outputs_count) {
-      const clap_audio_buffer_t& ab = process->audio_outputs[portIndex];
-      if (ab.data32) {
-        width = ab.channel_count;
-        const uint32_t want = auxBusChannels(b);
-        if (width > want) width = want;
-        if (width > kMaxAudioChannels) width = kMaxAudioChannels;
-        for (uint32_t c = 0; c < width; ++c) auxRow[c] = ab.data32[c];
-      }
-    }
-    auxBlocks[b] = AudioBlock<float>(auxRow, width, width ? frames : 0);
+    const clap_audio_buffer_t* const ab =
+        1 + b < process->audio_outputs_count ? &process->audio_outputs[1 + b] : nullptr;
+    auxBlocks[b] = processdetail::auxOutputBlock(ab ? ab->data32 : nullptr, ab ? ab->channel_count : 0,
+                                                 auxBusChannels(b), inst->aux32.row(b), frames);
   }
 
   inst->midiOut.clear();
@@ -3767,7 +4653,8 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
                      inst->offline,
                      &inst->noteIdsIn,
                      &inst->endedNotes,
-                     &inst->paramMods};
+                     &inst->paramMods,
+                     &inst->chokesIn};
   // Stash the dry input, run the DSP, then crossfade back to the dry if the
   // host has engaged the bypass.
   //
@@ -3781,7 +4668,7 @@ inline clap_process_status processBlock(Instance* inst, const clap_process_t* pr
   // The spectrum feeds: nothing at all until a page asks for one.
   inst->spectrumIn.push(chans, nch, frames); // what the DSP is about to hear
   trackNotes(inst->notes, ctx.midi);
-  runDspCtx(inst->dsp, ctx, blockParams);
+  if (canRunDsp(inst, ctx)) runDspCtx(inst->dsp, ctx, blockParams, demoClockOf(*inst));
   bypassApply(inst->bypass, chans, nch, frames);
   guardOutputs(inst, chans, nch, auxBlocks, nAux, frames);
   inst->spectrumOut.push(chans, nch, frames); // what the host hears
@@ -3889,18 +4776,30 @@ inline void sliceBuffer(const clap_audio_buffer_t& from, uint32_t offset, clap_a
 inline void advanceTransport(clap_event_transport_t& t, uint32_t frames, double sampleRate) {
   if (!(t.flags & CLAP_TRANSPORT_IS_PLAYING) || sampleRate <= 0.0) return;
   const double seconds = (double) frames / sampleRate;
-  if (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE)
-    t.song_pos_seconds += (clap_sectime) (seconds * (double) CLAP_SECTIME_FACTOR + 0.5);
+  // A step is added only when it is a number a position can take, and only
+  // where the sum stays one: an infinite tempo cast to an int64 was
+  // undefined, and a position at the top of the range overflowed.
+  const auto step = [](int64_t& pos, double ticks) {
+    if (!(ticks >= 0.0 && ticks < 9.0e15)) return;
+    const int64_t add = (int64_t) (ticks + 0.5);
+    if (pos <= INT64_MAX - add) pos += add;
+  };
+  if (t.flags & CLAP_TRANSPORT_HAS_SECONDS_TIMELINE) step(t.song_pos_seconds, seconds * (double) CLAP_SECTIME_FACTOR);
   if ((t.flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) && (t.flags & CLAP_TRANSPORT_HAS_TEMPO)) {
-    t.song_pos_beats +=
-        (clap_beattime) (seconds * t.tempo / 60.0 * (double) CLAP_BEATTIME_FACTOR + 0.5);
-    if ((t.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t.tsig_num > 0 && t.tsig_denom > 0) {
+    step(t.song_pos_beats, seconds * t.tempo / 60.0 * (double) CLAP_BEATTIME_FACTOR);
+    if ((t.flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t.tsig_num > 0 && t.tsig_denom > 0 &&
+        t.song_pos_beats > t.bar_start) {
       const clap_beattime bar =
           (clap_beattime) ((double) t.tsig_num * 4.0 / (double) t.tsig_denom *
                            (double) CLAP_BEATTIME_FACTOR);
-      while (bar > 0 && t.song_pos_beats >= t.bar_start + bar) {
-        t.bar_start += bar;
-        ++t.bar_number;
+      // Whole bars passed, by one division. A loop of one bar a turn hung
+      // the audio thread: an infinite tempo, or a host's bar start far
+      // behind its position, was billions of turns.
+      if (bar > 0) {
+        const uint64_t ahead = (uint64_t) t.song_pos_beats - (uint64_t) t.bar_start;
+        const uint64_t bars = ahead / (uint64_t) bar;
+        t.bar_start = (clap_beattime) ((uint64_t) t.bar_start + bars * (uint64_t) bar);
+        t.bar_number = (int32_t) (uint32_t) ((uint32_t) t.bar_number + (uint32_t) bars);
       }
     }
   }
@@ -4040,6 +4939,12 @@ inline void requestParamFlush(Instance* inst) {
     hostParams->request_flush(inst->host);
 }
 
+/** The same for a note, which only a block can play: a host that has stopped
+ *  calling process() is asked to start again. [main-thread] */
+inline void requestProcess(Instance* inst) {
+  if (inst->host && inst->host->request_process) inst->host->request_process(inst->host);
+}
+
 // ── Presets ──────────────────────────────────────────────────────────────────
 // Factory presets are compiled in (see presets.h), so the PLUGIN-location load
 // key is simply the preset's index; user presets, and the factory presets
@@ -4141,7 +5046,7 @@ inline const std::string& uiHtml() {
 inline std::string bridgeScriptFor(const Instance& inst) {
   std::vector<float> now(kDesc.numParams > 0 ? (size_t) kDesc.numParams : 0u);
   for (int i = 0; i < kDesc.numParams; ++i)
-    now[(size_t) i] = i < SONORE_NUM_PARAMS ? (float) inst.params[i] : kDesc.params[i].defaultValue;
+    now[(size_t) i] = i < SONORE_NUM_PARAMS ? shownValue(inst, i) : kDesc.params[i].defaultValue;
   return bridgeScript(kDesc, now.empty() ? nullptr : now.data());
 }
 
@@ -4161,8 +5066,15 @@ inline EditorChoice editorChoice() {
 #else
   const bool webAvailable = false;
 #endif
-  return chooseEditorBackend(kDesc.editor, hasWebPage(), gfx::NativeEditor::isAvailable(),
-                             webAvailable, gfx::NativeEditor::unavailableReason());
+  EditorKind wanted = kDesc.editor;
+  bool page = hasWebPage();
+#if defined(SONORE_LICENSED_BUILD)
+  // A code is typed into a page. Until there is a licence that is what opens,
+  // whatever editor the plugin has: its own never said what the plugin wanted.
+  if (webAvailable && !licenseGate().licensed()) wanted = EditorKind::Web, page = true;
+#endif
+  return chooseEditorBackend(wanted, page, gfx::NativeEditor::isAvailable(), webAvailable,
+                             gfx::NativeEditor::unavailableReason());
 }
 
 // Defined below, next to the rest of the context-menu plumbing. Declared here
@@ -4179,7 +5091,7 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
   gfx::EditorHost host;
   host.getParameter = [inst](int index) -> float {
     if (index < 0 || index >= SONORE_NUM_PARAMS) return 0.0f;
-    return inst->params[index];
+    return shownValue(*inst, index);
   };
   // uiMayWrite bounds by kDesc.numParams; params[] and uiEcho[] are sized
   // SONORE_NUM_PARAMS, and a release build loads a descriptor where the two
@@ -4222,6 +5134,10 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
     requestParamFlush(inst);
   };
 
+  host.indication = [inst](int index) -> const ParamIndication* {
+    return index >= 0 && index < SONORE_NUM_PARAMS ? &inst->indications[index] : nullptr;
+  };
+
   // Only for an instrument, and that is how the editor decides whether to show
   // a keyboard: an effect leaves these empty and gets no keys. Nothing has to
   // pass an "is this a synth" flag down three layers to arrive at the answer
@@ -4241,6 +5157,7 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
       const float scaled = velocity * 127.0f;
       e.value = scaled < 1.0f ? 1.0f : (scaled > 127.0f ? 127.0f : scaled);
       inst->uiEvents.push(e);
+      requestProcess(inst);
     };
     host.noteOff = [inst](int note) {
       if (note < 0 || note > 127) return;
@@ -4248,8 +5165,16 @@ inline gfx::EditorHost makeEditorHost(Instance* inst) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = note;
       inst->uiEvents.push(e);
+      requestProcess(inst);
     };
   }
+  if (wantsMidiIn())
+    host.sendMidi = [inst](const MidiMessage& m) {
+      UiEventQueue::Event e;
+      if (!UiEventQueue::Event::midi(m, &e)) return;
+      inst->uiEvents.push(e);
+      requestProcess(inst);
+    };
 
   // ── Right-click reaches the host's own parameter menu ────────────────────
   //
@@ -4302,6 +5227,8 @@ inline bool guiGetPreferredApi(const clap_plugin_t*, const char** api, bool* isF
   return true;
 }
 
+inline std::string userPresetScript(Instance& inst); // with the page's messages, below
+
 /**
  * Everything the page does not know yet, as one script.
  *
@@ -4318,14 +5245,22 @@ inline bool guiGetPreferredApi(const clap_plugin_t*, const char** api, bool* isF
 inline std::string uiTickScript(Instance& inst) {
   std::string js;
   for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
-    if (inst.uiEchoValid && inst.uiEcho[i] == inst.params[i]) continue;
-    inst.uiEcho[i] = inst.params[i];
+    const float shown = shownValue(inst, i);
+    if (inst.uiEchoValid && inst.uiEcho[i] == shown) continue;
+    inst.uiEcho[i] = shown;
     // jsNumber, not %g: hosts call setlocale(), and a locale that prints
     // "0,5" turns this call into a JS syntax error (see gui.h).
     char value[40], call[96];
-    jsNumber(value, sizeof(value), (double) inst.params[i]);
+    jsNumber(value, sizeof(value), (double) shown);
     std::snprintf(call, sizeof(call), "window.sonore.__update(%d,%s);", i, value);
     js += call;
+  }
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    const ParamIndication& said = inst.indications[i];
+    // A new page has no marks, and hears of the ones there are.
+    if (!inst.indicationNews[i] && (inst.uiEchoValid || said.colour() == 0)) continue;
+    inst.indicationNews[i] = false;
+    js += "window.sonore.__indicate(" + std::to_string(i) + "," + indicationToJs(said) + ");";
   }
   inst.uiEchoValid = true;
 
@@ -4360,14 +5295,17 @@ inline std::string uiTickScript(Instance& inst) {
     // bag at all.
     if (HasStateBag<SonoreDsp>::value) {
       StateBag bag;
-      saveDspState(inst.dsp, bag);
-      js += "window.sonore.__state(";
-      js += bagToJson(bag);
-      js += ");";
+      if (saveDspState(inst.dsp, bag)) {
+        js += "window.sonore.__state(";
+        js += bagToJson(bag);
+        js += ");";
+      }
     }
   }
 
-  inst.meter.pushGr(dspGainReduction(inst.dsp));
+  if (inst.pagePresets) js += userPresetScript(inst);
+
+  inst.meter.pushGr(unlessThrown(0.0f, [&] { return dspGainReduction(inst.dsp); }));
   inst.meter.tickNow(); // the time that passed: a 33 ms timer does not tick every 33 ms
   char lv[40], db[40], vu[40], gr[40], meterCall[200];
   jsNumber(lv, sizeof(lv), (double) inst.meter.level());
@@ -4422,6 +5360,12 @@ inline std::string uiTickScript(Instance& inst) {
     inst.uiLastLoad = cpuCall;
     js += cpuCall;
   }
+#if defined(SONORE_LICENSED_BUILD)
+  // Here, where every format's editor comes for its script. It was in CLAP's
+  // own clock: a VST3 dropped out every twelve seconds and never said what it
+  // wanted. Last, so that a page it cannot be put on loses nothing else.
+  js += licenceScript(inst.licenseUi);
+#endif
   return js;
 }
 
@@ -4449,16 +5393,8 @@ inline int64_t steadyNowMs() {
  */
 inline int64_t webviewParkAfterMs() {
   static const int64_t value = [] {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996) // read once, copied at once; nothing else writes it
-#endif
-    const char* env = std::getenv("SONORE_WEBVIEW_PARK_MS");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-    if (!env || !env[0]) return (int64_t) 30000;
-    return (int64_t) std::atoll(env);
+    const std::string env = pathio::environment("SONORE_WEBVIEW_PARK_MS");
+    return env.empty() ? (int64_t) 30000 : (int64_t) std::atoll(env.c_str());
   }();
   return value;
 }
@@ -4468,14 +5404,25 @@ inline int64_t webviewParkAfterMs() {
  *  shared code carries is cast back to the handle type this platform's
  *  backend declares -- used from set_parent, and again when a parked editor
  *  is shown. */
+#if defined(__linux__)
+inline void startEditorTimer(Instance* inst, uint32_t periodMs);
+#endif
 inline bool attachWebviewTo(Instance* inst, void* parent, uint32_t w, uint32_t h) {
 #if defined(_WIN32)
+  inst->webview.setScale(inst->guiScale);
   return inst->webview.create((HWND) parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
 #elif defined(__APPLE__) || defined(__ANDROID__)
   return inst->webview.create(parent, w, h, uiHtml(), bridgeScriptFor(*inst), kDesc.id);
 #else
-  return inst->webview.create((unsigned long) (uintptr_t) parent, w, h, uiHtml(),
-                              bridgeScriptFor(*inst), kDesc.id);
+  inst->webview.setScale(inst->guiScale);
+  if (!inst->webview.create((unsigned long) (uintptr_t) parent, w, h, uiHtml(),
+                            bridgeScriptFor(*inst), kDesc.id))
+    return false;
+  // Turned by the host where the host does not run GTK. One with no timers to
+  // give has to be one that does. There is no asking it, so there is nothing
+  // to refuse on.
+  startEditorTimer(inst, 16);
+  return true;
 #endif
 }
 #endif
@@ -4483,22 +5430,6 @@ inline bool attachWebviewTo(Instance* inst, void* parent, uint32_t w, uint32_t h
 /** Push whatever the page doesn't know yet. Runs on the main thread from the
  *  backend's ~30 Hz timer. */
 inline void guiTick(Instance* inst) {
-#if defined(SONORE_LICENSED_BUILD)
-  // Asserted from the TICK, not once at create: eval() is dropped while the
-  // webview is still starting or hidden, so a one-shot call at creation would
-  // be lost exactly on the slow machines where it matters. Re-evaluated only
-  // when the answer CHANGES, so the steady state costs one comparison.
-  if (!inst->guiIsNative) {
-    const int want = licenseGate().licensed() ? 1 : 0;
-    if (inst->licenseUi != want) {
-#if defined(SONORE_HAS_WEBVIEW_BACKEND)
-      inst->webview.eval(want ? license::overlayResultScript(true, "")
-                              : license::overlayScript(licenseGate().machine()));
-#endif
-      inst->licenseUi = want;
-    }
-  }
-#endif
   // The native editor pulls its own values and repaints itself; there is no
   // page to push a script into.
   if (inst->guiIsNative) {
@@ -4526,6 +5457,10 @@ inline void guiTick(Instance* inst) {
   // a file loaded meanwhile, all stale on screen. Held back here, the first
   // tick after show() sends everything that moved.
   if (inst->guiHiddenAtMs != 0) return;
+  if (!inst->pageOwed.empty()) {
+    inst->webview.eval(inst->pageOwed);
+    inst->pageOwed.clear();
+  }
   inst->webview.eval(uiTickScript(*inst));
 #else
   (void) inst;
@@ -4565,6 +5500,66 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
   return ext->popup(inst->host, &target, -1, x, y);
 }
 
+/** [main-thread] The answer to something the page asked: a file it chose, a
+ *  licence it was given. Said once, unlike the values the tick sends, which it
+ *  sends again when they are missed -- and a hidden page misses what it is
+ *  told (WebViewHost::eval on Windows). Kept, then, for the first tick after
+ *  the editor is shown: a page that was never answered waits for ever. */
+inline void answerPage(Instance* inst, const std::string& script) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (inst->guiHiddenAtMs != 0) inst->pageOwed += script;
+  else inst->webview.eval(script);
+#else
+  (void) inst;
+  (void) script;
+#endif
+}
+
+/**
+ * [main-thread] The user's answer to a dialog a page asked for, which `ask`
+ * shows over the window it is given. Empty when they changed their mind.
+ *
+ * False when the plugin itself is gone. The dialog runs a message loop, the
+ * host's messages come through it, and one of them may be the user removing
+ * the plugin or closing the project: every wrapper then wrote its answer into
+ * freed memory. Nothing of the instance may be touched after that. False too
+ * for a page that asks while its dialog is up: one is enough.
+ */
+template <typename Ask>
+inline bool dialogForPage(Instance& shared, std::string* path, Ask&& ask) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (shared.choosingFile) return false;
+  const std::weak_ptr<int> alive = shared.alive;
+  shared.choosingFile = true;
+  *path = ask(shared.webview.nativeWindow());
+  if (alive.expired()) return false;
+  shared.choosingFile = false;
+  return true;
+#else
+  (void) shared;
+  (void) ask;
+  path->clear();
+  return true;
+#endif
+}
+
+/** [main-thread] The path a page asked for: of a file dropped on it, or the
+ *  user's answer to a dialog. As dialogForPage(). */
+inline bool fileForPage(Instance& shared, const BridgeMessage& msg, std::string* path) {
+#if defined(SONORE_HAS_WEBVIEW_BACKEND)
+  if (!msg.path.empty()) {
+    *path = msg.path;
+    return true;
+  }
+  return dialogForPage(shared, path, [&msg](void* window) { return FileDialog::byMode(msg.mode, window); });
+#else
+  (void) shared;
+  (void) msg;
+  path->clear();
+  return true;
+#endif
+}
+
 /**
  * [main-thread] Show a native file browser and tell everyone what came back.
  *
@@ -4575,8 +5570,8 @@ inline bool showHostContextMenu(Instance* inst, int paramIndex, int x, int y) {
  */
 inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
-  void* parent = inst->webview.nativeWindow();
-  const std::string path = FileDialog::byMode(msg.mode, parent);
+  std::string path;
+  if (!fileForPage(*inst, msg, &path)) return;
 
   sendFile(inst->dsp, msg.purpose.c_str(), path.c_str());
   inst->uiStateDirty = true; // the DSP may have taken a file
@@ -4589,7 +5584,7 @@ inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
     markDirtyIfNeeded(inst);
   }
 
-  inst->webview.eval(fileAnswerScript(msg.purpose, path));
+  answerPage(inst, fileAnswerScript(msg.purpose, path));
 #else
   (void) inst;
   (void) msg;
@@ -4612,6 +5607,7 @@ inline void chooseFileForPage(Instance* inst, const BridgeMessage& msg) {
  *  rebuilt after a park, drew its keyboard with every key up -- the new page
  *  had never been told, and nothing changed to tell it. */
 inline void pageReady(Instance* inst) {
+  inst->pageOwed.clear(); // another page's
   inst->uiStateDirty = true;
   inst->uiEchoValid = false;
   inst->notesEchoValid = false;
@@ -4622,6 +5618,7 @@ inline void pageReady(Instance* inst) {
   inst->spectrumOut.setActive(false);
   inst->spectrumIn.setActive(false);
   inst->uiLastSpectrum.clear();
+  inst->pagePresets = false; // nor are its presets, which it asks for the same way
 #if defined(SONORE_LICENSED_BUILD)
   // And the licence overlay, for the same reason. The tick evaluated it into
   // the blank document before the navigation replaced it, then marked it
@@ -4629,6 +5626,162 @@ inline void pageReady(Instance* inst) {
   // only place to enter a code -- on any open. Forgotten here, the next tick
   // puts it into the page that now exists.
   inst->licenseUi = -1;
+#endif
+}
+
+/** [main-thread] The user's presets for a page that watches them, when they or
+ *  the one the sound is on have changed since it was told; else empty. As the
+ *  native preset bar looks: the folder about every two seconds, whether the
+ *  sound was modified four times a second, and at once after a load or save. */
+inline std::string userPresetScript(Instance& inst) {
+  PresetManager& presets = presetsOf(&inst);
+  const uint32_t tick = inst.pagePresetsTick++;
+  if (tick % 64 == 0) presets.rescan();
+  const bool list = !inst.pageHasPresetList || presets.revision() != inst.pagePresetsRevision;
+  if (!list && tick % 8 != 0) return std::string();
+  const auto text = [](const std::string& s) { return "'" + escapeForJs(s.c_str()) + "'"; };
+  const PresetManager::Selection& on = presets.selection();
+  const bool factory = on.origin == PresetManager::Origin::Factory;
+  std::string current = "{kind:";
+  current += factory ? "'factory'" : on.origin == PresetManager::Origin::User ? "'user'" : "''";
+  current += ",index:" + std::to_string(factory ? on.factoryIndex : -1);
+  // As the folder has it now: renamed by another instance, it has another.
+  const int at = factory ? -1 : presets.currentIndex() - presets.numFactory();
+  const auto& entries = presets.store().entries();
+  current += ",id:" + text(at >= 0 && at < (int) entries.size() ? entries[(size_t) at].fileName : std::string());
+  current += ",name:" + text(presets.currentName());
+  current += presets.isDirty() ? ",modified:true}" : ",modified:false}";
+  if (!list && current == inst.uiLastPreset) return std::string();
+  std::string js = "window.sonore.__presets(";
+  if (list) {
+    js += "[";
+    for (size_t i = 0; i < entries.size(); ++i) {
+      const PresetMetadata& m = entries[i].metadata;
+      js += (i ? ",{id:" : "{id:") + text(entries[i].fileName) + ",name:" + text(m.name) + ",author:" +
+            text(m.author) + ",comment:" + text(m.comment) + ",category:" + text(m.category) + ",tags:[";
+      for (size_t t = 0; t < m.tags.size(); ++t) js += (t ? "," : "") + text(m.tags[t]);
+      js += "]}";
+    }
+    js += "],";
+  } else {
+    js += "null,";
+  }
+  js += current + ");";
+  inst.uiLastPreset = current;
+  inst.pageHasPresetList = true;
+  inst.pagePresetsRevision = presets.revision();
+  return js;
+}
+
+/** [main-thread] A preset file from outside the folder, asked for and loaded,
+ *  or the sound written to one. The path is the user's, never the page's.
+ *  False, and why, when it could not be; a dialog closed with no answer is
+ *  not that. True too when the plugin is gone: `inst` is then not to be
+ *  touched, and nobody is left to be told. */
+inline bool presetFileFromPage(Instance* inst, bool out, std::string* why) {
+  PresetManager& presets = presetsOf(inst);
+  const std::string suggested =
+      presetFileStem(presets.hasSelection() ? presets.currentName() : std::string("Preset")) + userPresetExtension();
+  const std::string folder = presets.store().folder();
+  std::string path;
+  const bool answered = dialogForPage(*inst, &path, [&](void* window) {
+    if (FileDialog::standIn()) return FileDialog::standIn()(out ? "save" : "open");
+    const std::string ours = std::string("*") + userPresetExtension();
+    if (out)
+      return FileDialog::saveFile("Export preset", {{"Presets", ours}, {"VST3 preset", "*.vstpreset"}}, suggested,
+                                  folder, window);
+    return FileDialog::openFile("Import preset", {{"Presets", ours + ";*.vstpreset"}, {"All files", "*.*"}}, folder,
+                                window);
+  });
+  if (!answered || path.empty()) return true;
+  return out ? presets.exportCurrent(path, why) : presets.importFile(path, true, why);
+}
+
+/** [main-thread] What the page asked of the user's presets, done. False, and
+ *  the reason in words for the user, when it could not be. It may show a
+ *  dialog, so `inst` may be gone when it answers true. */
+inline bool userPresetAction(Instance* inst, const BridgeMessage& msg, std::string* why) {
+  if (msg.mode == "watch") {
+    inst->pagePresets = true;
+    inst->pageHasPresetList = false;
+    inst->pagePresetsTick = 0;
+    return true;
+  }
+  PresetManager& presets = presetsOf(inst);
+  if (msg.mode == "save") return presets.saveCurrent(why);
+  if (msg.mode == "saveAs")
+    return presets.saveAs(msg.text,
+                          msg.value != 0.0 ? UserPresetStore::IfExists::Replace : UserPresetStore::IfExists::Fail,
+                          why);
+  if (msg.mode == "import" || msg.mode == "export") return presetFileFromPage(inst, msg.mode == "export", why);
+  if (msg.mode == "folder") {
+    // Made first: this is how a user finds out where presets will go, before
+    // there is one.
+    const std::string folder = presets.store().folder();
+    if (!folder.empty() && ensureDirectory(folder) && showFolderInFileManager(folder)) return true;
+    if (why) *why = folder.empty() ? "this plugin has no place for presets on this machine" : "the folder could not be opened";
+    return false;
+  }
+  // The folder as it is now, and only what is in it: the page names a file,
+  // and one that is not in the list is no file of this plugin's.
+  presets.rescan();
+  int at = presets.store().indexOfFileName(msg.purpose);
+  if (at < 0 || msg.purpose.find("\xEF\xBF\xBD") != std::string::npos) {
+    // On Linux a file's name can be bytes that are not UTF-8, and the page has
+    // it repaired. Only when one file alone reads that way: two may, and one
+    // of them can be a copy whose name was repaired by another program.
+    at = -1;
+    const auto& entries = presets.store().entries();
+    for (size_t i = 0; i < entries.size(); ++i) {
+      if (pathio::wellFormedUtf8(entries[i].fileName) != msg.purpose) continue;
+      if (at >= 0) {
+        at = -1;
+        break;
+      }
+      at = (int) i;
+    }
+  }
+  if (at < 0) {
+    if (why) *why = "that preset is not in the folder any more";
+    return false;
+  }
+  const int index = presets.numFactory() + at;
+  if (msg.mode == "load") return presets.load(index, why);
+  if (msg.mode == "rename") return presets.rename(index, msg.text, why);
+  if (msg.mode == "duplicate") return presets.duplicate(index, why);
+  if (msg.mode == "delete")
+    return presets.remove(index,
+                          msg.value != 0.0 ? UserPresetStore::Removal::Permanently : UserPresetStore::Removal::ToTrash,
+                          why);
+  return true;
+}
+
+/** [main-thread] userPresetAction(), and the page told when it failed. That it
+ *  worked it hears from the next tick, as the list or the current preset. */
+inline void userPresetFromPage(Instance* inst, const BridgeMessage& msg) {
+  std::string why;
+  if (!userPresetAction(inst, msg, &why))
+    answerPage(inst, "window.sonore.__presetError('" + escapeForJs(why.c_str()) + "');");
+}
+
+/** [main-thread] The page asked for its spectrum, or let it go. Main thread to
+ *  audio thread by one relaxed flag each: the feeds start filling their rings
+ *  on the next block, and the tick starts sending. Every format's editor calls
+ *  this; only CLAP's did, and an analyzer stood still in all the others. */
+inline void pageWantsSpectrum(Instance* inst, const BridgeMessage& msg) {
+  inst->spectrumOut.setActive(msg.value != 0.0);
+  if (msg.index) inst->spectrumIn.setActive(true);
+}
+
+/** [main-thread] The page sent an activation code. Verifying a signature and
+ *  writing one small file is this thread's work; the audio thread only ever
+ *  reads the flag that comes of it. */
+inline void activateFromPage(Instance* inst, const std::string& pasted) {
+#if defined(SONORE_LICENSED_BUILD) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+  answerPage(inst, activationAnswer(inst->licenseUi, pasted));
+#else
+  (void) inst;
+  (void) pasted;
 #endif
 }
 
@@ -4648,23 +5801,11 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       pageReady(inst);
       return;
     case BridgeMessage::Kind::Spectrum:
-      // Main thread to audio thread by one relaxed flag each: the feeds start
-      // filling their rings on the next block, and the tick starts sending.
-      inst->spectrumOut.setActive(msg.value != 0.0);
-      if (msg.index) inst->spectrumIn.setActive(true);
+      pageWantsSpectrum(inst, msg);
       return;
-    case BridgeMessage::Kind::Activate: {
-#if defined(SONORE_LICENSED_BUILD)
-      // On this thread: verifying a signature and writing one small file is
-      // main-thread work, and the audio thread only ever reads the resulting
-      // atomic flag.
-#if defined(SONORE_HAS_WEBVIEW_BACKEND)
-      inst->webview.eval(license::handleActivate(licenseGate(), msg.text));
-#endif
-      inst->licenseUi = licenseGate().licensed() ? 1 : 0;
-#endif
+    case BridgeMessage::Kind::Activate:
+      activateFromPage(inst, msg.text);
       return;
-    }
     case BridgeMessage::Kind::CaptureKeys:
       // Straight onto the webview. Nothing crosses to audio: this decides who
       // receives a keystroke, which is a question only the UI thread has.
@@ -4681,12 +5822,17 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       // Straight through, on this thread: the webview callback IS the main
       // thread, and the host's menu is modal -- queueing it for the audio
       // thread would be putting a popup menu in the audio callback.
-      showHostContextMenu(inst, msg.index, msg.x, msg.y);
+      // The page counts in its own pixels and the host in the window's: above
+      // 100% the menu opened up and to the left of the click.
+      showHostContextMenu(inst, msg.index, (int) (msg.x * inst->guiScale), (int) (msg.y * inst->guiScale));
       return;
     case BridgeMessage::Kind::LoadPreset:
       // Every value goes through the same queue a knob uses, so a preset is
       // applied on the audio thread and recorded by the host like any edit.
       loadPresetByIndex(inst, msg.index);
+      return;
+    case BridgeMessage::Kind::UserPreset:
+      userPresetFromPage(inst, msg);
       return;
     case BridgeMessage::Kind::Set: {
       if (msg.index < 0 || msg.index >= SONORE_NUM_PARAMS) return;
@@ -4722,14 +5868,20 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = msg.note;
       break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(msg, &e)) return;
+      break;
     default:
       return;
   }
   inst->uiEvents.push(e);
   // A note needs process() to sound and gains nothing from a flush; an edit
   // has to reach the host even with nothing processing.
-  if (e.kind != UiEventQueue::Event::Kind::NoteOn && e.kind != UiEventQueue::Event::Kind::NoteOff)
+  if (e.kind != UiEventQueue::Event::Kind::NoteOn && e.kind != UiEventQueue::Event::Kind::NoteOff &&
+      e.kind != UiEventQueue::Event::Kind::Midi)
     requestParamFlush(inst);
+  else
+    requestProcess(inst);
 }
 
 // -- Driving the editor where the SDK cannot ------------------------------
@@ -4740,8 +5892,10 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
 //
 // CLAP says so and provides both halves. posix-fd-support is the good one --
 // hand over the X socket and the host calls back the moment something arrives,
-// so a click is handled when it happens. timer-support is the fallback, at up
-// to 33 ms of lag on every click, and better than a dead window.
+// so a click is handled when it happens. timer-support is the time: a knob
+// follows automation, a meter falls and a menu opens by the clock, and with the
+// socket alone none of it moved until the mouse did. Both, then; and either
+// alone does what it can, a timer bringing clicks up to 33 ms late.
 //
 // A host may offer neither. Then the editor draws once and never responds, so
 // the wrapper does not open one at all: an editor that ignores the mouse is
@@ -4750,20 +5904,40 @@ inline void guiOnMessage(Instance* inst, const BridgeMessage& msg) {
 inline void editorOnFd(const clap_plugin_t* plugin, int fd, clap_posix_fd_flags_t) {
   Instance* inst = self(plugin);
   (void) fd;
-  if (inst->guiIsNative) inst->nativeEditor.pumpEvents();
+  if (!inst->guiIsNative) return;
+  if (inst->editorTimerRunning) inst->nativeEditor.pumpInput();
+  else inst->nativeEditor.pumpEvents();
 }
 
 inline void editorOnTimer(const clap_plugin_t* plugin, clap_id timerId) {
   Instance* inst = self(plugin);
-  if (!inst->guiIsNative || timerId != inst->editorTimerId) return;
-  // pumpEvents drains input AND ticks; on a platform that needs no pumping it
-  // does nothing, so tick() is still called for the editor's own clock.
+  if (timerId != inst->editorTimerId) return;
+  if (!inst->guiIsNative) {
+#if defined(__linux__) && !defined(__ANDROID__) && defined(SONORE_HAS_WEBVIEW_BACKEND)
+    inst->webview.pump();
+#endif
+    return;
+  }
+  // Input, one frame of the editor's clock, and the repaint. Nothing after it:
+  // tick() as well was a second frame, and what a plugin's editor counts in
+  // frames ran at twice its speed here and nowhere else.
   inst->nativeEditor.pumpEvents();
-  inst->nativeEditor.tick();
 }
 
 inline const clap_plugin_posix_fd_support_t kPosixFdExt = {editorOnFd};
 inline const clap_plugin_timer_support_t kTimerExt = {editorOnTimer};
+
+inline void startEditorTimer(Instance* inst, uint32_t periodMs) {
+  if (!inst->host || inst->editorTimerRunning) return;
+  const auto* timerSupport = static_cast<const clap_host_timer_support_t*>(
+      inst->host->get_extension(inst->host, CLAP_EXT_TIMER_SUPPORT));
+  clap_id id = 0;
+  if (timerSupport && timerSupport->register_timer &&
+      timerSupport->register_timer(inst->host, periodMs, &id)) {
+    inst->editorTimerId = id;
+    inst->editorTimerRunning = true;
+  }
+}
 
 /**
  * Ask the host to drive the editor, and say whether anyone will.
@@ -4779,23 +5953,12 @@ inline bool registerEditorPump(Instance* inst) {
     const auto* fdSupport = static_cast<const clap_host_posix_fd_support_t*>(
         inst->host->get_extension(inst->host, CLAP_EXT_POSIX_FD_SUPPORT));
     if (fdSupport && fdSupport->register_fd &&
-        fdSupport->register_fd(inst->host, fd, CLAP_POSIX_FD_READ)) {
+        fdSupport->register_fd(inst->host, fd, CLAP_POSIX_FD_READ))
       inst->editorFd = fd;
-      return true;
-    }
 
-    // No fd support: a timer still gets input through, late.
-    const auto* timerSupport = static_cast<const clap_host_timer_support_t*>(
-        inst->host->get_extension(inst->host, CLAP_EXT_TIMER_SUPPORT));
-    clap_id id = 0;
-    if (timerSupport && timerSupport->register_timer &&
-        timerSupport->register_timer(inst->host, 33, &id)) {
-      inst->editorTimerId = id;
-      inst->editorTimerRunning = true;
-      return true;
-    }
+    startEditorTimer(inst, 33);
   }
-  return false;
+  return inst->editorFd >= 0 || inst->editorTimerRunning;
 }
 
 inline void unregisterEditorPump(Instance* inst) {
@@ -4822,6 +5985,7 @@ inline void unregisterEditorPump(Instance* inst) {
 inline bool guiCreate(const clap_plugin_t* plugin, const char* api, bool isFloating) {
   Instance* inst = self(plugin);
   if (isFloating || !api || std::strcmp(api, nativeWindowApi()) != 0) return false;
+  editorOpening();
   inst->uiEchoValid = false;
   inst->guiCreated = true;
   // A fresh editor is a fresh document: whatever was pushed to the last one
@@ -4885,6 +6049,12 @@ inline uint32_t scaledPixels(uint32_t logical, double factor) {
  * webview would be a plugin that is sharp in one host and clipped in another.
  */
 inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
+#if defined(__APPLE__)
+  // Not for a window measured in points, says CLAP, and the system scales it.
+  (void) plugin;
+  (void) scale;
+  return false;
+#else
   Instance* inst = self(plugin);
   if (!(scale > 0.0) || scale > 8.0) return false;
   inst->guiScale = scale;
@@ -4901,11 +6071,15 @@ inline bool guiSetScale(const clap_plugin_t* plugin, double scale) {
     return true;
   }
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
+#if !defined(__ANDROID__)
+  inst->webview.setScale(scale); // WebView2 would ask the screen, and GTK nobody
+#endif
   if (inst->webview.handle())
     inst->webview.setSize(scaledPixels(inst->guiWidth, scale),
                           scaledPixels(inst->guiHeight, scale));
 #endif
   return true;
+#endif
 }
 
 /** In DEVICE pixels, which is what the extension asks for and what the host
@@ -4953,17 +6127,20 @@ inline bool guiAdjustSize(const clap_plugin_t* plugin, uint32_t* width, uint32_t
   // LOGICAL -- so convert, clamp, convert back. Clamping the device numbers
   // directly approved 320x200 device pixels at 2x for a 320x200 minimum;
   // set_size then turned that into 160x100 logical, clamped it up to
-  // 320x200, and the editor was 640x400 in a 320x200 window: clipped. A
-  // dimension the clamp did not move is handed back exactly as asked, so a
-  // size already in range never drifts by a rounding.
+  // 320x200, and the editor was 640x400 in a 320x200 window: clipped.
+  //
+  // What comes back is the size set_size will make it, which get_size then
+  // reports. A dimension the clamp did not move was handed back as asked,
+  // and at 2x the editor is a whole number of LOGICAL pixels: 777 was agreed
+  // to, set, and reported as 778, and a host that sizes its window to what
+  // it is told and asks again chases the odd pixel.
   Instance* inst = self(plugin);
   const double s = inst && inst->guiScale > 0.0 ? inst->guiScale : 1.0;
-  const uint32_t logicalW = (uint32_t) ((double) *width / s + 0.5);
-  const uint32_t logicalH = (uint32_t) ((double) *height / s + 0.5);
-  uint32_t w = logicalW, h = logicalH;
+  uint32_t w = (uint32_t) ((double) *width / s + 0.5);
+  uint32_t h = (uint32_t) ((double) *height / s + 0.5);
   clampEditorSize(&w, &h);
-  if (w != logicalW) *width = (uint32_t) ((double) w * s + 0.5);
-  if (h != logicalH) *height = (uint32_t) ((double) h * s + 0.5);
+  *width = scaledPixels(w, s);
+  *height = scaledPixels(h, s);
   return true;
 }
 
@@ -5069,7 +6246,22 @@ template <typename T>
 struct HasOwnEditor<T, std::void_t<decltype(std::unique_ptr<gfx::AudioProcessorEditor>(
                            std::declval<T&>().createEditor(std::declval<const gfx::EditorHost&>())))>>
     : std::true_type {};
+/** One declared with other arguments, or returning something else. */
+template <typename T, typename = void>
+struct AnyEditor : std::false_type {};
+template <typename T>
+struct AnyEditor<T, std::void_t<decltype(std::declval<T&>().createEditor(std::declval<gfx::EditorHost&>()))>>
+    : std::true_type {};
+template <typename T, typename = void>
+struct AnyEditorAlone : std::false_type {};
+template <typename T>
+struct AnyEditorAlone<T, std::void_t<decltype(std::declval<T&>().createEditor())>> : std::true_type {};
 } // namespace editordetail
+static_assert(editordetail::HasOwnEditor<SonoreDsp>::value ||
+                  !(editordetail::AnyEditor<SonoreDsp>::value || editordetail::AnyEditorAlone<SonoreDsp>::value),
+              "SonoreDsp::createEditor() must be `std::unique_ptr<sonore::gfx::AudioProcessorEditor> "
+              "createEditor(const sonore::gfx::EditorHost&)`, or no wrapper sees it and the generic "
+              "editor opens instead");
 
 /**
  * [main-thread] The DSP's own editor, as what the native editor builds its
@@ -5082,8 +6274,11 @@ struct HasOwnEditor<T, std::void_t<decltype(std::unique_ptr<gfx::AudioProcessorE
 template <typename T>
 inline gfx::NativeEditor::ContentFactory customEditorFactory(T& dsp) {
   if constexpr (editordetail::HasOwnEditor<T>::value) {
+    // One that threw is none, and the generic editor opens.
     return [&dsp](const gfx::EditorHost& host) {
-      return std::unique_ptr<gfx::AudioProcessorEditor>(dsp.createEditor(host));
+      return unlessThrown(std::unique_ptr<gfx::AudioProcessorEditor>(), [&] {
+        return std::unique_ptr<gfx::AudioProcessorEditor>(dsp.createEditor(host));
+      });
     };
   } else {
     (void) dsp;
@@ -5107,6 +6302,8 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   void* parent = parentHandle(window);
   const uint32_t w = scaledPixels(inst->guiWidth, inst->guiScale);
   const uint32_t h = scaledPixels(inst->guiHeight, inst->guiScale);
+  // Moved to another window: what the host watches belongs to the one before.
+  unregisterEditorPump(inst);
 
   if (inst->guiIsNative) {
     // LOGICAL units, and the scale separately. The peer converts, because it is
@@ -5116,9 +6313,11 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
     if (!inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams, makeEditorHost(inst),
                                  (int) inst->guiWidth, (int) inst->guiHeight))
       return false;
-    // Only when the host has actually said something. Left alone otherwise, so
-    // the screen's own answer -- which the peer has already applied -- stands.
-    if (inst->guiScale != 1.0) inst->nativeEditor.setScale((float) inst->guiScale);
+    // Also when the host has said nothing, or 1: get_size() told it a size at
+    // that scale, and the peer opens at the screen's own. On a 150% screen
+    // the editor was drawn half as big again as the window it was given, and
+    // the right and the bottom of it cut off.
+    inst->nativeEditor.setScale((float) inst->guiScale);
     if (!registerEditorPump(inst)) {
       // Nothing will deliver input to this window. Closing it and answering no
       // lets the host fall back or report a real failure, rather than showing
@@ -5133,6 +6332,9 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   inst->guiParentHandle = parent; // a parked editor re-attaches here on show
   inst->webviewParked = false;
   inst->guiHiddenAtMs = 0;
+  // The page in the window before this one, if any: create() leaves a webview
+  // that is up where it is, and the new window stayed empty.
+  inst->webview.destroy();
   const bool webOk = attachWebviewTo(inst, parent, w, h);
   if (webOk) return true;
 
@@ -5156,7 +6358,7 @@ inline bool guiSetParent(const clap_plugin_t* plugin, const clap_window_t* windo
   if (gfx::NativeEditor::isAvailable() &&
       inst->nativeEditor.open(parent, kDesc.params, (int) kDesc.numParams, makeEditorHost(inst),
                               (int) inst->guiWidth, (int) inst->guiHeight)) {
-    if (inst->guiScale != 1.0) inst->nativeEditor.setScale((float) inst->guiScale);
+    inst->nativeEditor.setScale((float) inst->guiScale);
     inst->guiIsNative = true;
     if (registerEditorPump(inst)) return true;
     inst->nativeEditor.close();
@@ -5237,7 +6439,42 @@ inline const clap_plugin_gui_t kGuiExt = {
 
 inline const clap_plugin_preset_load_t kPresetLoadExt = {presetFromLocation};
 
+/** 0xAARRGGBB, or 0 where the host gave no colour or an invisible one. */
+inline uint32_t indicationColour(const clap_color_t* c) {
+  if (!c || c->alpha == 0) return 0;
+  return ((uint32_t) c->alpha << 24) | ((uint32_t) c->red << 16) | ((uint32_t) c->green << 8) | c->blue;
+}
+
+/** [main-thread] A hardware control the host mapped to a parameter, or no more. */
+inline void indicateMapping(const clap_plugin_t* plugin, clap_id id, bool mapped, const clap_color_t* colour,
+                            const char* label, const char* description) {
+  if (id >= (clap_id) SONORE_NUM_PARAMS) return; // the bypass has no control of ours
+  ParamIndication& said = self(plugin)->indications[id];
+  said.mapped = mapped;
+  said.mappingColour = mapped ? indicationColour(colour) : 0;
+  // The host's strings end with this call, and go into a script and a tooltip.
+  said.label = mapped && label ? pathio::wellFormedUtf8(label) : std::string();
+  said.description = mapped && description ? pathio::wellFormedUtf8(description) : std::string();
+  self(plugin)->indicationNews[id] = true;
+}
+
+/** [main-thread] What the host's automation of a parameter is doing. */
+inline void indicateAutomation(const clap_plugin_t* plugin, clap_id id, uint32_t state, const clap_color_t* colour) {
+  if (id >= (clap_id) SONORE_NUM_PARAMS) return;
+  ParamIndication& said = self(plugin)->indications[id];
+  // CLAP's five are ours, in its order; one a later CLAP adds is none we know.
+  said.automation = state <= CLAP_PARAM_INDICATION_AUTOMATION_OVERRIDING ? (ParamIndication::Automation) state
+                                                                         : ParamIndication::Automation::None;
+  said.automationColour = said.automation == ParamIndication::Automation::None ? 0 : indicationColour(colour);
+  self(plugin)->indicationNews[id] = true;
+}
+
+inline const clap_plugin_param_indication_t kParamIndicationExt = {indicateMapping, indicateAutomation};
+
 inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
+  if (kDesc.numParams > 0 && (std::strcmp(id, CLAP_EXT_PARAM_INDICATION) == 0 ||
+                              std::strcmp(id, CLAP_EXT_PARAM_INDICATION_COMPAT) == 0))
+    return &kParamIndicationExt;
   // Offered by every plugin, factory presets or not: a user preset is a file
   // any plugin can have, and the host's browser loads it through this.
   if (std::strcmp(id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp(id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0)
@@ -5252,6 +6489,7 @@ inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
   if (std::strcmp(id, CLAP_EXT_AUDIO_PORTS) == 0) return &kAudioPortsExt;
   if (std::strcmp(id, CLAP_EXT_NOTE_PORTS) == 0) return &kNotePortsExt;
   if (std::strcmp(id, CLAP_EXT_STATE) == 0) return &kStateExt;
+  if (std::strcmp(id, CLAP_EXT_STATE_CONTEXT) == 0) return &kStateContextExt;
   if (std::strcmp(id, CLAP_EXT_LATENCY) == 0) return &kLatencyExt;
   if (std::strcmp(id, CLAP_EXT_TAIL) == 0) return &kTailExt;
   // Offered only by a DSP that asked. A plugin that publishes this and
@@ -5263,10 +6501,13 @@ inline const void* pluginGetExtension(const clap_plugin_t*, const char* id) {
   if (std::strcmp(id, CLAP_EXT_RENDER) == 0) return &kRenderExt;
   // Only where there is something to lay out. A plugin with no parameters has
   // no pages, and offering an extension that answers zero is noise.
-  if (std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) == 0 && kDesc.numParams > 0)
+  if ((std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS) == 0 ||
+       std::strcmp(id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0) &&
+      kDesc.numParams > 0)
     return &kRemoteControlsExt;
   // Offered only by an instrument that can actually answer. An effect has no
   // voices, and a DSP that never declared a capacity would be inventing one.
+  if (std::strcmp(id, CLAP_EXT_NOTE_NAME) == 0 && HasNoteNames<SonoreDsp>::value) return &kNoteNameExt;
   if (std::strcmp(id, CLAP_EXT_VOICE_INFO) == 0 && kDesc.isInstrument &&
       HasVoiceCapacity<SonoreDsp>::value)
     return &kVoiceInfoExt;
@@ -5309,10 +6550,12 @@ inline const char* const* features() {
   return kDesc.isInstrument ? synth : fx;
 }
 
+/** Made whole by the first call, as the static's own initializer: every
+ *  method of the factory must be thread-safe, and a host may scan with
+ *  several. */
 inline const clap_plugin_descriptor_t* descriptor() {
-  static clap_plugin_descriptor_t d = {};
-  static bool ready = false;
-  if (!ready) {
+  static const clap_plugin_descriptor_t made = [] {
+    clap_plugin_descriptor_t d = {};
     d.clap_version = CLAP_VERSION;
     d.id = kDesc.id;
     d.name = kDesc.name;
@@ -5323,9 +6566,9 @@ inline const clap_plugin_descriptor_t* descriptor() {
     d.version = kDesc.version;
     d.description = kDesc.description;
     d.features = features();
-    ready = true;
-  }
-  return &d;
+    return d;
+  }();
+  return &made;
 }
 
 inline uint32_t factoryCount(const clap_plugin_factory*) { return 1; }
@@ -5338,9 +6581,8 @@ inline const clap_plugin_descriptor_t* factoryGetDescriptor(const clap_plugin_fa
 inline const clap_plugin_t* factoryCreate(const clap_plugin_factory*, const clap_host_t* host,
                                           const char* pluginId) {
   if (!pluginId || std::strcmp(pluginId, kDesc.id) != 0) return nullptr;
-  void* mem = std::malloc(sizeof(Instance));
-  if (!mem) return nullptr;
-  Instance* inst = new (mem) Instance();
+  Instance* inst = makeInBlock<Instance>();
+  if (!inst) return nullptr;
   inst->host = host;
   // CLAP is the format that simply hands it over: the host describes itself in
   // the struct it passes in. Copied rather than kept as pointers, because
@@ -5396,18 +6638,17 @@ inline const clap_plugin_factory_t kFactory = {factoryCount, factoryGetDescripto
 // comment, category and tags as features, times -- and flags inherited from
 // the location, so a file is factory or user by where it is.
 
+/** Made whole by the first call, from any thread, as descriptor() is. */
 inline const clap_preset_discovery_provider_descriptor_t* presetProviderDescriptor() {
-  static char id[256];
-  static bool built = false;
-  if (!built) {
-    std::snprintf(id, sizeof(id), "%s.presets", kDesc.id);
-    built = true;
-  }
-  static clap_preset_discovery_provider_descriptor_t d = {};
-  d.clap_version = CLAP_VERSION;
-  d.id = id;
-  d.name = kDesc.name;
-  d.vendor = kDesc.vendor;
+  struct Id {
+    char text[256];
+  };
+  static const Id id = [] {
+    Id made = {};
+    std::snprintf(made.text, sizeof(made.text), "%s.presets", kDesc.id);
+    return made;
+  }();
+  static const clap_preset_discovery_provider_descriptor_t d = {CLAP_VERSION, id.text, kDesc.name, kDesc.vendor};
   return &d;
 }
 
@@ -5592,7 +6833,12 @@ inline const char* pluginDescriptorProblem(int* badParam = nullptr) {
     if (badParam) *badParam = -1;
     return "a numParams that is not SONORE_NUM_PARAMS, the size of every parameter array in the wrappers";
   }
-  return descriptorProblem(kDesc, badParam);
+  if (const char* why = descriptorProblem(kDesc, badParam)) return why;
+  // Here, because plugin.h only knows that there is such a thing as a Preset.
+  for (int i = 0; i < kDesc.numPresets; ++i)
+    if (!kDesc.presets[i].values || kDesc.presets[i].numValues != kDesc.numParams)
+      return "a factory preset without one value for each parameter, which does nothing when it is chosen";
+  return nullptr;
 }
 
 /** A debug build will not load with a malformed descriptor, and says why on

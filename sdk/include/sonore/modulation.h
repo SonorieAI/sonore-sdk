@@ -46,6 +46,8 @@ namespace sonore {
  */
 class Lfo {
 public:
+  /** Sine at 1 Hz and 48 kHz, as after a reset(). */
+  Lfo() { reset(); }
   /** The wave next() follows, every one -1..1. */
   enum class Shape {
     Sine,        ///< sine from 0, rising: the default
@@ -59,32 +61,43 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); the rate in hertz is kept
    *  and worked out again for it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     setRate(rateHz_);
   }
   /** Rate in Hz (1 by default), clamped to 0 .. 0.45 x the sample rate.
    *  The cycle carries on from its current phase. */
   void setRate(float hz) {
-    rateHz_ = clampf(hz, 0.0f, sr_ * 0.45f);
-    inc_ = rateHz_ / sr_;
+    rateHz_ = hz; // as asked, so that a change of sample rate starts from that
+    const float held = clampf(hz, 0.0f, sr_ * 0.45f);
+    inc_ = (double) held / (double) sr_;
     // The random shape's smoother closes at the rate itself, so the drift
     // is a wander and not a staircase with the corners rounded.
-    smoothCoef_ = 1.0f - std::exp(-2.0f * kPi * (rateHz_ > 0.01f ? rateHz_ : 0.01f) / sr_);
+    smoothCoef_ = 1.0f - std::exp(-2.0f * kPi * (held > 0.01f ? held : 0.01f) / sr_);
   }
   /** The shape, from the next sample; Sine by default. */
   void setShape(Shape s) { shape_ = s; }
   /** Phase offset in turns: 0.25 puts a second LFO in quadrature. */
-  void setPhaseOffset(float turns) { offset_ = turns - std::floor(turns); }
-  /** Seed for the two random shapes. The sequence restarts from it now, and
-   *  reset() returns to its start. */
-  void setSeed(uint64_t seed) { random_.setSeed(seed); }
-  /** Restart the cycle -- on a note-on, say. */
-  void retrigger() { phase_ = 0.0f; }
+  void setPhaseOffset(float turns) { offset_ = std::isfinite(turns) ? turns - std::floor(turns) : 0.0f; }
+  /** Seed for the two random shapes. The sequence restarts from it now, its
+   *  first value held at once, and reset() returns to its start. */
+  void setSeed(uint64_t seed) {
+    random_.setSeed(seed);
+    held_ = random_.nextBipolar();
+    smooth_ = held_;
+  }
+  /** Restart the cycle -- on a note-on, say. A new cycle is a new value for
+   *  the random shapes, the next of the sequence: left with the last one,
+   *  notes shorter than a cycle all played the same. */
+  void retrigger() {
+    phase_ = 0.0;
+    lastTurn_ = 0;
+    held_ = random_.nextBipolar();
+  }
   /** Phase 0 and the random sequence from the start of its seed, so two
-   *  renders from a reset match. Unlike retrigger(), which keeps the
-   *  random sequence where it is. */
+   *  renders from a reset match. Unlike retrigger(), which goes on along the
+   *  random sequence. */
   void reset() {
-    phase_ = 0.0f;
+    phase_ = 0.0;
     // From the start of the seed: drawing on, a sample-and-hold or random
     // LFO rendered twice from a reset differed by up to 1.33.
     random_.restart();
@@ -93,17 +106,18 @@ public:
     lastTurn_ = 0;
   }
   /** Where the cycle is, in turns 0..1, before the phase offset. */
-  float phase() const { return phase_; }
+  float phase() const { return turns(); }
 
   /** Turn any shape into 0..1. */
   static inline float unipolar(float bipolar) { return 0.5f * (bipolar + 1.0f); }
 
   /** The next value, -1..1. */
   inline float next() {
-    float p = phase_ + offset_;
+    const float at = turns();
+    float p = at + offset_;
     p -= std::floor(p);
     // A new cycle starts when the phase wraps: that is when a held value is redrawn.
-    const int turn = (int) std::floor(phase_ + offset_);
+    const int turn = (int) std::floor(at + offset_);
     if (turn != lastTurn_) {
       lastTurn_ = turn;
       held_ = random_.nextBipolar();
@@ -121,14 +135,21 @@ public:
         break;
     }
     phase_ += inc_;
-    if (phase_ >= 1.0f) { phase_ -= 1.0f; lastTurn_ -= 1; }
+    if (phase_ >= 1.0) { phase_ -= 1.0; lastTurn_ -= 1; }
     return y;
   }
 
 private:
+  /** The phase as a float that is still inside the turn: the last sliver under
+   *  1 would round to it. */
+  float turns() const { return (std::min)((float) phase_, 0.99999994f); }
+
   Random random_;
   Shape shape_ = Shape::Sine;
-  float sr_ = 48000.0f, rateHz_ = 1.0f, inc_ = 1.0f / 48000.0f, phase_ = 0.0f, offset_ = 0.0f;
+  float sr_ = 48000.0f, rateHz_ = 1.0f, offset_ = 0.0f;
+  /** In double: a cycle of twenty seconds adds a millionth of a turn a sample,
+   *  and in float it was 0.3 % of a turn out after a quarter of one. */
+  double inc_ = 1.0 / 48000.0, phase_ = 0.0;
   float held_ = 0.0f, smooth_ = 0.0f, smoothCoef_ = 0.001f;
   int lastTurn_ = 0;
 };
@@ -140,56 +161,70 @@ private:
  */
 class Tremolo {
 public:
-  /** Sample rate in Hz, for both channels' LFOs (see Lfo::setSampleRate()). */
+  /** 1 Hz and a depth of 0.5, at 48 kHz. */
+  Tremolo() { depth_.set(0.5f); }
+  /** Sample rate in Hz, for both channels' LFOs (see Lfo::setSampleRate())
+   *  and the depth's 10 ms glide. */
   void setSampleRate(float sr) {
     lfoL_.setSampleRate(sr);
     lfoR_.setSampleRate(sr);
+    depth_.setSampleRate(sr);
   }
   /** Rate in Hz (1 by default), held as Lfo::setRate() holds it. */
   void setRate(float hz) { lfoL_.setRate(hz); lfoR_.setRate(hz); }
   /** How far the gain dips, clamped to 0..1 (0.5 by default): the gain
-   *  swings between 1 and 1 - depth. Applies from the next sample. */
-  void setDepth(float d) { depth_ = clampf(d, 0.0f, 1.0f); }
+   *  swings between 1 and 1 - depth. Glides once audio runs. */
+  void setDepth(float d) { depth_.set(clampf(d, 0.0f, 1.0f)); }
   /** The LFO's shape for both channels; Sine by default. */
   void setShape(Lfo::Shape s) { lfoL_.setShape(s); lfoR_.setShape(s); }
   /** Right channel's offset in turns: 0.5 is opposite, the "stereo" tremolo. */
   void setStereoPhase(float turns) { lfoR_.setPhaseOffset(turns); }
-  /** Both LFOs back to the start of their cycles (see Lfo::reset()). */
-  void reset() { lfoL_.reset(); lfoR_.reset(); }
+  /** Both LFOs back to the start of their cycles (see Lfo::reset()), and the
+   *  depth landed. */
+  void reset() { lfoL_.reset(); lfoR_.reset(); depth_.snap(); }
 
   /** One stereo frame, in place. No allocation. */
   inline void process(float& left, float& right) {
-    left *= 1.0f - depth_ * Lfo::unipolar(lfoL_.next());
-    right *= 1.0f - depth_ * Lfo::unipolar(lfoR_.next());
+    const float depth = depth_.next();
+    left *= 1.0f - depth * Lfo::unipolar(lfoL_.next());
+    right *= 1.0f - depth * Lfo::unipolar(lfoR_.next());
   }
   /** One mono sample, on the left channel's LFO alone: use one overload or
    *  the other on an instance, or the two LFOs drift apart. */
-  inline float process(float x) { return x * (1.0f - depth_ * Lfo::unipolar(lfoL_.next())); }
+  inline float process(float x) { return x * (1.0f - depth_.next() * Lfo::unipolar(lfoL_.next())); }
 
 private:
   Lfo lfoL_, lfoR_;
-  float depth_ = 0.5f;
+  Glide depth_;
 };
 
 /** Auto-pan: a constant-power pan swept by the LFO, so the sum of the two
  *  channels' powers is the input's at every instant -- no dip in the middle. */
 class AutoPan {
 public:
-  /** Sample rate in Hz, for the LFO (see Lfo::setSampleRate()). */
-  void setSampleRate(float sr) { lfo_.setSampleRate(sr); }
+  /** 1 Hz and a depth of 1, at 48 kHz. */
+  AutoPan() { depth_.set(1.0f); }
+  /** Sample rate in Hz, for the LFO (see Lfo::setSampleRate()) and the depth's
+   *  10 ms glide. */
+  void setSampleRate(float sr) {
+    lfo_.setSampleRate(sr);
+    depth_.setSampleRate(sr);
+  }
   /** Rate in Hz (1 by default), held as Lfo::setRate() holds it. */
   void setRate(float hz) { lfo_.setRate(hz); }
   /** How far the sweep reaches, clamped to 0..1: 1 (the default) is hard
-   *  left to hard right, 0 holds the centre, 3 dB down on each side. */
-  void setDepth(float d) { depth_ = clampf(d, 0.0f, 1.0f); }
+   *  left to hard right, 0 holds the centre, 3 dB down on each side. Glides
+   *  once audio runs. */
+  void setDepth(float d) { depth_.set(clampf(d, 0.0f, 1.0f)); }
   /** The LFO's shape; Sine by default. */
   void setShape(Lfo::Shape s) { lfo_.setShape(s); }
-  /** The LFO back to the start of its cycle (see Lfo::reset()). */
-  void reset() { lfo_.reset(); }
+  /** The LFO back to the start of its cycle (see Lfo::reset()), and the depth
+   *  landed. */
+  void reset() { lfo_.reset(); depth_.snap(); }
 
   /** Mono in, stereo out. */
   inline void process(float in, float& left, float& right) {
-    const float pan = depth_ * lfo_.next();                      // -1..1
+    const float pan = depth_.next() * lfo_.next();               // -1..1
     const float angle = (pan + 1.0f) * 0.25f * kPi;              // 0..pi/2
     left = in * std::cos(angle);
     right = in * std::sin(angle);
@@ -197,7 +232,7 @@ public:
 
 private:
   Lfo lfo_;
-  float depth_ = 1.0f;
+  Glide depth_;
 };
 
 /**
@@ -216,7 +251,7 @@ public:
    *  works the swing and the centre out again, so latencySamples() can
    *  change. The two glide over 20 ms once audio runs. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     lfo_.setSampleRate(sr_);
     // The rate too. Only setRate() pushed it, so a vibrato set up with
     // setSampleRate and setDepthCents ran its LFO at the Lfo's own 1 Hz while
@@ -351,7 +386,8 @@ public:
     chorus_.prepare(spec);
     apply();
   }
-  /** Sweep rate in Hz (0.3 by default), held to 0 .. half the sample rate. */
+  /** Sweep rate in Hz (0.3 by default), held to 0 .. a sixteenth of the
+   *  sample rate, as Chorus::setRate(). */
   void setRate(float hz) { rate_ = hz; apply(); }
   /** Sweep depth in milliseconds, 0.1 .. 10. */
   void setDepth(float ms) { depth_ = clampf(ms, 0.1f, 10.0f); apply(); }

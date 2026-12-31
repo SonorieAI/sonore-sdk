@@ -54,12 +54,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "component.h"
+#include "text_shaper.h"
 
 namespace sonore {
 namespace gfx {
@@ -98,7 +100,10 @@ struct TextComposition {
  */
 class TextInputTarget {
 public:
-  virtual ~TextInputTarget() = default;
+  /** Says so to a TextInputSession call in the middle of using it. */
+  virtual ~TextInputTarget() {
+    if (gone_) *gone_ = true;
+  }
 
   /** The committed text. */
   virtual const std::vector<uint32_t>& inputText() const = 0;
@@ -170,7 +175,10 @@ protected:
   virtual void compositionChanged() = 0;
 
 private:
+  friend class TextInputSession;
   TextComposition composition_;
+  /** What the innermost TextInputSession call here wants set when this goes. */
+  bool* gone_ = nullptr;
 };
 
 /**
@@ -257,6 +265,214 @@ inline std::string textInputEncode(const uint32_t* from, const uint32_t* to) {
   }
   return out;
 }
+
+// ── What TextEditor and TextArea share ──────────────────────────────────────
+
+/**
+ * A key as the fields read it, whatever the platform's habit: Ctrl with an
+ * arrow, Backspace or Delete is a word, Home and End are the line's ends and
+ * with Ctrl the text's. On a Mac a word is Option's, and Command and an arrow
+ * are the ends. `mac` is a parameter so that both are tested everywhere.
+ */
+inline KeyPress textFieldKey(KeyPress key, bool mac) {
+  if (!mac || key.ctrlDown == key.altDown) return key;
+  const bool command = key.ctrlDown;
+  switch (key.keyCode) {
+    case KeyPress::Left:
+    case KeyPress::Right:
+      if (command) key.keyCode = key.keyCode == KeyPress::Left ? KeyPress::Home : KeyPress::End;
+      key.ctrlDown = !command;
+      key.altDown = false;
+      break;
+    case KeyPress::Up:
+    case KeyPress::Down:
+      if (command) key.keyCode = key.keyCode == KeyPress::Up ? KeyPress::Home : KeyPress::End;
+      break;
+    case KeyPress::Backspace:
+    case KeyPress::Delete:
+      key.ctrlDown = !command;
+      key.altDown = false;
+      break;
+    default: break;
+  }
+  return key;
+}
+inline KeyPress textFieldKey(const KeyPress& key) {
+#if defined(__APPLE__)
+  return textFieldKey(key, true);
+#else
+  return textFieldKey(key, false);
+#endif
+}
+
+/** Whether `c` is part of a word: a letter, a mark or a digit of any script,
+ *  an underscore or an apostrophe. */
+inline bool isTextWordCharacter(uint32_t c) {
+  if (c == '\n' || c == ' ' || c == '\t') return false;
+  return c == '_' || c == '\'' || shaping::isDecimal(c) || shaping::continuesWord(c);
+}
+
+/** What a word movement runs over as one: spaces, a word, or the signs
+ *  between; a line break is always one alone. */
+inline int textRunKind(uint32_t c) {
+  if (c == '\n') return 3;
+  if (c == ' ' || c == '\t' || c == 0xA0 || c == 0x3000) return 0;
+  return isTextWordCharacter(c) ? 1 : 2;
+}
+
+/** Where the word before `index` begins. `previous` is the field's own step
+ *  back, so a cluster is never entered. */
+template <typename Previous>
+size_t previousWordStop(const std::vector<uint32_t>& text, size_t index, Previous previous) {
+  size_t i = (std::min)(index, text.size());
+  const auto back = [&](size_t from) { return (std::min)((size_t) previous(from), from - 1); };
+  const size_t start = i;
+  while (i > 0 && textRunKind(text[back(i)]) == 0) i = back(i);
+  if (i == 0) return 0;
+  const int kind = textRunKind(text[back(i)]);
+  if (kind == 3) return i == start ? back(i) : i;
+  while (i > 0 && textRunKind(text[back(i)]) == kind) i = back(i);
+  return i;
+}
+
+/** Where the next word begins or, on a Mac, where the one ahead ends: each
+ *  the habit of its platform. */
+template <typename Next>
+size_t nextWordStop(const std::vector<uint32_t>& text, size_t index, Next next, bool mac) {
+  const size_t size = text.size();
+  size_t i = (std::min)(index, size);
+  const auto on = [&](size_t from) { return (std::max)((std::min)((size_t) next(from), size), from + 1); };
+  const size_t start = i;
+  const auto pass = [&](int kind) {
+    while (i < size && textRunKind(text[i]) == kind) i = on(i);
+  };
+  if (mac) pass(0);
+  if (i >= size) return size;
+  const int kind = textRunKind(text[i]);
+  if (kind == 3) return i == start ? on(i) : i;
+  pass(kind);
+  if (!mac && kind != 0) pass(0);
+  return i;
+}
+template <typename Next>
+size_t nextWordStop(const std::vector<uint32_t>& text, size_t index, Next next) {
+#if defined(__APPLE__)
+  return nextWordStop(text, index, next, true);
+#else
+  return nextWordStop(text, index, next, false);
+#endif
+}
+
+/**
+ * What a field can undo: the edits since its text was last set.
+ *
+ * It is told the text after each edit and finds what changed itself, so there
+ * is one place to call it from and no edit it can miss. Letters typed one
+ * after another are one step up to the end of a word, and so are characters
+ * deleted one after another. Holds the last few hundred steps, and no more
+ * than a few megabytes of them, but always the last.
+ */
+class TextFieldHistory {
+public:
+  /** The owner set the text: nothing before it can be undone. The same text
+   *  again changes nothing, as when a value goes to the model and back. */
+  void textSet(const std::vector<uint32_t>& text) {
+    run_ = false;
+    if (text == last_) return;
+    undo_.clear();
+    redo_.clear();
+    held_ = 0;
+    last_ = text;
+  }
+
+  /** The caret was put somewhere: what is typed next is a step of its own. */
+  void endRun() { run_ = false; }
+
+  /** The user edited the text, and this is it now. */
+  void edited(const std::vector<uint32_t>& text) {
+    const size_t shorter = (std::min)(text.size(), last_.size());
+    size_t head = 0, tail = 0;
+    while (head < shorter && text[head] == last_[head]) ++head;
+    while (tail < shorter - head && text[text.size() - 1 - tail] == last_[last_.size() - 1 - tail]) ++tail;
+    Step step;
+    step.at = head;
+    step.removed.assign(last_.begin() + (std::ptrdiff_t) head, last_.end() - (std::ptrdiff_t) tail);
+    step.added.assign(text.begin() + (std::ptrdiff_t) head, text.end() - (std::ptrdiff_t) tail);
+    if (step.removed.empty() && step.added.empty()) return;
+    last_ = text;
+    for (const Step& s : redo_) held_ -= s.size();
+    redo_.clear();
+    held_ += step.size();
+    const bool typed = step.added.size() == 1;
+    const bool deleted = step.added.empty() && step.removed.size() == 1;
+    if (!run_ || undo_.empty() || !joined(undo_.back(), step)) undo_.push_back(std::move(step));
+    run_ = typed || deleted;
+    // Never the step just made, however long: a text of a million letters
+    // selected and deleted by mistake could not be brought back.
+    while (undo_.size() > kMostSteps || (held_ > kMostCharacters && undo_.size() > 1)) {
+      held_ -= undo_.front().size();
+      undo_.pop_front();
+    }
+  }
+
+  bool canUndo() const { return !undo_.empty(); }
+  bool canRedo() const { return !redo_.empty(); }
+
+  /** Take a step back, or forward: `text` changed, and where the caret goes.
+   *  False when there is none. */
+  bool step(bool back, std::vector<uint32_t>& text, int* caret) {
+    std::deque<Step>& from = back ? undo_ : redo_;
+    if (from.empty() || text != last_) return false;
+    Step s = std::move(from.back());
+    from.pop_back();
+    const std::vector<uint32_t>& out = back ? s.added : s.removed;
+    const std::vector<uint32_t>& in = back ? s.removed : s.added;
+    const auto at = text.erase(text.begin() + (std::ptrdiff_t) s.at,
+                               text.begin() + (std::ptrdiff_t) (s.at + out.size()));
+    text.insert(at, in.begin(), in.end());
+    *caret = (int) (s.at + in.size());
+    last_ = text;
+    run_ = false;
+    (back ? redo_ : undo_).push_back(std::move(s));
+    return true;
+  }
+
+private:
+  struct Step {
+    size_t at = 0;
+    std::vector<uint32_t> removed, added; // what was at `at` before, and after
+    size_t size() const { return removed.size() + added.size(); }
+  };
+  static constexpr size_t kMostSteps = 300, kMostCharacters = 1u << 20;
+
+  /** `next` made part of `run`, when it carries it on. */
+  static bool joined(Step& run, const Step& next) {
+    if (next.removed.empty() && next.added.size() == 1 && !run.added.empty()) {
+      // The space goes with the word before it, and a line break alone.
+      if (next.at != run.at + run.added.size() || next.added[0] == '\n' || run.added.back() == '\n') return false;
+      if (textRunKind(run.added.back()) == 0 && textRunKind(next.added[0]) != 0) return false;
+      run.added.push_back(next.added[0]);
+      return true;
+    }
+    if (next.added.empty() && next.removed.size() == 1 && run.added.empty()) {
+      if (next.at + 1 == run.at) {
+        run.removed.insert(run.removed.begin(), next.removed[0]);
+        run.at = next.at;
+        return true;
+      }
+      if (next.at == run.at) {
+        run.removed.push_back(next.removed[0]);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::vector<uint32_t> last_;
+  std::deque<Step> undo_, redo_;
+  size_t held_ = 0; // characters in both
+  bool run_ = false;
+};
 
 /** UTF-16 units in s[from, to). Past the basic plane a character is two. */
 inline size_t textInputUnits(const std::vector<uint32_t>& s, size_t from, size_t to) {
@@ -359,8 +575,13 @@ public:
     size_t from = 0, to = 0;
     replacedRange(t, replacement, &from, &to);
     t.clearComposition();
-    if (from != to) t.replaceInputRange(from, to, {});
-    else t.setInputSelection(from, from);
+    if (from != to) {
+      Watch watch(t);
+      t.replaceInputRange(from, to, {});
+      if (watch.gone) return true;
+    } else {
+      t.setInputSelection(from, from);
+    }
     if (text.empty()) return true;
 
     TextComposition c;
@@ -473,12 +694,17 @@ public:
    * XIMPreeditDrawCallback: replace `length` characters of the composition at
    * `first` with `inserted` (none for a pure deletion), and put the caret at
    * `caret`. Out-of-range positions are clamped rather than trusted -- they
-   * come from another process.
+   * come from another process. Starting one over a selection removes that,
+   * and the field may be deleted on reporting it.
    */
   static void preeditDraw(TextInputTarget& t, size_t first, size_t length,
                           const std::vector<uint32_t>* inserted, size_t caret) {
     if (t.isInputReadOnly()) return;
-    if (!t.composition().isActive()) preeditStart(t);
+    if (!t.composition().isActive()) {
+      Watch watch(t);
+      preeditStart(t);
+      if (watch.gone) return;
+    }
     TextComposition c = t.composition();
     first = (std::min)(first, c.text.size());
     length = (std::min)(length, c.text.size() - first);
@@ -545,6 +771,25 @@ public:
   static void preeditDone(TextInputTarget& t) { t.clearComposition(); }
 
 private:
+  /**
+   * "Was the field destroyed while it was being edited?" An edit is reported
+   * to the field's owner, who may delete it, and a target is not a Component
+   * that a DeletionWatch could be put on. One inside another passes it on.
+   */
+  struct Watch {
+    explicit Watch(TextInputTarget& t) : target(t), outer(t.gone_) { t.gone_ = &gone; }
+    ~Watch() {
+      if (!gone) target.gone_ = outer;
+      else if (outer) *outer = true;
+    }
+    Watch(const Watch&) = delete;
+    Watch& operator=(const Watch&) = delete;
+
+    TextInputTarget& target;
+    bool* outer;
+    bool gone = false;
+  };
+
   static size_t clampIndex(size_t i, size_t n) { return i < n ? i : n; }
 
   /** Control characters are not composed text: an input method has no reason

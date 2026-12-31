@@ -35,6 +35,11 @@
 
 namespace sonore {
 
+namespace dspdetail {
+/** log2 of a power of two: 11 for 2048. */
+constexpr int octaves(size_t size) { return size < 2 ? 0 : 1 + octaves(size / 2); }
+} // namespace dspdetail
+
 // ── Wavetable ────────────────────────────────────────────────────────────────
 
 /**
@@ -51,11 +56,15 @@ namespace sonore {
  * mid-note can sound its top harmonic come and go. Half-octave steps would
  * halve that and double the memory; octaves are the usual compromise.
  *
- * SIZE: Mips x Size floats plus the FFT's tables -- 88 KB at the defaults.
+ * SIZE: Mips x Size floats plus the FFT's tables -- 144 KB at the defaults.
  * Hold one per plugin in static storage (the wasm ABI already does), never
  * one per voice and never on the stack.
+ *
+ * Mips is by default as many as Size has octaves, so the last level is the
+ * fundamental alone and no note folds. Fewer save memory, and a note above
+ * sampleRate x 2^(Mips-1) / Size then folds the last level's top harmonics.
  */
-template <size_t Size = 2048, int Mips = 10>
+template <size_t Size = 2048, int Mips = dspdetail::octaves(Size)>
 class Wavetable {
   static_assert(isPowerOfTwo(Size) && Size >= 64, "Size must be a power of two");
   static_assert(Mips >= 1, "at least one level");
@@ -108,7 +117,9 @@ public:
   bool isBuilt() const { return built_; }
 
   /** Which mip an oscillator at `phaseIncrement` cycles/sample should read:
-   *  the first whose top harmonic stays under Nyquist. */
+   *  the first whose top harmonic stays under Nyquist, or the last there is:
+   *  with fewer Mips than the default that one can still fold (see the
+   *  class). */
   static int mipFor(float phaseIncrement) {
     if (phaseIncrement <= 0.0f) return 0;
     // Highest harmonic kept by mip m is (Size/2)/2^m; alias-free needs
@@ -129,7 +140,9 @@ public:
    *  mip altogether. The same rounding DelayLine documents having fixed. */
   inline float read(int mip, float phase) const {
     const float p = (phase - std::floor(phase)) * (float) Size;
-    const size_t whole = (size_t) p;
+    // A phase that is not a number reads as 0 here (and stays NaN through
+    // frac): (size_t) NaN is undefined.
+    const size_t whole = p >= 0.0f ? (size_t) p : 0u;
     const float frac = p - (float) whole;
     const size_t i0 = whole & (Size - 1);
     const size_t i1 = (i0 + 1) & (Size - 1);
@@ -154,9 +167,10 @@ public:
   void setTable(const Table* table) { table_ = table; }
   /** Sample rate in Hz; 1 or less means 48 kHz. Does not recompute the
    *  increment: call setFreq() after it. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Pitch in Hz, held to 0 .. half the sample rate (NaN reads as 0), and
-   *  the mip that keeps it alias-free. Cheap enough to call every sample. */
+   *  the mip that keeps it alias-free (see Table::mipFor()). Cheap enough to
+   *  call every sample. */
   inline void setFreq(float hz) {
     inc_ = clampf(hz, 0.0f, sr_ * 0.5f) / sr_;
     mip_ = Table::mipFor(inc_);
@@ -210,7 +224,7 @@ public:
    *  it before the first render(): until it, setVoices(), setDetune() or
    *  setSpread() has run, the pan gains are zero and the output is silent. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < MaxVoices; ++i) osc_[i].setSampleRate(sr_);
     update();
   }
@@ -292,19 +306,23 @@ private:
  * can be), and the residual is scaled by the height of the drop, which is
  * however far up the slave had climbed. The unit test compares against the
  * same oscillator with band limiting turned off.
+ *
+ * The slave can wrap by itself in the same sample, just before it is reset, and
+ * at a whole ratio it always does: both are corrected, each where it is.
  */
 class HardSyncOscillator {
 public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-applies the master
    *  frequency. Call it, or setMasterFreq(), before the first next(): until
    *  then nothing advances and the output is a constant -1. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setMasterFreq(masterHz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setMasterFreq(masterHz_); }
   /** The pitch heard, in Hz (220 by default), held to 0 .. half the sample
    *  rate; the slave runs at this times the ratio, held there too. */
   void setMasterFreq(float hz) {
-    masterHz_ = clampf(hz, 0.0f, sr_ * 0.5f);
-    masterInc_ = masterHz_ / sr_;
-    slaveInc_ = clampf(masterHz_ * ratio_, 0.0f, sr_ * 0.5f) / sr_;
+    masterHz_ = hz; // as asked, so that a change of rate starts from that
+    const float held = clampf(hz, 0.0f, sr_ * 0.5f);
+    masterInc_ = held / sr_;
+    slaveInc_ = clampf(held * ratio_, 0.0f, sr_ * 0.5f) / sr_;
   }
   /** Slave frequency as a multiple of the master's. 1..8 is the classic range. */
   void setRatio(float ratio) { ratio_ = ratio < 0.0f ? 0.0f : ratio; setMasterFreq(masterHz_); }
@@ -336,55 +354,47 @@ public:
     float y = 2.0f * slave_ - 1.0f;
 
     if (blep_) {
-      if (syncImminent && fSync <= fWrap) {
+      const bool wraps = wrapImminent && fWrap <= fSync;
+      if (wraps) y -= before(fWrap); // the saw's own drop is a full 2
+      if (syncImminent) {
         // The slave will be at slave_ + fSync*inc when it is cut down to 0:
         // a drop of that height (in a 0..1 phase, i.e. 2x in the -1..1 wave).
-        const float height = 2.0f * (slave_ + fSync * slaveInc_);
-        const float x = (master_ - 1.0f) / masterInc_; // -1..0: how far before
-        y -= 0.5f * height * (x * x + x + x + 1.0f);
-      } else if (wrapImminent) {
-        const float x = (slave_ - 1.0f) / slaveInc_;
-        y -= x * x + x + x + 1.0f; // the saw's own drop is a full 2
+        const float height = slave_ + fSync * slaveInc_ - (wraps ? 1.0f : 0.0f);
+        y -= height * before(fSync);
       }
-      if (justSynced_) {
-        const float x = afterSync_; // 0..1: how far after
-        y -= 0.5f * syncHeight_ * (x + x - x * x - 1.0f);
-      } else if (justWrapped_) {
-        const float x = afterWrap_; // 0..1: how far after
-        y -= x + x - x * x - 1.0f;
-      }
+      if (justWrapped_) y -= after(afterWrap_);
+      if (justSynced_) y -= syncHeight_ * after(afterSync_);
     }
 
-    // Advance, and record what happened for the next sample's "after" half.
-    justSynced_ = false;
-    justWrapped_ = false;
-    master_ += masterInc_;
-    if (master_ >= 1.0f) {
-      master_ -= 1.0f;
-      const float after = master_ / masterInc_;        // fraction since the reset
-      const float atSync = slave_ + (1.0f - after) * slaveInc_;
-      syncHeight_ = 2.0f * (atSync >= 1.0f ? atSync - 1.0f : atSync);
-      slave_ = after * slaveInc_;
-      afterSync_ = after;
-      justSynced_ = true;
+    // Advance, and record what happened for the next sample's "after" half:
+    // how far past the wrap and the sync, measured in the step that made
+    // them. Worked out on the next sample from the increment in force THEN, a
+    // pitch that fell in between (a legato note two octaves down) put it at up
+    // to 4 where the residual polynomial holds for 0..1, and the sample came
+    // out at 5.7; a ratio or a pitch set to 0 divided by zero and it came out
+    // NaN.
+    justSynced_ = syncImminent;
+    justWrapped_ = wrapImminent && fWrap <= fSync;
+    afterWrap_ = 1.0f - fWrap;
+    if (syncImminent) {
+      afterSync_ = 1.0f - fSync; // fraction since the reset
+      syncHeight_ = slave_ + fSync * slaveInc_ - (justWrapped_ ? 1.0f : 0.0f);
+      master_ = afterSync_ * masterInc_;
+      slave_ = afterSync_ * slaveInc_;
     } else {
+      master_ += masterInc_;
       slave_ += slaveInc_;
-      if (slave_ >= 1.0f) {
-        slave_ -= 1.0f;
-        // How far past the wrap, measured in the step that wrapped -- kept
-        // now, as afterSync_ is. Worked out on the next sample from the
-        // increment in force THEN, a pitch that fell in between (a legato
-        // note two octaves down) put it at up to 4 where the residual
-        // polynomial holds for 0..1, and the sample came out at 5.7; a
-        // ratio or a pitch set to 0 divided by zero and it came out NaN.
-        afterWrap_ = slave_ / slaveInc_;
-        justWrapped_ = true;
-      }
+      if (justWrapped_) slave_ -= 1.0f;
     }
     return y;
   }
 
 private:
+  /** Half of the smoothed step each, for a drop of 2: `f` of a sample from
+   *  now, and `f` of one ago. */
+  static float before(float f) { return (1.0f - f) * (1.0f - f); }
+  static float after(float f) { return -(1.0f - f) * (1.0f - f); }
+
   float sr_ = 48000.0f, masterHz_ = 220.0f, ratio_ = 1.5f;
   float masterInc_ = 0.0f, slaveInc_ = 0.0f, master_ = 0.0f, slave_ = 0.0f;
   float syncHeight_ = 0.0f, afterSync_ = 0.0f, afterWrap_ = 0.0f;
@@ -407,7 +417,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-applies the frequency.
    *  Call it, or setFreq(), before the first render(): until then the phase
    *  does not move. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; setFreq(hz_); }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); setFreq(hz_); }
   /** Frequency in Hz (440 by default), held to 0 .. half the sample rate.
    *  The request is kept and fitted again when the rate changes. */
   void setFreq(float hz) { hz_ = hz; inc_ = clampf(hz, 0.0f, sr_ * 0.5f) / sr_; }
@@ -436,7 +446,10 @@ public:
     // at Nyquist in the loop and the alternation cannot sustain.
     const float fb = feedback_ * 0.5f * (last1_ + last2_);
     const float turns = phase_ + (phaseModRadians + fb) * (1.0f / kTwoPi);
-    const float y = fastmath::sinTurns(turns - std::floor(turns));
+    float y = fastmath::sinTurns(turns - std::floor(turns));
+    // One modulator sample that is not a number costs this sample: kept in
+    // the feedback it silenced the operator until reset().
+    if (!std::isfinite(y)) y = 0.0f;
     last2_ = last1_;
     last1_ = y;
     phase_ += inc_;
@@ -475,7 +488,7 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz). The times are converted
    *  at the new rate from the next sample, mid-note too. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     updateCoefficients();
   }
   /** Takes a copy; a sustain that is not finite becomes 0. Applies from the
@@ -523,7 +536,7 @@ public:
         if (std::fabs(level_ - p_.sustain) < 1e-4f) { level_ = p_.sustain; stage_ = Sustain; }
         break;
       case Sustain:
-        level_ = p_.sustain;
+        level_ = towardsSustain(level_, p_.sustain, sustainK_);
         break;
       case Release:
         level_ *= releaseK_;
@@ -556,13 +569,14 @@ private:
   void updateCoefficients() {
     decayK_ = std::exp(-kDecay60 / (float) samples(p_.decay));
     releaseK_ = std::exp(-kDecay60 / (float) samples(p_.release));
+    sustainK_ = sustainGlide(sr_);
   }
 
   Stage stage_ = Idle;
   float sr_ = 48000.0f, level_ = 0.0f;
   int counter_ = 0;
   Parameters p_{};
-  float decayK_ = 0.0f, releaseK_ = 0.0f;
+  float decayK_ = 0.0f, releaseK_ = 0.0f, sustainK_ = 0.0f;
 };
 
 // ── Portamento ───────────────────────────────────────────────────────────────
@@ -596,9 +610,9 @@ public:
     ConstantRate  ///< the time is per octave: a fifth takes 7/12 of it
   };
 
-  /** The rate next() is called at, in Hz; 0 or less means 48 kHz. Glides
+  /** The rate next() is called at, in Hz; 1 or less, or not a number, means 48 kHz. Glides
    *  started after it are timed against it. */
-  void setSampleRate(float sampleRate) { sr_ = sampleRate > 0.0f ? sampleRate : 48000.0f; }
+  void setSampleRate(float sampleRate) { sr_ = ::sonore::detail::usableSampleRate(sampleRate); }
   /** The glide's time: its whole length, or its length per octave (see
    *  Timing). 0 is no glide: every move lands at once. */
   void setTime(float seconds) { time_ = seconds > 0.0f ? seconds : 0.0f; }
@@ -617,7 +631,7 @@ public:
     to_ = note;
     float seconds = time_;
     if (timing_ == Timing::ConstantRate) seconds *= std::fabs(to_ - from_) / 12.0f;
-    const int samples = (int) (seconds * sr_ + 0.5f);
+    const int samples = dspdetail::heldSamples(seconds * sr_ + 0.5f, 0, 1 << 30);
     if (samples <= 0 || from_ == to_) {
       jumpTo(note);
       return;
@@ -670,13 +684,36 @@ private:
  * boundary. The same filter also LOSES level at the fundamental, and the
  * loop gain is raised by that loss (Jaffe & Smith's compensation) so the
  * declared decay is the measured one at every damping -- capped just under
- * unity, because a loop gain above one at DC is an oscillator.
+ * unity, because a loop gain above one is an oscillator.
+ *
+ * A period of a high note is a few dozen samples of noise, whose mean is far
+ * from zero: it went round as an offset, on some plucks louder than the note,
+ * and they came out as a thump. pluck() takes it out of the burst. What
+ * little is left the raise would hold up as well, since the damping filter
+ * passes DC whole, for minutes after a held high note had died. So a shelf far
+ * below the note takes off DC what the damping takes off the fundamental, and
+ * the offset dies with the string. On a bright or a low string that is next to
+ * nothing; its own delay and loss are in the sums above.
  *
  * MaxDelay is the longest period, so it sets the lowest note: the default
  * 16384 holds 20 Hz at every rate up to 327 kHz. It was 4096, which is 47 Hz
  * at 192 kHz -- every bass note below that sounded AT 47 Hz. A note below
- * what the line can hold is now clamped to it in noteOn, where it is visible,
+ * what the line can hold is now clamped to it in pluck(), where it is visible,
  * rather than in the delay, where it was not.
+ *
+ * It is plucked at a frequency, and so is no VoiceManager voice by itself, whose
+ * noteOn() takes a key number: as one it would play middle C, key 60, at 60 Hz.
+ * A voice holds a string:
+ *
+ *     struct PluckVoice {
+ *       sonore::KarplusStrong<> string;
+ *       void noteOn(int note, float velocity) {
+ *         string.pluck(440.0f * std::pow(2.0f, (float) (note - 69) / 12.0f), velocity);
+ *       }
+ *       void noteOff() { string.noteOff(); }
+ *       bool isActive() const { return string.isActive(); }
+ *       float render() { return string.render(); }
+ *     };
  */
 template <int MaxDelay = 16384>
 class KarplusStrong {
@@ -684,17 +721,19 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); re-designs the damping
    *  filter and retunes the string. lowestHz() moves with it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     damp_.setSampleRate(sr_);
+    forget_ = std::pow(0.9995f, 48000.0f / sr_);
     setDamping(damping_);
   }
   /** Seconds to -60 dB at the fundamental. */
   void setDecay(float seconds) { decay_ = seconds > 0.01f ? seconds : 0.01f; retune(); }
-  /** 0 = bright (loop open to 20 kHz), 1 = dull (closed at 1 kHz). */
+  /** 0 = bright (loop open to 20 kHz), 1 = dull (closed at 1 kHz). As bright
+   *  at any sample rate as at 48 kHz. */
   void setDamping(float d) {
     damping_ = clampf(d, 0.0f, 1.0f);
     const float cutoff = 20000.0f * std::pow(1000.0f / 20000.0f, damping_);
-    damp_.setCutoff(clampf(cutoff, 20.0f, sr_ * 0.45f));
+    damp_.setCutoff(clampf(OnePole::asAt48k(cutoff, sr_), 20.0f, sr_ * 0.45f));
     retune();
   }
 
@@ -706,9 +745,9 @@ public:
 
   /** Pluck at `hz`, held to lowestHz() .. 0.45 x the sample rate, with
    *  `velocity` as the linear level of the burst (0..1 is the usual range).
-   *  Empties the string first, then writes one period of noise into it:
-   *  that much work in this call, and no allocation. */
-  void noteOn(float hz, float velocity) {
+   *  Empties the string first, then writes one period of noise, centred on
+   *  zero, into it: that much work in this call, and no allocation. */
+  void pluck(float hz, float velocity) {
     hz_ = clampf(hz, lowestHz(), sr_ * 0.45f);
     retune();
     // A period of noise, scaled by velocity, is the pluck.
@@ -722,6 +761,7 @@ public:
     // or the scale would raise the first period's peak with ultrasound.
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     const float scale = std::sqrt(sr_ / 48000.0f);
     const bool limit = sr_ > 48000.0f;
     SvfSection band[2];
@@ -730,10 +770,27 @@ public:
       b.lowpass(24000.0, 0.70710678);
     }
     const int fill = (int) (sr_ / hz_) + 1;
-    for (int i = 0; i < fill && i < MaxDelay - 4; ++i) {
+    const int count = fill < MaxDelay - 4 ? fill : MaxDelay - 4;
+    // The mean of what goes round, which is the last delay_ samples: the
+    // damping filter holds the rest of the period, and the start of the burst
+    // is never read. Made once to be measured, and again to be written.
+    int loop = (int) (delay_ + 0.5f);
+    loop = loop < count ? loop : count;
+    double sum = 0.0;
+    {
+      WhiteNoise noise = noise_;
+      SvfSection held[2] = {band[0], band[1]};
+      for (int i = 0; i < count; ++i) {
+        float v = noise.next();
+        if (limit) v = held[1].process(held[0].process(v));
+        if (i >= count - loop) sum += v;
+      }
+    }
+    const float mean = (float) (sum / loop);
+    for (int i = 0; i < count; ++i) {
       float v = noise_.next();
       if (limit) v = band[1].process(band[0].process(v));
-      line_.write(v * scale * velocity);
+      line_.write((v - mean) * scale * velocity);
     }
     env_ = velocity;
     // A new note is not releasing, whatever the last one on this voice did.
@@ -747,11 +804,12 @@ public:
   /** Whether a slow follower on the output is still above 1e-4 (-80 dB):
    *  false once the string has rung out, or after reset(). */
   bool isActive() const { return env_ > 1e-4f; }
-  /** Silence at once, and the noise generator restarted, so the next noteOn
-   *  of a note plucks exactly as the first did. */
+  /** Silence at once, and the noise generator restarted, so the next pluck of a
+   *  note sounds exactly as the first did. */
   void reset() {
     line_.reset();
     damp_.reset();
+    dc_ = 0.0;
     noise_.reset(); // the same pluck again, for the same note
     env_ = 0.0f;
     releasing_ = false;
@@ -762,10 +820,12 @@ public:
     const float y = line_.readCubic(delay_);
     // A release just shortens the decay: the string is damped by a hand.
     const float g = releasing_ ? gain_ * 0.995f : gain_;
-    line_.write(flushDenormal(damp_.lp(y) * g));
+    const double damped = damp_.lp(y);
+    dc_ = flushDenormalT(damped + dcPole_ * (dc_ - damped));
+    line_.write(flushDenormal((float) (damped - dcLoss_ * dc_) * g));
     // A slow follower on the output decides when the voice is spent.
     const float a = std::fabs(y);
-    env_ = a > env_ ? a : flushDenormal(env_ * 0.9995f);
+    env_ = a > env_ ? a : flushDenormal(env_ * forget_);
     return y;
   }
 
@@ -773,13 +833,23 @@ private:
   void retune() {
     const float hz = hz_ > 1.0f ? hz_ : 1.0f;
     const float period = sr_ / hz;
-    // The loop filter's delay and loss at THIS fundamental, from its own
+    // The damping filter's delay and loss at THIS fundamental, from its own
     // transfer function.
-    delay_ = clampf(period - damp_.phaseDelaySamples(hz), 2.0f, (float) (MaxDelay - 4));
-    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
-    // divided by what the filter takes off the fundamental on each pass.
     const float loss = dbToGain(damp_.magnitudeDb(hz));
-    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (loss > 1e-3f ? loss : 1e-3f);
+    // The shelf that takes the same loss off DC: 1 - dcLoss * lowpass, its
+    // corner at a tenth of the note, and what it does at the fundamental. It
+    // is AHEAD there, so the line is longer by that.
+    const double w = twoPiT<double> * (double) hz / (double) sr_;
+    dcPole_ = std::exp(-0.1 * w);
+    dcLoss_ = 1.0 - (double) (loss < 1.0f ? loss : 1.0f);
+    const double re = 1.0 - dcPole_ * std::cos(w), im = dcPole_ * std::sin(w);
+    const double shelved = re - dcLoss_ * (1.0 - dcPole_);
+    const float lead = (float) ((std::atan2(im, shelved) - std::atan2(im, re)) / w);
+    const float kept = loss * (float) std::sqrt((shelved * shelved + im * im) / (re * re + im * im));
+    delay_ = clampf(period - damp_.phaseDelaySamples(hz) + lead, 2.0f, (float) (MaxDelay - 4));
+    // Jot's rule again: -60 dB after `decay` seconds, per pass of `period` --
+    // divided by what the filters take off the fundamental on each pass.
+    gain_ = std::pow(10.0f, -3.0f * period / (decay_ * sr_)) / (kept > 1e-3f ? kept : 1e-3f);
     if (gain_ > 0.99999f) gain_ = 0.99999f;
   }
 
@@ -788,6 +858,11 @@ private:
   WhiteNoise noise_;
   float sr_ = 48000.0f, hz_ = 220.0f, decay_ = 2.0f, damping_ = 0.3f;
   float delay_ = 218.0f, gain_ = 0.999f, env_ = 0.0f;
+  /** The shelf on DC: its lowpass's pole and state, and what it takes off. */
+  double dcPole_ = 0.0, dcLoss_ = 0.0, dc_ = 0.0;
+  // Per sample, so by the rate: at 192 kHz a low string was taken for spent
+  // between one swing and the next, a tenth of a second before it was at 48.
+  float forget_ = 0.9995f;
   bool releasing_ = false;
 };
 
@@ -809,13 +884,18 @@ public:
   /** Sample rate in Hz (1 or less means 48 kHz); redesigns every mode from
    *  the frequencies and decays it was given. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < MaxModes; ++i) design(i);
   }
   /** How many modes sound, from index 0: clamped to 0..MaxModes. It is 0
    *  until set, and then the resonator is silent. Modes past it keep their
-   *  settings. */
-  void setNumModes(int n) { modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n); }
+   *  settings and stop ringing at once; brought back, they start silent. */
+  void setNumModes(int n) {
+    modes_ = n < 0 ? 0 : (n > MaxModes ? MaxModes : n);
+    // One past the count is not run: left standing where it was in its ring,
+    // it rang on from there out of silence.
+    for (int i = modes_; i < MaxModes; ++i) y1_[i] = y2_[i] = 0.0;
+  }
   /** Mode `index` (0-based; out of range is ignored): its frequency in Hz,
    *  held to 1 Hz .. 0.49 x the sample rate; its -60 dB time in seconds, at
    *  least 1 ms; and the peak of its impulse response, linear. Keeps the
@@ -829,20 +909,20 @@ public:
   }
   /** Stops every mode ringing; the settings are kept. */
   void reset() {
-    for (int i = 0; i < MaxModes; ++i) y1_[i] = y2_[i] = 0.0f;
+    for (int i = 0; i < MaxModes; ++i) y1_[i] = y2_[i] = 0.0;
   }
 
   /** One sample of excitation in, the sum of the sounding modes out. An
    *  impulse of 1 rings each mode at its amplitude. No allocation. */
   inline float process(float x) {
-    float out = 0.0f;
+    double out = 0.0;
     for (int i = 0; i < modes_; ++i) {
-      const float y = b0_[i] * x + a1_[i] * y1_[i] - a2_[i] * y2_[i];
+      const double y = b0_[i] * (double) x + a1_[i] * y1_[i] - a2_[i] * y2_[i];
       y2_[i] = y1_[i];
-      y1_[i] = flushDenormal(y);
+      y1_[i] = flushDenormalT(y);
       out += y;
     }
-    return out;
+    return (float) out;
   }
 
 private:
@@ -851,17 +931,28 @@ private:
     // 30 kHz mode set at 96 kHz and then moved to 44.1 rang at 14.1 kHz, its
     // angle past pi and folded down. The request is kept, so going back up
     // brings it back.
-    const float hz = clampf(hz_[i], 1.0f, sr_ * 0.49f);
-    const float w = kTwoPi * hz / sr_;
-    const float r = std::pow(10.0f, -3.0f / (decay_[i] * sr_));
-    b0_[i] = amp_[i] * std::sin(w);
-    a1_[i] = 2.0f * r * std::cos(w);
+    const double hz = (double) clampf(hz_[i], 1.0f, sr_ * 0.49f);
+    const double w = twoPiT<double> * hz / (double) sr_;
+    const double r = std::pow(10.0, -3.0 / ((double) decay_[i] * (double) sr_));
+    // A mode that is ringing goes on from where it is in its swing, at the
+    // level it has. Its last two samples taken for two of another pitch were a
+    // ring hundreds of times louder.
+    if (y1_[i] != 0.0 || y2_[i] != 0.0) {
+      const double across = (y1_[i] * std::cos(w_[i]) - y2_[i] * r_[i]) / std::sin(w_[i]);
+      y2_[i] = (y1_[i] * std::cos(w) - across * std::sin(w)) / r;
+    }
+    w_[i] = w;
+    r_[i] = r;
+    b0_[i] = (double) amp_[i] * std::sin(w);
+    a1_[i] = 2.0 * r * std::cos(w);
     a2_[i] = r * r;
   }
 
   float hz_[MaxModes]{}, decay_[MaxModes]{}, amp_[MaxModes]{};
-  float b0_[MaxModes]{}, a1_[MaxModes]{}, a2_[MaxModes]{};
-  float y1_[MaxModes]{}, y2_[MaxModes]{};
+  /** In double: at 20 Hz and 192 kHz the pole's angle is in the last bits of a
+   *  float, and the mode rang 93 cents off. */
+  double b0_[MaxModes]{}, a1_[MaxModes]{}, a2_[MaxModes]{};
+  double y1_[MaxModes]{}, y2_[MaxModes]{}, w_[MaxModes]{}, r_[MaxModes]{};
   float sr_ = 48000.0f;
   int modes_ = 0;
 };

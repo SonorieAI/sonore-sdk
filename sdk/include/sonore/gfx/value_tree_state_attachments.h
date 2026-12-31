@@ -24,7 +24,10 @@
 //
 // As in the reference: the APVTS and the widget must outlive the attachment.
 // Destroying an attachment unhooks the widget's callbacks, so a widget that
-// outlives its attachment is inert rather than calling into freed memory.
+// outlives its attachment is inert rather than calling into freed memory. One
+// that has been given another attachment in the meantime is left to that one:
+// attachment.reset(new SliderAttachment(...)) moves a widget to another
+// parameter.
 #pragma once
 
 #include <memory>
@@ -56,6 +59,18 @@ inline EditorHost editorHostFor(AudioProcessorValueTreeState& state) {
   host.setParameter = [s](int index, float plain) { s->setParameterValue(index, plain); };
   host.beginGesture = [s](int index) { s->beginGesture(index); };
   host.endGesture = [s](int index) { s->endGesture(index); };
+  host.showContextMenu = [s](int index, int x, int y) { s->showHostMenu(index, x, y); };
+  host.indication = [s](int index) { return s->indicationOf(index); };
+  host.readsBack = true;
+  host.nextValue = [s](int index, float plain, bool up) {
+    const RangedAudioParameter* p = s->parameterAt(index);
+    const float interval = p ? p->getNormalisableRange().interval : 0.0f;
+    if (!(interval > 0.0f)) return plain;
+    const float at = p->legalise(plain);
+    // Twice: past the end of a range the interval does not divide, the first
+    // gives that end, which may be nearer the position before it.
+    return p->legalise(p->legalise(up ? at + interval : at - interval));
+  };
   return host;
 }
 
@@ -67,6 +82,8 @@ inline AudioProcessorValueTreeState::HostLink hostLinkFrom(const EditorHost& hos
   link.setParameter = host.setParameter;
   link.beginGesture = host.beginGesture;
   link.endGesture = host.endGesture;
+  link.showContextMenu = host.showContextMenu;
+  link.indication = host.indication;
   // The whole state, from the instance's preset manager, so a preset load
   // can be one undo step (editWholeState) and undoing it restores the
   // plugin's own state through the same path a session restore takes.
@@ -75,6 +92,7 @@ inline AudioProcessorValueTreeState::HostLink hostLinkFrom(const EditorHost& hos
     link.loadState = [presets](const std::vector<uint8_t>& state, std::string* why) {
       return presets->restoreState(state, why);
     };
+    link.stateLoads = [presets] { return presets->stateLoads(); };
   }
   return link;
 }
@@ -120,16 +138,12 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the slider's three callbacks. A drag still in
-   *  progress is ended here, so neither the host nor the undo history is left
+  /** Stops listening and unhooks the slider, unless another attachment has
+   *  taken it over. A drag still in progress is ended here, so neither the host nor the undo history is left
    *  inside a gesture. */
   ~SliderAttachment() override {
     state_.removeParameterListener(id_, this);
-    if (inner_) {
-      slider_.onValueChange = nullptr;
-      slider_.onDragStart = nullptr;
-      slider_.onDragEnd = nullptr;
-    }
+    inner_.reset();
     // Destroyed mid-drag -- the editor closed, or rebuilt itself, with the
     // button still down. The release that would have ended the drag now
     // reaches nobody, so it is ended here: otherwise the host keeps a gesture
@@ -148,6 +162,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 
@@ -185,11 +202,9 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the button's onToggle. */
-  ~ButtonAttachment() override {
-    state_.removeParameterListener(id_, this);
-    if (inner_) button_.onToggle = nullptr;
-  }
+  /** Stops listening and unhooks the button's onToggle, unless another
+   *  attachment has taken the button over. */
+  ~ButtonAttachment() override { state_.removeParameterListener(id_, this); }
 
   ButtonAttachment(const ButtonAttachment&) = delete;
   ButtonAttachment& operator=(const ButtonAttachment&) = delete;
@@ -199,6 +214,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 
@@ -234,11 +252,9 @@ public:
     state_.addParameterListener(id_, this);
   }
 
-  /** Stops listening and unhooks the box's onChange. */
-  ~ComboBoxAttachment() override {
-    state_.removeParameterListener(id_, this);
-    if (inner_) box_.onChange = nullptr;
-  }
+  /** Stops listening and unhooks the box's onChange, unless another
+   *  attachment has taken the box over. */
+  ~ComboBoxAttachment() override { state_.removeParameterListener(id_, this); }
 
   ComboBoxAttachment(const ComboBoxAttachment&) = delete;
   ComboBoxAttachment& operator=(const ComboBoxAttachment&) = delete;
@@ -248,6 +264,9 @@ public:
 
 private:
   void parameterChanged(const std::string&, float) override {
+    if (inner_) inner_->sync();
+  }
+  void parameterIndicated(const std::string&) override {
     if (inner_) inner_->sync();
   }
 

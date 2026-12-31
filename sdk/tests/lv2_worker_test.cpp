@@ -35,11 +35,15 @@
 // Heap blocks still live, counted while g_countHeap is set: what an
 // instance's life leaves behind (see the dropped-answer check at the end).
 static std::atomic<long> g_heapLive{0};
+static std::atomic<long> g_heapTaken{0}; // and every one asked for meanwhile
 static std::atomic<bool> g_countHeap{false};
 void* operator new(size_t size) {
   void* p = std::malloc(size ? size : 1);
   if (!p) throw std::bad_alloc();
-  if (g_countHeap.load(std::memory_order_relaxed)) ++g_heapLive;
+  if (g_countHeap.load(std::memory_order_relaxed)) {
+    ++g_heapLive;
+    ++g_heapTaken;
+  }
   return p;
 }
 void operator delete(void* p) noexcept {
@@ -67,6 +71,12 @@ struct Inside {
 
 struct SonoreDsp {
   std::string file;
+  bool dirty = false;
+  bool consumeStateDirty() {
+    const bool was = dirty;
+    dirty = false;
+    return was;
+  }
   void prepare(const sonore::ProcessSpec&) { Inside in; }
   void process(sonore::AudioBlock<float>&, const float*) {}
   void loadFile(const char*, const char* path) {
@@ -248,6 +258,26 @@ int main() {
           "...while a load made after it is shown when it is answered");
   }
 
+  // ── A reset, which in LV2 is deactivate() and activate() ───────────────
+  //
+  // A host makes the two on its audio thread, between two runs. They rebuilt
+  // the interface's state each time: the DSP's saveState(), and its JSON.
+  {
+    g_countHeap = true;
+    g_heapTaken = 0;
+    d->deactivate(handle);
+    d->activate(handle);
+    const long taken = g_heapTaken.exchange(0);
+    g_countHeap = false;
+    g_heapLive = 0;
+    char line[160];
+    std::snprintf(line, sizeof(line), "a plugin deactivated and activated again allocates nothing (%ld allocations)",
+                  taken);
+    check(taken == 0, line);
+    check(plugin->uiStateJson.find("after.wav") != std::string::npos,
+          "...and its interface still shows the file it has");
+  }
+
   // ── The worker loading while the host saves and restores ───────────────
   state->save(handle, storeCb, nullptr, 0, nullptr);
   check(!g_blob.empty(), "the state saves");
@@ -281,6 +311,55 @@ int main() {
                 plugin->shared.dsp.file.c_str(), plugin->uiStateJson.c_str());
     check(plugin->uiStateJson.find("'" + plugin->shared.dsp.file + "'") != std::string::npos,
           "and the interface ends on the file the DSP holds");
+  }
+
+  // ── The session told that there is something to save ────────────────────
+  //
+  // A file the plugin loaded is a change no host can see. LV2 has it say so
+  // with a state:StateChanged object, once, on an atom output.
+  {
+    std::vector<float> silence(256, 0.0f), out(256, 0.0f);
+    for (int c = 0; c < lv2Width(); ++c) {
+      d->connect_port(handle, (uint32_t) (portAudioInL() + c), &silence[(size_t) c * 64]);
+      d->connect_port(handle, (uint32_t) (portAudioOutL() + c), &out[(size_t) c * 64]);
+    }
+    std::vector<uint64_t> notify(8192);
+    d->connect_port(handle, (uint32_t) portUiNotify(), notify.data());
+    const LV2_URID object = UridMap::mapCb(&urids, LV2_ATOM__Object);
+    const LV2_URID changed = UridMap::mapCb(&urids, LV2_STATE__StateChanged);
+    auto told = [&](uint32_t capacity) {
+      auto* seq = (LV2_Atom_Sequence*) notify.data();
+      seq->atom.size = capacity;
+      seq->atom.type = 0;
+      d->run(handle, 64);
+      int n = 0;
+      forEachAtomEvent(seq, [&](const LV2_Atom_Event* ev) {
+        n += ev->body.type == object && ev->body.size == sizeof(LV2_Atom_Object_Body) &&
+             ((const LV2_Atom_Object_Body*) (&ev->body + 1))->otype == changed;
+      });
+      return n;
+    };
+    told(65536); // what is owed from the loads above
+    check(told(65536) == 0, "with nothing new the host is told nothing");
+    const std::vector<uint8_t> picked = loadPayload("picked.wav");
+    worker->work(handle, respondCb, nullptr, (uint32_t) picked.size(), picked.data());
+    deliverResponses(worker, handle);
+    check(told(16) == 0 && told(65536) == 1 && told(65536) == 0,
+          "a file loaded is said once, when there is room to say it");
+    // A dialog that was cancelled: the DSP is told, and nothing has changed.
+    const std::vector<uint8_t> none = loadPayload("");
+    std::vector<uint8_t> cancelled = none;
+    cancelled.push_back(0); // the path's own terminator, as the interface sends it
+    worker->work(handle, respondCb, nullptr, (uint32_t) cancelled.size(), cancelled.data());
+    deliverResponses(worker, handle);
+    check(plugin->shared.dsp.file.empty() && told(65536) == 0,
+          "one that was not chosen is said to the DSP, and is nothing to save");
+    state->save(handle, storeCb, nullptr, 0, nullptr);
+    state->restore(handle, retrieveCb, nullptr, 0, nullptr);
+    check(told(65536) == 0, "a session the host restored is not");
+    plugin->shared.dsp.dirty = true;
+    check(told(65536) == 1 && told(65536) == 0, "and what the DSP says of itself is");
+    d->connect_port(handle, (uint32_t) portUiNotify(), nullptr);
   }
 
   // ── The worker loading while run() re-prepares for a freewheel flip ─────

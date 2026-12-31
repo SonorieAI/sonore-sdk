@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -74,8 +75,10 @@ public:
     caret_ = anchor_ = (int) text_.size();
     desiredX_ = -1.0f;
     ++version_;
+    dragUnit_ = 1;
     scrollToCaret();
     repaint();
+    history_.textSet(text_);
     if (notify && onTextChange) onTextChange(getText());
   }
 
@@ -95,7 +98,9 @@ public:
   /** A reader typing the whole value, through the paste rules. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), decode(utf8));
   }
 
@@ -123,23 +128,9 @@ public:
     start = (std::min)(start, text_.size());
     end = (std::max)(start, (std::min)(end, text_.size()));
     const bool erased = end > start;
-    text_.erase(text_.begin() + (long) start, text_.begin() + (long) end);
-    size_t at = start;
-    for (size_t i = 0; i < with.size(); ++i) {
-      uint32_t c = with[i];
-      if (c == '\r') {
-        if (i + 1 < with.size() && with[i + 1] == '\n') ++i;
-        c = '\n';
-      }
-      if (c == '\t') c = ' ';
-      c = lineBreakAsLf(c);
-      if ((c < 0x20 && c != '\n') || c == 0x7f || (c >= 0x80 && c < 0xa0)) continue;
-      if (maxLength_ > 0 && (int) text_.size() >= maxLength_) break;
-      text_.insert(text_.begin() + (long) at, c);
-      ++at;
-    }
-    caret_ = anchor_ = (int) at;
-    if (erased || at > start) changed();
+    text_.erase(text_.begin() + (std::ptrdiff_t) start, text_.begin() + (std::ptrdiff_t) end);
+    caret_ = anchor_ = (int) start;
+    if (insertAtCaret(accepted(with)) || erased) changed();
     return true;
   }
 
@@ -235,42 +226,47 @@ public:
     if (readOnly_) return false;
     std::string incoming;
     if (!Clipboard::getText(&incoming) || incoming.empty()) return false;
-    std::vector<uint32_t> accepted;
-    for (uint32_t c : decode(incoming)) {
-      if (c == '\t') c = ' ';
-      if ((c < 0x20 && c != '\n') || c == 0x7f) continue;
-      accepted.push_back(c);
-    }
-    if (accepted.empty()) return false;
+    const std::vector<uint32_t> pasted = accepted(decode(incoming));
+    if (pasted.empty()) return false;
     const bool replaced = hasSelection();
     if (replaced) eraseSelection();
-    bool any = false;
-    for (uint32_t c : accepted) {
-      if (maxLength_ > 0 && (int) text_.size() >= maxLength_) break;
-      text_.insert(text_.begin() + caret_, c);
-      ++caret_;
-      any = true;
-    }
-    anchor_ = caret_;
+    const bool any = insertAtCaret(pasted);
     if (any || replaced) changed();
     return any;
   }
 
+  // ── Undo ─────────────────────────────────────────────────────────────────
+
+  /** Take back the last edit the user made, or the last word typed, and put
+   *  the caret there; Ctrl+Z. setText with another text clears what can be
+   *  undone. Reported by onTextChange. False when there is nothing to take
+   *  back or the field is read-only. */
+  bool undo() { return stepHistory(true); }
+  /** Put back what undo() took; Ctrl+Shift+Z or Ctrl+Y. */
+  bool redo() { return stepHistory(false); }
+  /** Whether undo() has an edit to take back. */
+  bool canUndo() const { return history_.canUndo(); }
+  /** Whether redo() has an edit to put back. */
+  bool canRedo() const { return history_.canRedo(); }
+
   // ── Keyboard ─────────────────────────────────────────────────────────────
 
-  bool keyPressed(const KeyPress& key) override {
+  bool keyPressed(const KeyPress& pressed) override {
     if (!isEnabled()) return false;
+    const KeyPress key = detail::textFieldKey(pressed);
     // A key that reaches the field mid-composition commits it first.
+    detail::DeletionWatch alive(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (alive.deleted) return true;
     const size_t line = caretLineIndex();
     switch (key.keyCode) {
       case KeyPress::Left:
-        if (hasSelection() && !key.shiftDown) collapse(true);
-        else moveTo((int) previousStop(caret_), key.shiftDown);
+        if (hasSelection() && !key.shiftDown && !key.ctrlDown) collapse(true);
+        else moveTo((int) (key.ctrlDown ? previousWord(caret_) : previousStop(caret_)), key.shiftDown);
         return true;
       case KeyPress::Right:
-        if (hasSelection() && !key.shiftDown) collapse(false);
-        else moveTo((int) nextStop(caret_), key.shiftDown);
+        if (hasSelection() && !key.shiftDown && !key.ctrlDown) collapse(false);
+        else moveTo((int) (key.ctrlDown ? nextWord(caret_) : nextStop(caret_)), key.shiftDown);
         return true;
       case KeyPress::Up:
         moveVertically((int) line - 1, key.shiftDown);
@@ -315,9 +311,10 @@ public:
           const int start = (int) previousStop(caret_);
           for (int i = start; i < caret_; ++i)
             if (detail::shaping::isEmojiPart(text_[(size_t) i])) from = start;
+          if (key.ctrlDown) from = (int) previousWord(caret_);
           text_.erase(text_.begin() + from, text_.begin() + caret_);
           caret_ = anchor_ = from;
-        }
+        } else return true; // nothing before the caret, so nothing changed
         changed();
         return true;
       case KeyPress::Delete:
@@ -325,7 +322,9 @@ public:
         if (hasSelection()) eraseSelection();
         // Forward, a whole cluster goes, or the line break.
         else if (caret_ < (int) text_.size())
-          text_.erase(text_.begin() + caret_, text_.begin() + (long) nextStop(caret_));
+          text_.erase(text_.begin() + caret_,
+                      text_.begin() + (std::ptrdiff_t) (key.ctrlDown ? nextWord(caret_) : nextStop(caret_)));
+        else return true;
         changed();
         return true;
       case KeyPress::Return:
@@ -340,7 +339,8 @@ public:
       default:
         break;
     }
-    if (key.ctrlDown) {
+    // Not with Alt as well, which types a character: as in TextEditor.
+    if (key.ctrlDown && !key.altDown) {
       switch (key.character) {
         case 'a':
         case 'A':
@@ -361,6 +361,18 @@ public:
         case 'V':
           if (!readOnly_) pasteFromClipboard();
           return true;
+        case 'z':
+        case 'Z':
+        case 'y':
+        case 'Y': {
+          // With nothing of the field's own to undo, or redo, the key is the
+          // editor's or the host's, as it was; after a last step back it is
+          // still the field's, or one press too many undid a knob.
+          if (readOnly_ || !(canUndo() || canRedo())) return false;
+          const bool forward = key.shiftDown || key.character == 'y' || key.character == 'Y';
+          stepHistory(!forward);
+          return true;
+        }
         default:
           break;
       }
@@ -380,7 +392,9 @@ public:
   void focusGained() override { repaint(); }
 
   void focusLost() override {
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The handler last, as TextEditor's is: it is the owner's code, and
     // committing a note or a description may close the panel this area is
     // in -- the repaint after it was a write into the deleted area.
@@ -392,24 +406,19 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
+    history_.endRun();
     bool atEnd = false;
     const int at = indexAt(e.position, &atEnd);
     desiredX_ = -1.0f;
     atLineEnd_ = false;
-    if (e.clickCount >= 3) {
-      // The paragraph: from the line break before to the one after.
-      int from = at, to = at;
-      while (from > 0 && text_[(size_t) from - 1] != '\n') --from;
-      while (to < (int) text_.size() && text_[(size_t) to] != '\n') ++to;
-      anchor_ = from;
-      caret_ = to;
-    } else if (e.clickCount == 2) {
-      int from = at, to = at;
-      while (from > 0 && isWordCharacter(text_[(size_t) from - 1])) --from;
-      while (to < (int) text_.size() && isWordCharacter(text_[(size_t) to])) ++to;
-      anchor_ = from;
-      caret_ = to;
+    dragUnit_ = (std::max)(1, (std::min)(3, e.clickCount));
+    if (dragUnit_ > 1) {
+      unitAt(at, &unitFrom_, &unitTo_);
+      anchor_ = unitFrom_;
+      caret_ = unitTo_;
     } else {
       caret_ = at;
       atLineEnd_ = atEnd;
@@ -423,6 +432,23 @@ public:
     if (!isEnabled()) return;
     bool atEnd = false;
     const int at = indexAt(e.position, &atEnd);
+    if (dragUnit_ > 1) {
+      // After a double click a word at a time, after a triple one a
+      // paragraph, and never less than the one clicked: the hand is not still
+      // between the press and the release, and the least movement cut the
+      // word down to where the pointer was.
+      int from = 0, to = 0;
+      unitAt(at, &from, &to);
+      const int size = (int) text_.size();
+      const bool back = at < unitFrom_;
+      anchor_ = (std::min)(back ? unitTo_ : unitFrom_, size);
+      caret_ = (std::min)(back ? from : (std::max)(to, unitTo_), size);
+      atLineEnd_ = false;
+      desiredX_ = -1.0f;
+      scrollToCaret();
+      repaint();
+      return;
+    }
     if (at == caret_ && atEnd == atLineEnd_) return;
     caret_ = at;
     atLineEnd_ = atEnd;
@@ -489,7 +515,8 @@ public:
     }
     g.setColour(isEnabled() ? lf.text() : lf.dimText());
     for (size_t k = first; k < last; ++k)
-      if (!lineText(k).empty()) font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset());
+      if (!lineText(k).empty())
+        font().draw(g, lineText(k), inner.x, lineTop(k) + baselineOffset(), all[k].direction);
     // The composition, underlined character by character -- it may wrap --
     // with the clause being converted heavier.
     if (composing.isActive()) {
@@ -546,6 +573,7 @@ private:
    *  where the next begins. */
   struct Line {
     size_t begin = 0, end = 0, next = 0;
+    BidiDirection direction = BidiDirection::Auto; // its paragraph's
   };
 
   Rect innerBounds() const { return localBounds().reduced(kPadding, 4.0f); }
@@ -574,7 +602,7 @@ private:
     const std::vector<uint32_t>& text = shown();
     const size_t n = text.size();
     for (const Font::WrappedLine& l : f.wrapLines(encode(text.begin(), text.end()), (std::max)(width, 1.0f)))
-      lines_.push_back({l.begin, l.end, l.next});
+      lines_.push_back({l.begin, l.end, l.next, l.direction});
     if (lines_.empty()) lines_.push_back({0, 0, 0});
     // Text that ends with a line break has an empty line after it, where the
     // caret goes.
@@ -589,7 +617,7 @@ private:
     const Line& line = lines()[k];
     if (!laidOut_[k]) {
       texts_[k] = encode(shown().begin() + (long) line.begin, shown().begin() + (long) line.end);
-      layouts_[k] = font().layoutCharacters(texts_[k]);
+      layouts_[k] = font().layoutCharacters(texts_[k], line.direction);
       laidOut_[k] = 1;
     }
     return texts_[k];
@@ -632,12 +660,14 @@ private:
 
   /** The caret's x before character `index` on line k: on what the line
    *  draws, or past it, in its hanging spaces -- a space's width each, kept
-   *  inside the field. */
+   *  inside the field. A right-to-left line ends at the field's left edge,
+   *  with no room past it, so the caret stays there. */
   float caretXOn(size_t k, int index) const {
     const Line& line = lines()[k];
     const CharacterLayout& chars = layoutOf(k);
     const size_t at = (size_t) (std::max)(index, (int) line.begin);
     if (at <= line.end) return chars.caretX(at - line.begin);
+    if (line.direction == BidiDirection::RightToLeft) return 0.0f;
     float x = chars.width;
     const float space = spaceWidth();
     const std::vector<uint32_t>& text = shown();
@@ -659,7 +689,8 @@ private:
       const std::vector<uint32_t>& text = shown();
       for (size_t i = line.end; i < line.next && text[i] == ' '; ++i) ++spaces;
       if (space > 0.0f) at += (std::min)(spaces, (size_t) ((x - chars.width) / space + 0.5f));
-      at = (std::min)(at, line.next - 1);
+      // Nothing follows the last line, whose spaces may be the text's end.
+      if (k + 1 < lines().size()) at = (std::min)(at, line.next - 1);
     }
     if (atEnd) *atEnd = at == line.end && softEnd(k);
     return (int) at;
@@ -674,12 +705,13 @@ private:
   }
 
   /** The next place a caret may stand: past a cluster, a hanging space or a
-   *  line break. */
+   *  line break. With no font nothing is laid out to ask, and it goes a
+   *  character at a time. */
   size_t nextStop(int index) const {
     if (index >= (int) text_.size()) return text_.size();
     const size_t k = lineOf(index);
     const Line& line = lines()[k];
-    if ((size_t) index >= line.end) return (size_t) index + 1;
+    if ((size_t) index >= line.end || layoutOf(k).size() == 0) return (size_t) index + 1;
     return (std::min)(line.begin + layoutOf(k).nextStop((size_t) index - line.begin), line.end);
   }
 
@@ -688,11 +720,42 @@ private:
     size_t k = lineOf(index);
     if ((size_t) index == lines()[k].begin) --k; // back across the line's start
     const Line& line = lines()[k];
-    if ((size_t) index > line.end) return (size_t) index - 1;
+    if ((size_t) index > line.end || layoutOf(k).size() == 0) return (size_t) index - 1;
     return line.begin + layoutOf(k).previousStop((size_t) index - line.begin);
   }
 
+  size_t nextWord(int index) const {
+    return detail::nextWordStop(text_, (size_t) index, [this](size_t i) { return nextStop((int) i); });
+  }
+  size_t previousWord(int index) const {
+    return detail::previousWordStop(text_, (size_t) index, [this](size_t i) { return previousStop((int) i); });
+  }
+
+  /** What a double click at `at` selects, the word, or a triple one: the
+   *  paragraph, from the line break before to the one after. */
+  void unitAt(int at, int* from, int* to) const {
+    const auto inside = [this](int i) {
+      const uint32_t c = text_[(size_t) i];
+      return dragUnit_ >= 3 ? c != '\n' : detail::isTextWordCharacter(c);
+    };
+    *from = *to = at;
+    while (*from > 0 && inside(*from - 1)) --*from;
+    while (*to < (int) text_.size() && inside(*to)) ++*to;
+  }
+
+  bool stepHistory(bool back) {
+    if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
+    commitComposition();
+    if (here.deleted) return true;
+    if (!history_.step(back, text_, &caret_)) return false;
+    anchor_ = caret_;
+    report();
+    return true;
+  }
+
   void moveTo(int to, bool extend) {
+    history_.endRun();
     caret_ = (std::max)(0, (std::min)(to, (int) text_.size()));
     if (!extend) anchor_ = caret_;
     desiredX_ = -1.0f;
@@ -705,6 +768,7 @@ private:
    *  -- so moving down through a short line and on does not drift left.
    *  Past the first line is the start of the text, past the last its end. */
   void moveVertically(int target, bool extend) {
+    history_.endRun();
     if (desiredX_ < 0.0f) desiredX_ = caretXOn(caretLineIndex(), caret_);
     const float x = desiredX_;
     atLineEnd_ = false;
@@ -717,11 +781,46 @@ private:
   }
 
   void collapse(bool toStart) {
+    history_.endRun();
     caret_ = anchor_ = toStart ? selectionStart() : selectionEnd();
     desiredX_ = -1.0f;
     atLineEnd_ = false;
     scrollToCaret();
     repaint();
+  }
+
+  /** What the field takes of a text put into it: line breaks as LF, a tab as
+   *  a space, no other control character. */
+  static std::vector<uint32_t> accepted(const std::vector<uint32_t>& text) {
+    std::vector<uint32_t> out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+      uint32_t c = text[i];
+      if (c == '\r') {
+        if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+        c = '\n';
+      }
+      if (c == '\t') c = ' ';
+      c = lineBreakAsLf(c);
+      if ((c < 0x20 && c != '\n') || (c >= 0x7f && c < 0xa0)) continue;
+      out.push_back(c);
+    }
+    return out;
+  }
+
+  /** As much of `with` as the length limit leaves room for, in one piece: a
+   *  character at a time moved everything after it for each. Whether any
+   *  went in. */
+  bool insertAtCaret(const std::vector<uint32_t>& with) {
+    size_t count = with.size();
+    if (maxLength_ > 0) {
+      const size_t limit = (size_t) maxLength_;
+      count = (std::min)(count, limit > text_.size() ? limit - text_.size() : (size_t) 0);
+    }
+    text_.insert(text_.begin() + caret_, with.begin(), with.begin() + (std::ptrdiff_t) count);
+    caret_ += (int) count;
+    anchor_ = caret_;
+    return count > 0;
   }
 
   void insert(uint32_t c) {
@@ -745,6 +844,11 @@ private:
   }
 
   void changed() {
+    history_.edited(text_);
+    report();
+  }
+
+  void report() {
     ++version_;
     desiredX_ = -1.0f;
     atLineEnd_ = false;
@@ -768,11 +872,6 @@ private:
     if (top < scrollY_) scrollY_ = top;
     if (top + lh > scrollY_ + inner.h) scrollY_ = top + lh - inner.h;
     scrollY_ = clampScroll(scrollY_);
-  }
-
-  static bool isWordCharacter(uint32_t c) {
-    if (c == '\n' || c == ' ' || c == '\t') return false;
-    return c == '_' || c == '\'' || detail::shaping::isDecimal(c) || detail::shaping::continuesWord(c);
   }
 
   /** A mandatory break -- VT, FF, NEL, the line and paragraph separators
@@ -832,6 +931,9 @@ private:
   float scrollY_ = 0.0f;
   float desiredX_ = -1.0f; // the x up and down keep to, or none
   bool atLineEnd_ = false;  // at the end of a line that wraps there, not the next's start
+  int dragUnit_ = 1;        // what a drag selects by: 1 characters, 2 words, 3 paragraphs
+  int unitFrom_ = 0, unitTo_ = 0; // the word or paragraph the press selected
+  detail::TextFieldHistory history_;
   uint64_t version_ = 0;   // which text the lines below were made from
 
   mutable std::vector<Line> lines_;

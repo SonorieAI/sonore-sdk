@@ -25,6 +25,7 @@
 
 #include "audio.h"
 #include "midi_file.h"
+#include "transport.h"
 
 namespace sonore {
 
@@ -55,6 +56,7 @@ class MidiSequence {
 public:
   /** No events. */
   void clear() {
+    map_.clear();
     events_.clear();
     sorted_ = true;
   }
@@ -70,11 +72,16 @@ public:
    *  the next change. */
   const std::vector<SequenceEvent>& events() const { return events_; }
 
-  /** Add `message` at `time` seconds, a negative time taken as 0. It goes at
-   *  the end, unpaired: sort() and updateMatchedPairs() put it in its place. */
+  /** Add `message` at `time` seconds, a negative time -- or one that is not
+   *  a number -- taken as 0. It goes at the end, unpaired: sort() and
+   *  updateMatchedPairs() put it in its place. */
   void addEvent(const MidiMessage& message, double time) {
     SequenceEvent event;
-    event.time = time < 0.0 ? 0.0 : time;
+    // A NaN passed `time < 0`, and is neither before nor after any time: in
+    // the sort it was "the same instant" as everything, which is not an
+    // order, and the timeline came out of it with later events before
+    // earlier ones and a search that skipped them.
+    event.time = time >= 0.0 ? time : 0.0;
     event.message = message;
     events_.push_back(event);
     sorted_ = false;
@@ -136,8 +143,13 @@ public:
     sort();
     for (SequenceEvent& event : events_) event.pairedWith = -1;
 
-    // One queue of pending note-ons per pitch and channel, oldest first.
-    std::vector<std::vector<int>> pending((size_t) 16 * 128);
+    // The pending note-ons of each pitch and channel, oldest first: where the
+    // chain starts and ends, and after each event the next. A vector with its
+    // front taken off moved all the rest every time, and a 3 MB file of notes
+    // begun on one key and ended later took seconds to open, a 10 MB one more
+    // than a minute.
+    std::vector<int> oldest((size_t) 16 * 128, -1), newest((size_t) 16 * 128, -1);
+    std::vector<int> next(events_.size(), -1);
     for (size_t i = 0; i < events_.size(); ++i) {
       const MidiMessage& m = events_[i].message;
       // getChannel() is ONE-BASED -- MIDI convention, and stated as such where
@@ -150,11 +162,15 @@ public:
       const size_t slot = (size_t) channel * 128 + (size_t) note;
 
       if (isNoteOn(m)) {
-        pending[slot].push_back((int) i);
+        if (oldest[slot] < 0)
+          oldest[slot] = (int) i;
+        else
+          next[(size_t) newest[slot]] = (int) i;
+        newest[slot] = (int) i;
       } else if (isNoteOff(m)) {
-        if (pending[slot].empty()) continue; // an ending with no beginning
-        const int onIndex = pending[slot].front();
-        pending[slot].erase(pending[slot].begin());
+        const int onIndex = oldest[slot];
+        if (onIndex < 0) continue; // an ending with no beginning
+        oldest[slot] = next[(size_t) onIndex];
         events_[(size_t) onIndex].pairedWith = (int) i;
       }
     }
@@ -231,13 +247,13 @@ public:
     const double first = (double) startFrame;
     const double end = (double) (startFrame + (int64_t) numSamples);
     auto frameOf = [sampleRate](const SequenceEvent& e) { return e.time * sampleRate; };
-    auto emit = [&](const SequenceEvent& e) {
+    auto deliver = [&](const SequenceEvent& e) {
       out.addEvent(e.message, (int) ((int64_t) std::floor(frameOf(e)) - startFrame));
     };
     if (!sorted_) {
       for (const SequenceEvent& e : events_) {
         const double at = frameOf(e);
-        if (at >= first && at < end) emit(e);
+        if (at >= first && at < end) deliver(e);
       }
       return;
     }
@@ -250,7 +266,7 @@ public:
       else
         hi = mid;
     }
-    for (size_t i = lo; i < events_.size() && frameOf(events_[i]) < end; ++i) emit(events_[i]);
+    for (size_t i = lo; i < events_.size() && frameOf(events_[i]) < end; ++i) deliver(events_[i]);
   }
 
   /** Move every note by `semitones`, leaving everything else alone.
@@ -283,7 +299,10 @@ public:
   }
 
   /**
-   * Everything in a Standard MIDI File, as one timeline in seconds.
+   * The channel messages of a Standard MIDI File, as one timeline in seconds,
+   * with its tempo map and its time signatures. Its SysEx is not in it: that
+   * stays in MidiTrack::sysex, and MidiFileData::tickToSeconds() says when each
+   * one is due.
    *
    * The tracks are merged, because a plugin has one MIDI input and a file's
    * track layout is a convenience for the editor that wrote it. The tempo map
@@ -337,8 +356,52 @@ public:
     for (const MidiTrack& track : file.tracks)
       for (const MidiFileEvent& event : track.events)
         sequence.addEvent(event.message, secondsAt(event.tick));
+    sequence.buildMap(file);
     sequence.updateMatchedPairs();
     return sequence;
+  }
+
+  /**
+   * Where the song is, `seconds` in: tempo, beat, bar and signature, as a host
+   * would say it, and playing.
+   *
+   * The notes alone are not the song. A delay set to eighths or an arpeggiator
+   * locked to the bar needs to know what it is playing along with, and only the
+   * file it came from can say. A sequence that did not come from one is at 120
+   * in 4/4, which is what a file that does not say means too.
+   *
+   * [any-thread] beside other reads; allocates nothing, so an audio callback
+   * can ask every block.
+   */
+  TransportInfo transportAt(double seconds) const {
+    // A moment on a change belongs to what starts there, also when its seconds
+    // come out the last bit short of the map's: a note's are summed another way.
+    const double reached = seconds + 1e-9 * (std::max)(1.0, seconds);
+    const auto after =
+        std::upper_bound(map_.begin(), map_.end(), reached,
+                         [](double time, const MapPoint& p) { return time < p.seconds; });
+    const MapPoint p = after == map_.begin() ? MapPoint{} : *(after - 1);
+
+    TransportInfo t;
+    t.isPlaying = true;
+    t.hasTempo = t.hasBeats = t.hasSeconds = true;
+    t.tempo = p.bpm;
+    t.positionSeconds = seconds;
+    t.positionBeats = p.beats + (seconds - p.seconds) * p.bpm / 60.0;
+    t.timeSigNumerator = p.numerator;
+    t.timeSigDenominator = p.denominator;
+
+    // A bar line reached through seconds lands a rounding error to either side
+    // of it, and on the wrong side the whole block belongs to the bar before.
+    const double length = t.beatsPerBar();
+    const double nearest =
+        p.barBeats + std::floor((t.positionBeats - p.barBeats) / length + 0.5) * length;
+    if (std::fabs(t.positionBeats - nearest) < 1e-7) t.positionBeats = nearest;
+    const double bars = std::floor((t.positionBeats - p.barBeats) / length + 1e-9);
+    t.barStartBeats = p.barBeats + bars * length;
+    const double number = p.bar + bars;
+    t.barNumber = number > -2.0e9 && number < 2.0e9 ? (int32_t) number : 0;
+    return t;
   }
 
 private:
@@ -350,7 +413,48 @@ private:
   static bool isNoteOn(const MidiMessage& m) { return m.isNoteOn(); }
   static bool isNoteOff(const MidiMessage& m) { return m.isNoteOff(); }
 
+  /** The song from here on: a tempo or a signature began at this moment. */
+  struct MapPoint {
+    double seconds = 0.0, beats = 0.0, bpm = 120.0;
+    /** The bar line the signature counts from, and that bar's number. */
+    double barBeats = 0.0, bar = 0.0;
+    int numerator = 4, denominator = 4;
+  };
+
+  void buildMap(const MidiFileData& file) {
+    map_.clear();
+    const double ticks = file.ticksPerQuarter > 0 ? (double) file.ticksPerQuarter : 480.0;
+    MapPoint now;
+    map_.push_back(now);
+    size_t t = 0, s = 0;
+    while (t < file.tempoChanges.size() || s < file.timeSignatures.size()) {
+      const bool tempo =
+          s >= file.timeSignatures.size() ||
+          (t < file.tempoChanges.size() && file.tempoChanges[t].tick <= file.timeSignatures[s].tick);
+      const uint32_t tick = tempo ? file.tempoChanges[t].tick : file.timeSignatures[s].tick;
+      const double bpm = tempo ? file.tempoChanges[t++].bpm : 0.0;
+      const MidiTimeSignature next = tempo ? MidiTimeSignature{} : file.timeSignatures[s++];
+      const double beats = (double) tick / ticks;
+      if (beats < now.beats) continue; // out of order: tickToSeconds skips it too
+      now.seconds += (beats - now.beats) * 60.0 / now.bpm;
+      now.beats = beats;
+      if (tempo) {
+        if (bpm > 0.0) now.bpm = bpm;
+      } else if (next.numerator >= 1 && next.denominator >= 1) {
+        // A new signature starts a bar where it stands. One that arrives in the
+        // middle cuts the old bar short, and the short bar still counts.
+        const double length = 4.0 * now.numerator / now.denominator;
+        now.bar += std::ceil((beats - now.barBeats) / length - 1e-9);
+        now.barBeats = beats;
+        now.numerator = next.numerator;
+        now.denominator = next.denominator;
+      }
+      map_.push_back(now);
+    }
+  }
+
   std::vector<SequenceEvent> events_;
+  std::vector<MapPoint> map_;
   bool sorted_ = true;
 };
 

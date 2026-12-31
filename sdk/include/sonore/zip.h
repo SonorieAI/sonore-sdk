@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "gfx/inflate.h"
+#include "path_io.h"
 
 namespace sonore {
 
@@ -104,13 +105,16 @@ public:
     // 16 bits, so it can be 65535 bytes and no further back than that.
     const size_t searchLimit = size < (kEndRecordSize + 65535u) ? size
                                                                : (kEndRecordSize + 65535u);
+    // The comment may hold the same four bytes. The one that IS the record says
+    // how long its comment is, and the file ends there; when none does (bytes
+    // were added after it), the last one found is taken, as before.
     size_t endAt = size;
     for (size_t back = kEndRecordSize; back <= searchLimit; ++back) {
       const size_t at = size - back;
-      if (read32(data, size, at) == 0x06054b50u) {
-        endAt = at;
-        break;
-      }
+      if (read32(data, size, at) != 0x06054b50u) continue;
+      const bool ends = read16(data, size, at + 20) == back - kEndRecordSize;
+      if (ends || endAt == size) endAt = at;
+      if (ends) break;
     }
     if (endAt == size) return false;
 
@@ -122,11 +126,21 @@ public:
     // half-read: a 4GB preset pack does not exist, and pretending to support
     // one would mean reading a directory that is not where this says it is.
     if (directoryOffset == 0xFFFFFFFFu || entriesOnDisk == 0xFFFFu) return false;
-    if ((uint64_t) directoryOffset + directorySize > size) return false;
+    if ((uint64_t) directoryOffset + directorySize > endAt) return false;
+
+    // Bytes in front of the archive -- a self-extracting program, or a file
+    // the zip was appended to -- move every offset in it by the same amount.
+    // The directory ends where the end record begins, so the gap between the
+    // two is that amount, as unzip reckons it. Offsets taken as they stood,
+    // such an archive was refused.
+    size_t shift = 0;
+    if (read32(data, size, directoryOffset) != 0x02014b50u)
+      shift = endAt - ((size_t) directoryOffset + directorySize);
 
     // ── Walk the central directory ──
-    size_t at = directoryOffset;
-    const size_t directoryEnd = (size_t) directoryOffset + directorySize;
+    size_t at = (size_t) directoryOffset + shift;
+    const size_t directoryEnd = at + directorySize;
+    std::vector<ZipEntry> entries; // kept once all of them are read: a failed open lists none
     for (uint16_t i = 0; i < entriesOnDisk; ++i) {
       if (at + kCentralHeaderSize > directoryEnd) return false;
       if (read32(data, size, at) != 0x02014b50u) return false;
@@ -140,7 +154,7 @@ public:
       const uint16_t nameLength = read16(data, size, at + 28);
       const uint16_t extraLength = read16(data, size, at + 30);
       const uint16_t commentLength = read16(data, size, at + 32);
-      entry.localHeaderOffset = read32(data, size, at + 42);
+      entry.localHeaderOffset = (uint64_t) read32(data, size, at + 42) + shift;
 
       const size_t nameAt = at + kCentralHeaderSize;
       if (nameAt + nameLength > directoryEnd) return false;
@@ -153,11 +167,12 @@ public:
       (void) flags;
 
       entry.isDirectory = !entry.name.empty() && entry.name.back() == '/';
-      entries_.push_back(std::move(entry));
+      entries.push_back(std::move(entry));
 
       at = nameAt + nameLength + extraLength + commentLength;
     }
 
+    entries_.swap(entries);
     data_ = data;
     size_ = size;
     return true;
@@ -221,9 +236,14 @@ public:
       // Stored. The two sizes must agree, or the entry is lying about one of
       // them and there is no way to tell which.
       if (e.compressedSize != e.uncompressedSize) return false;
-      out->assign(data_ + dataAt, data_ + dataAt + (size_t) e.compressedSize);
+      if (!pathio::ifMemoryAllows([&] {
+            out->assign(data_ + dataAt, data_ + dataAt + (size_t) e.compressedSize);
+            return true;
+          }))
+        return false;
     } else if (e.method == 8) {
-      if (!gfx::Inflater::inflate(data_ + dataAt, (size_t) e.compressedSize, *out, limit)) {
+      if (!pathio::ifMemoryAllows(
+              [&] { return gfx::Inflater::inflate(data_ + dataAt, (size_t) e.compressedSize, *out, limit); })) {
         out->clear();
         return false;
       }
@@ -278,7 +298,10 @@ public:
     for (size_t i = 0; i <= name.size(); ++i) {
       if (i == name.size() || name[i] == '/') {
         const std::string part = name.substr(start, i - start);
-        if (part == "..") return false;
+        // ".. " and ".. ." too: Windows drops trailing dots and spaces, and
+        // what is left is "..".
+        if (part.compare(0, 2, "..") == 0 && part.find_first_not_of(". ") == std::string::npos)
+          return false;
         start = i + 1;
       } else if (name[i] == '\\') {
         return false;

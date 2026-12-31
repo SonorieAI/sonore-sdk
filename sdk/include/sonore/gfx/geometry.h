@@ -68,8 +68,9 @@ struct Rect {
   float bottom() const { return y + h; }
   /** The middle point. */
   Point centre() const { return {x + w * 0.5f, y + h * 0.5f}; }
-  /** Whether the width or the height is 0 or less. */
-  bool isEmpty() const { return w <= 0.0f || h <= 0.0f; }
+  /** Whether the width or the height is 0 or less, or not a number: a layout
+   *  that divided by nothing. */
+  bool isEmpty() const { return !(w > 0.0f && h > 0.0f); }
 
   /** Half-open: the left and top edges are inside, the right and bottom ones
    *  outside, so of two rectangles that touch only one contains a point on the

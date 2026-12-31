@@ -97,9 +97,16 @@ public:
    *  buffer. A test asking about a pixel that is not there wants an answer,
    *  not a crash. */
   PremulColour pixelAt(int x, int y) const {
-    if (x < 0 || y < 0 || x >= width_ || y >= height_) return {};
+    // One result, filled in: returned as two, from a loop, 32-bit MSVC's
+    // optimiser drops the reads and every pixel is transparent.
+    PremulColour c;
+    if (x < 0 || y < 0 || x >= width_ || y >= height_) return c;
     const size_t o = offsetOf(x, y);
-    return {pixels_[o], pixels_[o + 1], pixels_[o + 2], pixels_[o + 3]};
+    c.r = pixels_[o];
+    c.g = pixels_[o + 1];
+    c.b = pixels_[o + 2];
+    c.a = pixels_[o + 3];
+    return c;
   }
 
   /** Write `c` at (x, y), replacing what was there. Out of range does nothing. */

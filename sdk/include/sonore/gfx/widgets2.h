@@ -102,6 +102,7 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    if (dragging_ != Drag::None) mouseUp(e); // taken out of the window in the middle of the last one
     const float at = positionToValue(e.position.x);
     const float lowX = valueToPosition(low_), highX = valueToPosition(high_);
 
@@ -109,14 +110,19 @@ public:
     // left of the low thumb" instead makes the region between them dead.
     const float toLow = std::fabs(e.position.x - lowX);
     const float toHigh = std::fabs(e.position.x - highX);
-    if (toLow <= kThumb && toLow <= toHigh) dragging_ = Drag::Low;
-    else if (toHigh <= kThumb) dragging_ = Drag::High;
-    else if (at > low_ && at < high_) dragging_ = Drag::Both;
-    else dragging_ = at < low_ ? Drag::Low : Drag::High;
-
+    // One taken hold of off its middle stays where it is until it is moved; a
+    // click on the bare track brings the nearer one there.
     grabOffset_ = at;
     grabLow_ = low_;
     grabHigh_ = high_;
+    if (toLow <= kThumb && toLow <= toHigh) dragging_ = Drag::Low;
+    else if (toHigh <= kThumb) dragging_ = Drag::High;
+    else if (at > low_ && at < high_) dragging_ = Drag::Both;
+    else {
+      dragging_ = at < low_ ? Drag::Low : Drag::High;
+      (dragging_ == Drag::Low ? grabLow_ : grabHigh_) = at;
+    }
+    repaint(); // it is drawn as held, whether or not it moves
     detail::DeletionWatch alive(this);
     if (onDragStart) onDragStart();
     if (!alive.deleted) applyDrag(at);
@@ -139,7 +145,7 @@ public:
 private:
   enum class Drag { None, Low, High, Both };
 
-  static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+  static float clamp01(float v) { return !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
   float valueToPosition(float v) const {
     const Rect b = localBounds();
@@ -159,10 +165,10 @@ private:
       case Drag::Low:
         // Pushed against the other end rather than through it. A range whose
         // ends can cross is the bug this control exists to prevent.
-        setRange((std::min)(at, high_ - kMinimumGap), high_);
+        setRange((std::min)(grabLow_ + (at - grabOffset_), high_ - kMinimumGap), high_);
         break;
       case Drag::High:
-        setRange(low_, (std::max)(at, low_ + kMinimumGap));
+        setRange(low_, (std::max)(grabHigh_ + (at - grabOffset_), low_ + kMinimumGap));
         break;
       case Drag::Both: {
         // The whole range moves, keeping its WIDTH -- and stops at the ends
@@ -193,8 +199,12 @@ private:
  */
 class IconButton : public Widget {
 public:
-  /** No icon yet. Takes no keyboard focus, so Tab passes it by. */
-  IconButton() { setCursor(MouseCursor::Pointing); }
+  /** No icon yet. Takes the keyboard: Tab reaches it, and Return or Space
+   *  presses it. */
+  IconButton() {
+    setWantsKeyboardFocus(true);
+    setCursor(MouseCursor::Pointing);
+  }
 
   /** A click released inside the button -- after the state flipped, for a
    *  toggleable one -- and setToggled with `notify`. */
@@ -244,7 +254,23 @@ public:
     // default -- black -- it all but vanished on the dark plate under it.
     if (!icon_.isEmpty())
       icon_.draw(g, localBounds().reduced(inset_), lf.iconButtonColour(state, toggled_));
+    paintFocusRing(g);
   }
+
+  /** As Button does it. */
+  bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
+    if (!key.is(KeyPress::Return) && key.character != (uint32_t) ' ') return false;
+    press();
+    return true;
+  }
+
+  /** A reader cannot see the picture: give it a name with setAccessibleName(). */
+  AccessibleInfo accessibleInfo() const override {
+    return buttonInfo(toggleable_, toggled_);
+  }
+
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
   void mouseDown(const MouseEvent&) override {
     if (!isEnabled()) return;
@@ -253,14 +279,13 @@ public:
   }
 
   void mouseUp(const MouseEvent& e) override {
-    if (!isEnabled() || !pressed_) return;
+    const bool wasPressed = pressed_;
     pressed_ = false;
     repaint();
+    if (!isEnabled() || !wasPressed) return;
     // Releasing OUTSIDE cancels, which is what every button on every desktop
     // does and the only way to change your mind after pressing.
-    if (!localBounds().contains(e.position)) return;
-    if (toggleable_) toggled_ = !toggled_;
-    if (onClick) onClick();
+    if (localBounds().contains(e.position)) press();
   }
 
   void mouseEnter(const MouseEvent&) override {
@@ -274,6 +299,12 @@ public:
   }
 
 private:
+  void press() {
+    if (toggleable_) toggled_ = !toggled_;
+    repaint();
+    if (onClick) onClick();
+  }
+
   WidgetState stateFor(bool pressed) const {
     WidgetState s;
     s.hovered = hovered_;
@@ -387,18 +418,9 @@ public:
   std::function<void(const std::string&)> onFollow;
 
   void paint(Graphics& g) override {
-    LookAndFeel& lf = lookAndFeel();
-    g.setColour(lf.accent());
-    const Rect b = localBounds();
-    lf.drawLabel(g, b, text_, font(), Justify::Left, stateFor(false));
-    // Underlined only while hovered, which is the convention a link follows on
-    // every platform and the only thing distinguishing it from coloured text.
-    if (hovered_) {
-      const float width = font().stringWidth(text_);
-      const float baseline = b.y + b.h * 0.5f + font().lineHeight() * 0.35f;
-      g.setColour(lf.accent());
-      g.fillRect(Rect(b.x, baseline, width, 1.0f));
-    }
+    WidgetState st = stateFor(false);
+    st.hovered = hovered_;
+    lookAndFeel().drawHyperlink(g, localBounds(), text_, font(), st);
     paintFocusRing(g);
   }
 
@@ -425,7 +447,7 @@ public:
   }
 
   AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(AccessibleRole::Button);
+    AccessibleInfo info = buttonInfo();
     if (info.name.empty()) info.name = text_;
     // The URL as the description, so a reader can say where it goes. A link
     // announced only by its text is one a user has to follow to find out.
@@ -433,9 +455,11 @@ public:
     return info;
   }
 
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
+
 private:
   void follow() {
-    if (onFollow) onFollow(url_);
+    if (onFollow) onFollow(std::string(url_)); // which may give the button another
   }
 
   std::string text_, url_;

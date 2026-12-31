@@ -14,7 +14,10 @@
 #include <windows.h>
 
 #include <sonore/dsp.h>
+#include <sonore/effects.h>
 #include <sonore/fft.h>
+#include <sonore/filter_design.h>
+#include <sonore/fir.h>
 #include <sonore/impulse.h>
 #include <sonore/sampler.h>
 #include <sonore/gui.h>
@@ -114,6 +117,21 @@
 
 #include <cstdio>
 
+// Compiled at /W4 /WX, and each warned: the filters in double, and an editor's
+// limits where the optimiser knows them.
+template class sonore::CascadedIir<8, double>;
+template class sonore::FirFilterT<double>;
+template class sonore::LinkwitzRileyT<double>;
+static bool limitsHold() {
+  sonore::EditorConstraints limits;
+  limits.minWidth = limits.minHeight = 100;
+  uint32_t w = 1, h = 1, wide = 1, high = 1;
+  sonore::applyEditorConstraints(limits, 20, 20, &w, &h);
+  limits = sonore::EditorConstraints();
+  sonore::applyEditorConstraints(limits, 20, 20, &wide, &high);
+  return w == 100 && h == 100 && wide == 320 && high == 200;
+}
+
 int main() {
   const sonore::simd::Vec4f a = sonore::simd::Vec4f::splat(1.0f), b = sonore::simd::Vec4f::splat(2.0f);
   const bool ok = (a.max)(b).sum() == 8.0f && (std::max)(1, 2) == 2 && max(3, 4) == 4;
@@ -146,5 +164,5 @@ int main() {
   std::printf("  %s osc.h compiles after the old winsock.h windows.h brought in, and an OSC message "
               "makes the loopback trip through it\n",
               oldWinsock && arrived ? "ok  " : "FAIL");
-  return ok && oldWinsock && arrived ? 0 : 1;
+  return ok && oldWinsock && arrived && limitsHold() ? 0 : 1;
 }

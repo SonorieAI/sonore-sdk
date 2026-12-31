@@ -29,6 +29,7 @@
 // twelve on screen.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <utility>
@@ -191,8 +192,12 @@ public:
     return x;
   }
 
-  /** Holds the scroll inside the new height. */
-  void resized() override { clampScroll(); }
+  /** Holds the scroll inside the new height, and shows the selected row if it
+   *  was chosen before there was one. */
+  void resized() override {
+    clampScroll();
+    if (showWhenSized_) scrollToShow(selected_);
+  }
 
   /** The header -- titles, dividers, the sort arrow -- and only the rows on
    *  screen, their cells from getCellText. */
@@ -280,8 +285,11 @@ public:
 
     const int row = rowAt(e.position.y);
     if (row < 0) return;
+    detail::DeletionWatch here(this); // being told of the selection may be the end of it
     setSelectedRow(row);
-    if (e.clickCount >= 2 && onRowChosen) onRowChosen(row);
+    if (here.deleted) return;
+    // Counted again: being told of the selection may have changed the table.
+    if (e.clickCount == 2 && onRowChosen && row < numRows_) onRowChosen(row);
   }
 
   /** Resizes the grabbed column, no narrower than its minWidth. */
@@ -298,34 +306,36 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (numRows_ == 0) return false;
+    const float before = scroll_;
     setScrollPosition(scroll_ - delta * rowHeight_ * 3.0f);
-    return true;
+    return scroll_ != before; // one that all fits, or is at its end, leaves it to the page
   }
 
   bool keyPressed(const KeyPress& key) override {
     if (!isEnabled() || numRows_ == 0) return false;
     if (key.is(KeyPress::Down)) {
-      setSelectedRow(selected_ < 0 ? 0 : selected_ + 1);
+      moveSelection(selected_ < 0 ? 0 : selected_ + 1);
       return true;
     }
     if (key.is(KeyPress::Up)) {
-      setSelectedRow(selected_ < 0 ? numRows_ - 1 : selected_ - 1);
+      // Stopping at the first row: a row above it means none selected.
+      moveSelection(selected_ < 0 ? numRows_ - 1 : (std::max)(0, selected_ - 1));
       return true;
     }
     if (key.is(KeyPress::Home)) {
-      setSelectedRow(0);
+      moveSelection(0);
       return true;
     }
     if (key.is(KeyPress::End)) {
-      setSelectedRow(numRows_ - 1);
+      moveSelection(numRows_ - 1);
       return true;
     }
     if (key.is(KeyPress::PageDown)) {
-      setSelectedRow((selected_ < 0 ? 0 : selected_) + rowsPerPage());
+      moveSelection((selected_ < 0 ? 0 : selected_) + rowsPerPage());
       return true;
     }
     if (key.is(KeyPress::PageUp)) {
-      setSelectedRow((selected_ < 0 ? 0 : selected_) - rowsPerPage());
+      moveSelection((std::max)(0, selected_ - rowsPerPage()));
       return true;
     }
     if (key.is(KeyPress::Return) && selected_ >= 0) {
@@ -387,9 +397,24 @@ private:
     return n > 1 ? n : 1;
   }
 
+  /** For the keys. At either end nothing more is selected, and a table that was
+   *  scrolled away from it with the wheel still has to come back to it. */
+  void moveSelection(int row) {
+    row = (std::min)(row, numRows_ - 1);
+    if (row != selected_) {
+      setSelectedRow(row);
+      return;
+    }
+    scrollToShow(row);
+    repaint();
+  }
+
   void scrollToShow(int row) {
-    if (row < 0) return;
     const float viewHeight = localBounds().h - headerHeight_;
+    // Selected before the table was given a size, there is nothing to work it
+    // out against yet: the row came to lie above the top.
+    showWhenSized_ = row >= 0 && viewHeight <= 0.0f;
+    if (row < 0 || showWhenSized_) return;
     const float top = (float) row * rowHeight_;
     if (top < scroll_) scroll_ = top;
     else if (top + rowHeight_ > scroll_ + viewHeight) scroll_ = top + rowHeight_ - viewHeight;
@@ -433,6 +458,7 @@ private:
   float rowHeight_ = 20.0f;
   float headerHeight_ = 22.0f;
   float scroll_ = 0.0f;
+  bool showWhenSized_ = false;
 };
 
 } // namespace gfx

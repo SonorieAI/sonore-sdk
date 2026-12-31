@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "component.h"
@@ -76,7 +77,9 @@ public:
   /** Null once the watched component has been destroyed. */
   Component* getComponent() const { return component_; }
 
-  /** The same three notifications, for a caller with no class to derive. */
+  /** The same three notifications, for a caller with no class to derive.
+   *  Any of them may delete the watcher: what it was made for is often closed
+   *  because the component was moved or hidden. */
   std::function<void(bool wasMoved, bool wasResized)> onMovedOrResized;
   /** As componentPeerChanged(). */
   std::function<void()> onPeerChanged;
@@ -88,17 +91,20 @@ protected:
    *  size did (`wasResized`); at least one is true. The default calls
    *  onMovedOrResized. */
   virtual void componentMovedOrResized(bool wasMoved, bool wasResized) {
-    if (onMovedOrResized) onMovedOrResized(wasMoved, wasResized);
+    const auto told = onMovedOrResized; // running, it may delete this and the one it is in
+    if (told) told(wasMoved, wasResized);
   }
   /** routerFor(component) changed: its tree was put in a window, taken out
    *  of one, or it moved to another tree. The default calls onPeerChanged. */
   virtual void componentPeerChanged() {
-    if (onPeerChanged) onPeerChanged();
+    const auto told = onPeerChanged;
+    if (told) told();
   }
   /** Its isShowing() changed: it or an ancestor was shown or hidden, or it
    *  moved under one that is. The default calls onVisibilityChanged. */
   virtual void componentVisibilityChanged() {
-    if (onVisibilityChanged) onVisibilityChanged();
+    const auto told = onVisibilityChanged;
+    if (told) told();
   }
 
 private:
@@ -148,8 +154,11 @@ private:
 
   void componentParentHierarchyChanged(Component&) override {
     registerChain();
+    const std::weak_ptr<char> here = alive_;
     checkPeer();
+    if (here.expired()) return;
     checkMovement();
+    if (here.expired()) return;
     checkVisibility();
   }
 
@@ -168,6 +177,7 @@ private:
   Point lastPosition_, lastSize_;
   MouseRouter* lastPeer_ = nullptr;
   bool lastShowing_ = false;
+  std::shared_ptr<char> alive_ = std::make_shared<char>('\0'); // expires with this
 };
 
 } // namespace gfx

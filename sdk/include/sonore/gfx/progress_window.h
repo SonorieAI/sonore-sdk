@@ -130,6 +130,10 @@ private:
  * runThread() waits (pumping the message loop) and says whether the job got
  * to the end; launchThread() returns at once and threadComplete() says it
  * later. Message thread, except where a method says otherwise.
+ *
+ * A subclass that may be deleted while its job runs -- its owner closing --
+ * calls stopThread() in its own destructor: run() is using the subclass's
+ * members, and they are gone before the base class can wait for it.
  */
 class ThreadWithProgressWindow {
 public:
@@ -151,12 +155,10 @@ public:
         timeoutMs_(timeOutMsWhenCancelling), cancelText_(cancelButtonText),
         centreAround_(componentToCentreAround) {}
 
-  /** Stops the job (asks, then waits for it). */
+  /** stopThread(), for a subclass that did not: see the class comment. */
   virtual ~ThreadWithProgressWindow() {
     alive_.reset();
-    exit_.signalThreadShouldExit();
-    if (thread_.joinable()) thread_.join();
-    window_.reset();
+    stopThread();
   }
 
   /** Not copyable: it owns the job's thread and its window. */
@@ -173,7 +175,8 @@ public:
 
   /**
    * Show the window, run the job and wait for it, pumping the message loop.
-   * True when run() returned without Cancel having been pressed.
+   * True when run() returned without Cancel having been pressed; false when
+   * it was, or when this was deleted meanwhile.
    */
   bool runThread() {
     std::shared_ptr<int> result = std::make_shared<int>(-1);
@@ -181,7 +184,11 @@ public:
     launchThread();
     MessageManager* mm = MessageManager::getInstance();
     // The result is kept outside this object: threadComplete may delete it.
-    while (*result < 0) {
+    // So may anything else the loop runs -- the program's window closing with
+    // the owner of this in it -- and then nobody is left to give a result:
+    // this waited for one for ever, and the program never ended.
+    const std::weak_ptr<char> here = alive_;
+    while (*result < 0 && !here.expired()) {
       if (!mm->runDispatchLoopUntil(10)) break;
     }
     return *result == 1;
@@ -227,6 +234,20 @@ public:
         if (!token.expired()) self->complete(run);
       });
     });
+  }
+
+  /**
+   * Asks the job to stop, waits until run() has returned, and closes the
+   * window. That run gets no threadComplete(), and a runThread() waiting for
+   * it returns false. Does nothing when no job is running. Message thread.
+   */
+  void stopThread() {
+    exit_.signalThreadShouldExit();
+    if (thread_.joinable()) thread_.join();
+    completed_ = true; // the ending the job may have queued is not delivered
+    window_.reset();
+    if (std::shared_ptr<int> result = result_.lock())
+      if (*result < 0) *result = 0;
   }
 
   // ── From the job's thread ─────────────────────────────────────────────────

@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // What the Cocoa peer exposes to VoiceOver and to input methods, on THIS Mac.
 //
-// gfx/accessibility_mac.h and the NSTextInputClient half of gfx/window_cocoa.h
-// were written and compiled on a machine with no Mac (tests/
-// mac_syntax_mac_input.cpp), and have never run. This is the program a Mac
-// developer runs to find out whether they work:
+// gfx/accessibility_mac.h and the NSTextInputClient half of gfx/window_cocoa.h,
+// run:
 //
-//   mac_input_selftest               checks, prints the tree, exits
-//   mac_input_selftest --wait 30     then keeps the window up 30 s, to try
-//                                    VoiceOver (Cmd-F5) and an input method
+//   mac_input_selftest               checks, prints the tree, exits; its window
+//                                    is transparent and never in front
+//   mac_input_selftest --wait 30     shows the window, and keeps it up 30 s to
+//                                    try VoiceOver (Cmd-F5) and an input method
 //   mac_input_selftest --bluetooth   also opens the Bluetooth MIDI window
 //
-// It asks AppKit what the view exposes through the ATTRIBUTE API --
-// accessibilityAttributeValue:, accessibilityPerformAction: -- which is the
-// path the accessibility server takes on VoiceOver's behalf, rather than
-// calling the bridge's own methods; and it drives NSTextInputClient through
+// It asks the view and its elements by the methods of the NSAccessibility
+// protocol, as AppKit does on a reader's behalf, and performs only what
+// isAccessibilitySelectorAllowed: allows. (The attribute API of before 10.10,
+// accessibilityAttributeValue:, answers nothing for either: AppKit does not
+// connect it to these methods.) What VoiceOver says is not heard here: asking
+// from another process takes a permission that the user of the Mac gives. It drives NSTextInputClient through
 // the view as NSTextInputContext would. Every expected rectangle is computed
 // with AppKit's own conversions (convertRect:toView:, convertRectToScreen:),
 // not with the bridge's arithmetic, so a wrong flip shows up as a failure
@@ -29,6 +30,7 @@
 #include <sonore/gfx/accessibility.h>
 #include <sonore/gfx/system_font.h>
 #include <sonore/gfx/text_editor.h>
+#include <sonore/gfx/viewport.h>
 #include <sonore/gfx/widgets.h>
 #include <sonore/gfx/window_cocoa.h>
 
@@ -69,8 +71,40 @@ std::string text(id value) {
 }
 
 id attribute(id element, const char* name) {
-  return send<id>(element, sel("accessibilityAttributeValue:"), str(name));
+  static const struct {
+    const char *name, *method;
+  } all[] = {{"AXRole", "accessibilityRole"},
+             {"AXSubrole", "accessibilitySubrole"},
+             {"AXRoleDescription", "accessibilityRoleDescription"},
+             {"AXTitle", "accessibilityTitle"},
+             {"AXDescription", "accessibilityLabel"},
+             {"AXValue", "accessibilityValue"},
+             {"AXValueDescription", "accessibilityValueDescription"},
+             {"AXChildren", "accessibilityChildren"},
+             {"AXParent", "accessibilityParent"},
+             {"AXWindow", "accessibilityWindow"}};
+  for (const auto& a : all)
+    if (std::strcmp(a.name, name) == 0) return send<id>(element, sel(a.method));
+  return nullptr;
 }
+
+const char* methodOf(const char* action) {
+  static const struct {
+    const char *name, *method;
+  } all[] = {{"AXPress", "accessibilityPerformPress"},
+             {"AXIncrement", "accessibilityPerformIncrement"},
+             {"AXDecrement", "accessibilityPerformDecrement"},
+             {"AXShowMenu", "accessibilityPerformShowMenu"}};
+  for (const auto& a : all)
+    if (std::strcmp(a.name, action) == 0) return a.method;
+  return "";
+}
+bool allowed(id element, const char* method) {
+  return send<BOOL>(element, sel("isAccessibilitySelectorAllowed:"), sel(method)) != NO;
+}
+void perform(id element, const char* action) { send<BOOL>(element, sel(methodOf(action))); }
+void setValue(id element, id value) { send<void>(element, sel("setAccessibilityValue:"), value); }
+void setFocused(id element) { send<void>(element, sel("setAccessibilityFocused:"), (BOOL) YES); }
 
 double numberOf(id value) {
   return value && send<BOOL>(value, sel("isKindOfClass:"), cls("NSNumber")) ? send<double>(value, sel("doubleValue"))
@@ -86,9 +120,7 @@ std::vector<id> items(id array) {
 }
 
 bool hasAction(id element, const char* action) {
-  for (id name : items(send<id>(element, sel("accessibilityActionNames"))))
-    if (gfx::nsax::utf8Of(name) == action) return true;
-  return false;
+  return allowed(element, methodOf(action));
 }
 
 void runFor(double seconds) {
@@ -132,8 +164,9 @@ void printElement(id element, int depth) {
   if (!valueText.empty()) std::printf(" (\"%s\")", valueText.c_str());
   std::printf(" frame %s", rectText(sendRect<gfx::nsax::AxRect>(element, sel("accessibilityFrame"))).c_str());
   std::string actions;
-  for (id name : items(send<id>(element, sel("accessibilityActionNames"))))
-    actions += " " + gfx::nsax::utf8Of(name);
+  for (const char* name : {"AXPress", "AXIncrement", "AXDecrement", "AXShowMenu"})
+    if (send<BOOL>(element, sel("respondsToSelector:"), sel(methodOf(name))) && hasAction(element, name))
+      actions += std::string(" ") + name;
   if (!actions.empty()) std::printf(" actions:%s", actions.c_str());
   std::printf("\n");
   for (id child : items(attribute(element, "AXChildren"))) printElement(child, depth + 1);
@@ -152,8 +185,84 @@ id findElement(id parent, const char* role, const std::string& name) {
 
 } // namespace
 
+/** An editor that goes while a reader is acting on a control of its: a close
+ *  button pressed, a page turned by whatever takes the focus. */
+struct Editor {
+  gfx::Widget root;
+  gfx::Button close{"Close"};
+  gfx::Slider slider;
+  gfx::TextEditor field;
+  gfx::NativeWindowCocoa peer;
+  struct Watching : gfx::Button {
+    using gfx::Button::Button;
+    std::function<void()> onFocus;
+    void focusGained() override {
+      if (onFocus) onFocus();
+    }
+  } watching{"Watching"};
+  Editor(id contentView, const gfx::Font& font) {
+    root.setFont(font);
+    root.setBounds({0.0f, 0.0f, 300.0f, 200.0f});
+    slider.setAccessibleName("Amount");
+    field.setAccessibleName("Name");
+    close.setBounds({10.0f, 10.0f, 80.0f, 24.0f});
+    watching.setBounds({10.0f, 40.0f, 80.0f, 24.0f});
+    slider.setBounds({100.0f, 10.0f, 60.0f, 60.0f});
+    field.setBounds({10.0f, 100.0f, 200.0f, 28.0f});
+    for (gfx::Component* c : std::vector<gfx::Component*>{&close, &watching, &slider, &field}) root.addChild(c);
+    peer.open(contentView, root, 300, 200);
+  }
+  ~Editor() {
+    peer.close();
+    for (gfx::Component* c : std::vector<gfx::Component*>{&close, &watching, &slider, &field}) root.removeChild(c);
+  }
+};
+
+void testGone(id window, const gfx::Font& font) {
+  std::printf("\n-- an editor that closes under the reader --\n");
+  id contentView = send<id>(window, sel("contentView"));
+  auto with = [&](const char* role, const char* name, const char* what, const std::function<void(Editor&, const std::function<void()>&)>& wire,
+                  const std::function<void(id)>& act) {
+    auto* e = new Editor(contentView, font);
+    bool gone = false;
+    wire(*e, [&] {
+      if (gone) return;
+      gone = true;
+      delete e;
+    });
+    id view = (id) e->peer.handle();
+    id element = findElement(view, role, name);
+    if (!element) return check(false, std::string(what) + ": no such element");
+    send<id>(element, sel("retain"));
+    act(element);
+    check(gone, what);
+    // The reader may hold it for a while yet.
+    const gfx::nsax::AxRect frame = sendRect<gfx::nsax::AxRect>(element, sel("accessibilityFrame"));
+    check(items(attribute(element, "AXChildren")).empty() && !attribute(element, "AXValue") && frame.size.width == 0.0,
+          "and what it still holds answers as nothing");
+    perform(element, "AXPress");
+    send<void>(element, sel("release"));
+    if (!gone) delete e;
+  };
+  with("AXButton", "Close", "pressing its close button",
+       [](Editor& e, const std::function<void()>& go) { e.close.onClick = go; },
+       [](id element) { perform(element, "AXPress"); });
+  with("AXSlider", "Amount", "a slider set",
+       [](Editor& e, const std::function<void()>& go) { e.slider.onValueChange = [go](float) { go(); }; },
+       [](id element) { setValue(element, gfx::nsax::number(0.9)); });
+  with("AXTextField", "Name", "a field typed into",
+       [](Editor& e, const std::function<void()>& go) { e.field.onTextChange = [go](const std::string&) { go(); }; },
+       [](id element) { setValue(element, str("x")); });
+  with("AXButton", "Watching", "a control given the focus",
+       [](Editor& e, const std::function<void()>& go) { e.watching.onFocus = go; },
+       [](id element) {
+         setFocused(element);
+       });
+}
+
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  id pool = send<id>(send<id>(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
   double wait = 0.0;
   bool bluetooth = false;
   for (int i = 1; i < argc; ++i) {
@@ -163,7 +272,7 @@ int main(int argc, char** argv) {
   std::printf("MAC INPUT SELF-TEST\n");
 
   id app = send<id>(cls("NSApplication"), sel("sharedApplication"));
-  send<BOOL>(app, sel("setActivationPolicy:"), (long) 0); // NSApplicationActivationPolicyRegular
+  send<BOOL>(app, sel("setActivationPolicy:"), wait > 0.0 ? 0l /*regular*/ : 2l /*prohibited*/);
   check(gfx::NativeWindowCocoa::isAvailable(), "the Cocoa peer is available");
   check(gfx::nsax::MacAccessibilityRoot::isAvailable(),
         std::string("NSAccessibilityElement is available ") + gfx::nsax::MacAccessibilityRoot::unavailableReason());
@@ -176,8 +285,10 @@ int main(int argc, char** argv) {
   window = reinterpret_cast<InitWindow>(objc_msgSend)(window, sel("initWithContentRect:styleMask:backing:defer:"),
                                                       contentRect, 3ul /*titled|closable*/, 2ul, NO);
   send<void>(window, sel("setTitle:"), str("sonore mac input self-test"));
+  send<void>(window, sel("setReleasedWhenClosed:"), (BOOL) NO);
+  if (wait <= 0.0) send<void>(window, sel("setAlphaValue:"), 0.0);
   send<void>(window, sel("makeKeyAndOrderFront:"), (id) nullptr);
-  send<void>(app, sel("activateIgnoringOtherApps:"), (BOOL) YES);
+  if (wait > 0.0) send<void>(app, sel("activateIgnoringOtherApps:"), (BOOL) YES);
   id contentView = send<id>(window, sel("contentView"));
 
   auto face = gfx::systemTypeface();
@@ -226,10 +337,10 @@ int main(int argc, char** argv) {
     check(std::fabs(numberOf(attribute(slider, "AXValue")) - 0.5) < 1e-6, "its AXValue is 0.5");
     check(gfx::nsax::utf8Of(attribute(slider, "AXValueDescription")) == "-6.0 dB", "read as -6.0 dB");
     check(hasAction(slider, "AXIncrement") && hasAction(slider, "AXDecrement"), "it offers AXIncrement and AXDecrement");
-    send<void>(slider, sel("accessibilityPerformAction:"), str("AXIncrement"));
+    perform(slider, "AXIncrement");
     check(std::fabs(gain.value() - 0.51f) < 1e-4f, "AXIncrement steps it to 0.51: " + std::to_string(gain.value()));
-    check(send<BOOL>(slider, sel("accessibilityIsAttributeSettable:"), str("AXValue")) != NO, "AXValue is settable");
-    send<void>(slider, sel("accessibilitySetValue:forAttribute:"), gfx::nsax::number(0.25), str("AXValue"));
+    check(allowed(slider, "setAccessibilityValue:"), "AXValue is settable");
+    setValue(slider, gfx::nsax::number(0.25));
     check(std::fabs(gain.value() - 0.25f) < 1e-4f, "setting AXValue to 0.25 moves it there");
     const gfx::nsax::AxRect frame = sendRect<gfx::nsax::AxRect>(slider, sel("accessibilityFrame"));
     const gfx::nsax::AxRect expected = expectedFrame(view, gain.bounds());
@@ -244,7 +355,7 @@ int main(int argc, char** argv) {
   if (toggle) {
     check(gfx::nsax::utf8Of(attribute(toggle, "AXSubrole")) == "AXToggle", "subrole AXToggle");
     check(numberOf(attribute(toggle, "AXValue")) == 0.0, "reads 0 while off");
-    send<void>(toggle, sel("accessibilityPerformAction:"), str("AXPress"));
+    perform(toggle, "AXPress");
     check(bypass.isToggled() && numberOf(attribute(toggle, "AXValue")) == 1.0, "AXPress turns it on, and it reads 1");
   }
 
@@ -252,17 +363,47 @@ int main(int argc, char** argv) {
   check(popup != nullptr && gfx::nsax::utf8Of(attribute(popup, "AXValue")) == "Saw",
         "the combo box is a pop-up button reading \"Saw\"");
 
-  id label = nullptr;
-  for (id child : top)
-    if (gfx::nsax::utf8Of(attribute(child, "AXRole")) == "AXStaticText") label = child;
+  id label = findElement(view, "AXStaticText", "");
   check(label && gfx::nsax::utf8Of(attribute(label, "AXValue")) == "Preset name", "the label is static text whose value is its text");
+
+  check(label && !hasAction(label, "AXPress") && !allowed(label, "setAccessibilityValue:") &&
+            !allowed(label, "setAccessibilityFocused:"),
+        "which can be neither pressed, set nor focused");
+  if (slider) {
+    check(attribute(slider, "AXWindow") == window, "an element knows its window");
+    id up = attribute(slider, "AXParent");
+    while (up && up != view) up = attribute(up, "AXParent");
+    check(up == view, "and its parents lead to the view");
+    check(findElement(view, "AXSlider", "Gain") == slider, "asked again, it is the same element");
+  }
+
+  if (label) {
+    // A viewport below the caption, scrolled so that the button in it would lie
+    // over the caption were it not clipped away.
+    gfx::Component content;
+    content.setBounds({0.0f, 0.0f, 180.0f, 400.0f});
+    gfx::Button scrolled("Scrolled");
+    scrolled.setBounds({0.0f, 0.0f, 120.0f, 24.0f});
+    content.addChild(&scrolled);
+    gfx::Viewport viewport;
+    viewport.setBounds({20.0f, 160.0f, 200.0f, 50.0f});
+    viewport.setViewedComponent(&content);
+    root.addChild(&viewport);
+    viewport.setViewPosition(0.0f, 40.0f);
+    const bool listed = findElement(view, "AXButton", "Scrolled") != nullptr;
+    const gfx::nsax::AxRect at = expectedFrame(view, caption.bounds());
+    const gfx::nsax::AxPoint middle{at.origin.x + at.size.width * 0.5, at.origin.y + at.size.height * 0.5};
+    check(listed && send<id>(view, sel("accessibilityHitTest:"), middle) == label,
+          "a hit test over a control finds it, not one scrolled out of the viewport below it");
+    root.removeChild(&viewport);
+  }
 
   id textField = findElement(view, "AXTextField", "Name");
   check(textField != nullptr, "a text field named Name");
   if (textField) {
-    send<void>(textField, sel("accessibilitySetValue:forAttribute:"), str("Lead 1"), str("AXValue"));
+    setValue(textField, str("Lead 1"));
     check(field.getText() == "Lead 1", "setting its AXValue types \"Lead 1\": \"" + field.getText() + "\"");
-    send<void>(textField, sel("accessibilitySetValue:forAttribute:"), send<id>(cls("NSNumber"), sel("numberWithBool:"), (BOOL) YES), str("AXFocused"));
+    setFocused(textField);
     check(peer.router()->focused() == &field, "setting AXFocused gives it the keyboard focus");
   }
 
@@ -341,7 +482,10 @@ int main(int argc, char** argv) {
     runFor(wait);
   }
   peer.close();
+  testGone(window, face ? gfx::Font(face, 13.0f) : gfx::Font());
   send<void>(window, sel("close"));
+  send<void>(window, sel("release"));
+  send<void>(pool, sel("drain"));
   std::printf(failures ? "\nMAC INPUT SELF-TEST FAILED (%d)\n" : "\nMAC INPUT SELF-TEST PASSED\n", failures);
   return failures ? 1 : 0;
 }

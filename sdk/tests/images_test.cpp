@@ -248,6 +248,45 @@ void testJpegRefusals() {
                   sumArea / (3.0 * areas), worstArea);
     check(blurry.ok() && blurry.bitmap.width() == 37 && sumArea / (3.0 * areas) < 2.0 && worstArea < 4.0, msg);
   }
+  {
+    // A coefficient has 13 bits to refine, so 13 refining scans of a band are
+    // all there can be. Each reads the whole picture again for a few bytes: a
+    // 160 KB file with 250 of them took 13 s at 8000 x 8000.
+    const auto withRefiningScans = [](int count) {
+      std::vector<uint8_t> f = {0xFF, 0xD8};
+      const auto segment = [&f](int marker, std::vector<uint8_t> body) {
+        const size_t n = body.size() + 2;
+        f.insert(f.end(), {0xFF, (uint8_t) marker, (uint8_t) (n >> 8), (uint8_t) n});
+        f.insert(f.end(), body.begin(), body.end());
+      };
+      const auto huffman = [&segment](uint8_t which, uint8_t symbol) { // one code, a single 0 bit
+        std::vector<uint8_t> body(18, 0);
+        body[0] = which;
+        body[1] = 1;
+        body[17] = symbol;
+        segment(0xC4, body);
+      };
+      std::vector<uint8_t> quant(65, 16);
+      quant[0] = 0;
+      segment(0xDB, quant);
+      segment(0xC2, {8, 0, 64, 0, 64, 1, 1, 0x11, 0});
+      huffman(0x00, 0x00); // no change of DC
+      huffman(0x10, 0xE0); // nothing in this block or the next 16,383
+      segment(0xDA, {1, 1, 0, 0, 0, 0x01});
+      f.insert(f.end(), 16, 0);
+      for (int i = 0; i < count; ++i) {
+        segment(0xDA, {1, 1, 0, 1, 63, 0x10});
+        f.insert(f.end(), 8, 0);
+      }
+      f.insert(f.end(), {0xFF, 0xD9});
+      return JpegDecoder::decode(f);
+    };
+    const JpegImage most = withRefiningScans(13), more = withRefiningScans(14);
+    check(most.ok() && most.warning.empty() && most.bitmap.width() == 64,
+          "a JPEG refined 13 times, as often as there are bits, decodes");
+    check(more.ok() && more.bitmap.width() == 64 && !more.warning.empty(),
+          "a fourteenth time is not read: the picture as it was, with a warning");
+  }
 }
 
 void testJpegEncoder() {
@@ -743,6 +782,28 @@ void testSvgText() {
           msg);
   }
 
+  // The box of a group is its text's too: measured by its shapes alone, a
+  // masked group of nothing but text had an empty one, and drew nothing.
+  {
+    const auto ink = [&](const char* body) {
+      const Drawable d = Drawable::parse(std::string("<svg viewBox='0 0 100 100'><mask id='m'><rect width='100' "
+                                                     "height='100' fill='white'/></mask>") + body + "</svg>", fonts);
+      Bitmap b(100, 100);
+      {
+        Graphics g(b);
+        d.draw(g, Rect(0.0f, 0.0f, 100.0f, 100.0f));
+      }
+      int painted = 0;
+      for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) painted += b.pixelAt(x, y).a > 0;
+      return painted;
+    };
+    const int plain = ink("<text x='5' y='60' font-family='Sonore Text' font-size='40'>Gain</text>");
+    const int grouped =
+        ink("<g mask='url(#m)'><text x='5' y='60' font-family='Sonore Text' font-size='40'>Gain</text></g>");
+    check(plain > 200 && grouped == plain, "a masked group that holds only text shows all of it");
+  }
+
   // What the parse kept of the text, as DrawableText.
   {
     const Drawable d = Drawable::parse(readText("svgtext/basic.svg"), fonts);
@@ -801,6 +862,140 @@ void testSvgText() {
     check(std::find(names.begin(), names.end(), "Sonore Text") != names.end() &&
               std::find(names.begin(), names.end(), "Sonore Text Var") != names.end(),
           "familyNames lists the registered families");
+  }
+  {
+    // A family with a condensed face at the same weight draws the normal one,
+    // whichever is listed first. The condensed one is the test face with the
+    // width in its OS/2 table changed.
+    const std::vector<uint8_t> normal = readBytes(dataPath("svgtext/SonoreText-Regular.ttf"));
+    const auto widened = [&](int width) {
+      std::vector<uint8_t> bytes = normal;
+      const size_t tables = bytes.size() > 12 ? (size_t) (bytes[4] * 256 + bytes[5]) : 0;
+      for (size_t i = 0; i < tables; ++i) {
+        const size_t rec = 12 + i * 16;
+        if (std::memcmp(&bytes[rec], "OS/2", 4) != 0) continue;
+        const size_t at = ((size_t) bytes[rec + 8] << 24) | ((size_t) bytes[rec + 9] << 16) |
+                          ((size_t) bytes[rec + 10] << 8) | bytes[rec + 11];
+        bytes[at + 6] = 0;
+        bytes[at + 7] = (uint8_t) width;
+      }
+      auto face = std::make_shared<Typeface>();
+      return face->load(std::move(bytes)) ? face : nullptr;
+    };
+    // The width that is found among these, registered in this order.
+    const auto found = [&](const std::vector<int>& widths) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      std::vector<std::shared_ptr<Typeface>> faces;
+      for (const int w : widths) {
+        faces.push_back(widened(w));
+        m.registerTypeface(faces.back());
+      }
+      const FontMatch got = m.match("Sonore Text", 400);
+      for (size_t i = 0; i < faces.size(); ++i)
+        if (got.typeface == faces[i]) return widths[i];
+      return -1;
+    };
+    check(found({3, 5}) == 5 && found({5, 3}) == 5 && found({7, 5}) == 5,
+          "a normal face is found before a condensed or an expanded one, in any order");
+    check(found({7, 2, 4}) == 4 && found({9, 7}) == 7, "and without one the nearest, the narrower first");
+    check(found({3, 0}) == 0, "a width that is not one is taken as normal");
+    // A regular whose table says semi-condensed, beside a bold that is normal,
+    // is still the regular; one that is really condensed is not.
+    const auto regular = [&](int its, const char* family) {
+      FontMatcher m(FontMatcher::EmbeddedOnly);
+      m.registerTypeface(widened(its), family, 400);
+      m.registerTypeface(widened(5), family, 700);
+      return m.match(*family ? family : "Sonore Text", 400).weight;
+    };
+    check(regular(4, "") == 400 && regular(3, "") == 700, "a semi-condensed regular is not passed over for the bold");
+    check(regular(3, "Brand") == 400, "nor is any width under a name the plugin gave it");
+  }
+  {
+    // Spacing in ems is in ems of the element's own size, before or after it.
+    const auto width = [&](const char* attributes) {
+      const Drawable d = Drawable::parse(std::string("<svg viewBox='0 0 400 60'><g font-size='10'><text y='50' "
+                                                     "font-family='Sonore Text' ") + attributes + ">a b</text></g></svg>", fonts);
+      Bitmap b(400, 60);
+      {
+        Graphics g(b);
+        d.draw(g, Rect(0.0f, 0.0f, 400.0f, 60.0f));
+      }
+      return inkBox(b).w;
+    };
+    const float letters = width("font-size='40' letter-spacing='1em'"), words = width("font-size='40' word-spacing='1em'");
+    check(letters > 100.0f && width("letter-spacing='1em' font-size='40'") == letters &&
+              width("style='letter-spacing:1em;font-size:40px'") == letters,
+          "letter-spacing in ems does not depend on where the font-size is written");
+    check(words > 60.0f && width("word-spacing='1em' font-size='40'") == words, "nor does word-spacing");
+    const Drawable d = Drawable::parse(
+        "<svg viewBox='0 0 10 10'><text font-family='Sonore Text' font-size='30' style='font-size:2em'>a</text>"
+        "<text font-family='Sonore Text' font-weight='700' style='font-weight:lighter'>b</text></svg>", fonts);
+    check(d.numTexts() == 2 && std::fabs(d.textAt(0).getFont().height() - 32.0f) < 1e-3f &&
+              d.textAt(1).getFont().typeface() == fonts.match("Sonore Text", 100).typeface,
+          "and a size in ems or a lighter weight is the parent's, not of one it overrides");
+  }
+  {
+    // Letters spaced out are still shaped text: what kerns, joins, ligates,
+    // carries a mark or reads from the right does so with the space added.
+    // Each glyph of this font is one block, and its height says which it is.
+    check(fonts.registerTypeface(loadFace("svgtext/SonoreSpacing.ttf")), "the face for spaced-out text registers");
+    struct Block {
+      float x, height; // hundredths of an em
+      bool operator==(const Block& o) const { return std::fabs(x - o.x) < 0.01f && std::fabs(height - o.height) < 0.01f; }
+    };
+    const auto parse = [&](const std::string& attributes, const std::string& text) {
+      return Drawable::parse("<svg viewBox='0 0 900 100'><text x='0' y='90' font-family='Sonore Spacing' font-size='100' " +
+                                 attributes + ">" + text + "</text></svg>",
+                             fonts);
+    };
+    const auto blocksOf = [](const Path& path) {
+      std::vector<Block> out;
+      std::vector<Contour> contours;
+      path.flatten(Transform(), contours, 0.05f);
+      for (const Contour& c : contours) {
+        float x0 = 1e9f, y0 = 1e9f;
+        for (const Point& p : c.points) x0 = (std::min)(x0, p.x), y0 = (std::min)(y0, p.y);
+        out.push_back({x0, 90.0f - y0});
+      }
+      std::sort(out.begin(), out.end(), [](const Block& a, const Block& b) { return a.x < b.x; });
+      return out;
+    };
+    const auto blocks = [&](const std::string& attributes, const std::string& text) {
+      std::vector<Block> out;
+      const Drawable d = parse(attributes, text);
+      for (int i = 0; i < d.numShapes(); ++i)
+        for (const Block& b : blocksOf(d.shapeAt(i).path)) out.push_back(b);
+      std::sort(out.begin(), out.end(), [](const Block& a, const Block& b) { return a.x < b.x; });
+      return out;
+    };
+    using Blocks = std::vector<Block>;
+    const std::string spaced = "letter-spacing='10'", alef = "\xD7\x90", bet = "\xD7\x91", gimel = "\xD7\x92",
+                      beh = "\xD8\xA8", acute = "\xCC\x81";
+    check(blocks("", "AVA") == Blocks({{10, 70}, {50, 65}, {90, 70}}) &&
+              blocks(spaced, "AVA") == Blocks({{10, 70}, {60, 65}, {110, 70}}),
+          "spaced capitals keep their kerning");
+    check(blocks(spaced, alef + bet + gimel) == Blocks({{10, 35}, {70, 40}, {130, 45}}),
+          "spaced Hebrew reads from the right");
+    const Blocks accented = blocks(spaced, "e" + acute + "V"), plain = blocks("", "e" + acute + "V");
+    check(accented.size() == 3 && plain.size() == 3 && accented[0] == plain[0] && accented[1] == plain[1] &&
+              accented[2] == Block{70, 65},
+          "an accent stays on its letter, and the two are spaced as one");
+    check(blocks("", "e" + acute + "fi").size() == 3 && blocks(spaced, "e" + acute + "fi").size() == 4,
+          "f and i do not ligate with space between them");
+    check(blocks("", beh + beh + beh) == Blocks({{10, 15}, {60, 20}, {110, 25}}) &&
+              blocks(spaced, beh + beh + beh) == blocks("", beh + beh + beh),
+          "Arabic letters stay joined, with no space let in");
+    check(blocks("word-spacing='10'", alef + " " + bet) == Blocks({{10, 40}, {100, 45}}) &&
+              blocks("word-spacing='10'", alef + "\xC2\xA0" + bet) == Blocks({{10, 40}, {100, 45}}),
+          "Hebrew words with more between them stay in order, and a no-break space is widened too");
+    check(blocks(spaced + " text-anchor='end'", "A") == Blocks({{-60, 70}}), "the last letter's space is in the width");
+    const Drawable d = parse(spaced, "AVA");
+    check(d.numTexts() == 1 && d.textAt(0).getText() == "AVA" && blocksOf(d.textAt(0).toPath()) == blocks(spaced, "AVA"),
+          "and it is one text, read back whole and drawn as spaced");
+
+    check(blocks("visibility='hidden'", "A<tspan visibility='visible'>V</tspan>") == Blocks({{70, 65}}) &&
+              blocks("", "A<tspan visibility='hidden'>V</tspan>") == Blocks({{10, 70}}),
+          "a visible tspan in a hidden text is drawn, and a hidden one in a visible text is not");
   }
   {
     // DrawableText on its own: in a box, justified, turned with it.

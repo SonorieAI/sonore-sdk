@@ -1,0 +1,81 @@
+# A tag becomes a release: checked, tested, and drafted for a person to
+# publish. CONTRIBUTING.md, "Making a release", is the whole procedure.
+#
+# A DRAFT on purpose. A published tag is never moved, so the last thing before
+# one is public is somebody reading what it says.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # First and alone: a tag that does not match the version it is on, or that
+  # sits on a branch nobody reviewed, should fail in seconds and not after an
+  # hour of builds.
+  check:
+    name: The tag is a release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/release-test.mjs
+      - run: node scripts/release.mjs check --tag "$GITHUB_REF_NAME"
+      # main is the newest release, so that is where one is tagged. A candidate
+      # (v1.2.0-rc.1) is tagged on develop: main does not have it yet.
+      - name: It is on a branch releases are made from
+        run: |
+          branches='main|release/.+'
+          case "$GITHUB_REF_NAME" in *-*) branches="$branches|develop" ;; esac
+          on=$(git branch -r --contains "$GITHUB_SHA" --format='%(refname:short)' \
+               | grep -E "^origin/($branches)$" || true)
+          if [ -z "$on" ]; then
+            echo "$GITHUB_REF_NAME is on none of: $branches"; exit 1
+          fi
+          echo "$GITHUB_REF_NAME is on: $on"
+
+  test:
+    name: Test
+    needs: check
+    uses: ./.github/workflows/sdk.yml
+
+  draft:
+    name: Draft the release
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Doxygen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends doxygen zip
+      - run: npm run docs
+      - name: Notes, source, API reference, checksums
+        run: |
+          mkdir -p out
+          name="sonore-sdk-${GITHUB_REF_NAME#v}"
+          node scripts/release.mjs notes > notes.md
+          git archive --format=zip --prefix="$name/" -o "out/$name.zip" HEAD
+          mv sdk/build/docs/html "$name-api-reference"
+          zip -qr "out/$name-api-reference.zip" "$name-api-reference"
+          (cd out && sha256sum *.zip > SHA256SUMS && cat SHA256SUMS)
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" out/* --draft --verify-tag $pre \
+            --title "Sonore SDK ${GITHUB_REF_NAME#v}" --notes-file notes.md

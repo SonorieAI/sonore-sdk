@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "../param_indication.h"
 #include "../plugin.h"
 #include "concertina.h"
 #include "layout.h"
@@ -69,6 +70,17 @@ struct EditorHost {
   std::function<void(int note, float velocity)> noteOn;
   /** The on-screen key for `note`, a MIDI note number, was let go. */
   std::function<void(int note)> noteOff;
+  /**
+   * [main-thread] Any channel message to the DSP, for what noteOn and noteOff
+   * cannot say: a pitch or modulation wheel, a pedal, or an MPE keyboard's --
+   *
+   *     mpeKeyboard.onMpeMessage = host.sendMidi;
+   *
+   * It arrives with the block's MIDI, in the order sent, and is not reported
+   * to the host. System messages are ignored. Empty when the plugin takes no
+   * MIDI, and in an LV2 host that cannot carry it.
+   */
+  std::function<void(const MidiMessage&)> sendMidi;
 
   /**
    * The user right-clicked parameter `index`. Ask the HOST for its menu.
@@ -88,6 +100,12 @@ struct EditorHost {
    */
   std::function<void(int index, int x, int y)> showContextMenu;
 
+  /** [main-thread] What the host says of parameter `index`, for its control to
+   *  show: mapped to a hardware knob, automated. Null for an index that is no
+   *  parameter; the function itself may be empty. The attachments put its
+   *  colour on their control (Widget::setMark). */
+  std::function<const ParamIndication*(int index)> indication;
+
   /**
    * The plugin instance's presets -- factory and the user's own -- or null.
    *
@@ -99,7 +117,113 @@ struct EditorHost {
    * See gfx/preset_bar.h.
    */
   PresetManager* presets = nullptr;
+
+  /**
+   * Whether getParameter, called right after setParameter, gives the value the
+   * parameter took -- which need not be the one it was given: put on an
+   * interval, changed again by whoever heard of it, or refused. The control then
+   * shows that value. False where the host may answer a moment later, and the
+   * control shows what it set until the next sync. editorHostFor() sets it.
+   */
+  bool readsBack = false;
+
+  /**
+   * The next value above or below `plain` that a parameter with an interval can
+   * have, in its own units: what an arrow key or a notch of the wheel has to
+   * reach. `plain` itself where there is none: past the last one, and for a
+   * parameter that takes every value. Not asked about a parameter with a
+   * stepCount, whose ParamInfo says where its steps are. May be empty.
+   */
+  std::function<float(int index, float plain, bool up)> nextValue;
 };
+
+namespace detail {
+/** The host's mark for a parameter, put on its control. */
+inline void showIndication(Widget& control, const EditorHost& host, int index) {
+  if (!host.indication) return;
+  const ParamIndication* said = host.indication(index);
+  control.setMark(Colour::fromARGB(said ? said->colour() : 0));
+}
+
+/** What a control bound to parameter `index` tells of it: which one it is, to
+ *  a host that asks, and the host's own menu on a right click. */
+inline void bindToParameter(Widget& control, const EditorHost& host, int index) {
+  control.setParameterIndex(index);
+  if (!host.showContextMenu) return;
+  const std::function<void(int, int, int)> show = host.showContextMenu;
+  control.setHostMenu([show, index](const MouseEvent& e) {
+    show(index, (int) e.rootPosition.x, (int) e.rootPosition.y);
+  });
+}
+/** The undoing of it, for a control that outlives its attachment. */
+inline void unbindFromParameter(Widget& control) {
+  control.setParameterIndex(-1);
+  control.setHostMenu(nullptr);
+  control.setMark(Colour::fromARGB(0));
+}
+
+/** Whether a slider on parameter `index` moves from value to value: one with
+ *  steps, or with an interval, which the host is asked about. */
+inline bool hasSteps(const ParamInfo& info, const EditorHost& host, int index) {
+  return info.stepCount > 1 || (host.nextValue && host.nextValue(index, info.minValue, true) > info.minValue);
+}
+
+/**
+ * An attachment's hold on its control.
+ *
+ * A control may be given its next attachment while the last one still exists:
+ * attachment.reset(new SliderAttachment(...)) constructs before it destroys.
+ * So an attachment that goes takes its callbacks out of the control only while
+ * they are its own, and the control says whose they are. A control that has
+ * gone first is nobody's, and is not touched.
+ */
+class ControlBinding {
+public:
+  /** `steps`: the attachment gives a slider its nextStep. */
+  ControlBinding(Widget& control, const EditorHost& host, int index, bool steps = false)
+      : steps_(steps), tookSteps_(control.binding_ && *control.binding_) {
+    // The last attachment's menu and mark, which this host may not replace.
+    if (control.binding_) unbindFromParameter(control);
+    control.binding_ = std::make_shared<const bool>(steps);
+    mine_ = control.binding_;
+    bindToParameter(control, host, index);
+  }
+  /** A copied attachment is not the one the control calls. */
+  ControlBinding(const ControlBinding&) {}
+  ControlBinding& operator=(const ControlBinding&) = delete;
+
+  /** Whether this attachment gives the slider its nextStep. One that does not
+   *  leaves it alone: it is the plugin's own. */
+  bool givesSteps() const { return steps_; }
+  /** Whether it took the slider over from an attachment that gave it one. */
+  bool tookSteps() const { return tookSteps_; }
+
+  /** Name the control for a reader, unless the plugin did. */
+  void giveName(Widget& control, const char* label) const {
+    const std::string& name = control.accessibleName();
+    if (!name.empty() && name != control.nameFromBinding_) return;
+    control.nameFromBinding_ = label ? label : "";
+    control.setAccessibleName(control.nameFromBinding_);
+  }
+
+  /** Expired once this attachment has gone, or its control has: what a handler
+   *  holds over a call to the host, which may answer with either. */
+  std::weak_ptr<const bool> hold() const { return mine_; }
+
+  /** True once, and only while the control is still wired to this attachment,
+   *  which then takes its callbacks out. */
+  bool release(Widget& control) {
+    if (mine_.expired()) return false;
+    control.binding_.reset();
+    unbindFromParameter(control);
+    return true;
+  }
+
+private:
+  std::weak_ptr<const bool> mine_;
+  bool steps_ = false, tookSteps_ = false;
+};
+} // namespace detail
 
 /**
  * Binds one Slider to one parameter.
@@ -114,39 +238,86 @@ public:
   /**
    * [main-thread] Bind `slider` to parameter `index`, described by `info`.
    *
-   * Gives the slider the parameter's default, disables it for a read-only
+   * Gives the slider the parameter's default, and its label for a screen
+   * reader unless the plugin gave it a name; disables it for a read-only
    * parameter, takes over its onDragStart, onDragEnd and onValueChange, and
    * syncs it to the host's value. `slider` and `info` are kept by reference and
-   * must outlive this; `host` is copied.
+   * must outlive this; `host` is copied. A slider that already has an attachment
+   * is this one's from here on.
    */
   SliderAttachment(Slider& slider, const ParamInfo& info, int index, EditorHost host)
-      : slider_(slider), info_(info), index_(index), host_(std::move(host)) {
+      : slider_(slider), info_(info), index_(index), host_(std::move(host)),
+        binding_(slider_, host_, index_, detail::hasSteps(info, host_, index)) {
     slider_.setDefaultValue((float) toNormalisedValue(info_, info_.defaultValue));
+    binding_.giveName(slider_, info_.label);
 
     // A read-only parameter is SHOWN here and never set: the slider is
     // disabled, and nothing below reaches the host for it (see uiMayWrite).
     slider_.setEnabled(!info_.readOnly);
+    // A drag that began on the last parameter is not one of this one: the next
+    // move would put it where the hand had taken the other.
+    slider_.abandonDrag();
+    if (binding_.tookSteps()) slider_.nextStep = nullptr; // the last parameter's
+    if (binding_.givesSteps())
+      slider_.nextStep = [this](float value, bool up) {
+        const float plain = (float) toPlainValue(info_, value);
+        if (info_.stepCount <= 1) return (float) toNormalisedValue(info_, host_.nextValue(index_, plain, up));
+        const int at = stepIndexOf(info_, plain);
+        return (float) toNormalisedValue(info_, stepValueOf(info_, up ? at + 1 : at - 1));
+      };
     slider_.onDragStart = [this]() {
+      open_ = true;
       if (!info_.readOnly && host_.beginGesture) host_.beginGesture(index_);
     };
     slider_.onDragEnd = [this]() {
+      // Not of a drag that began on the last parameter: that one ended with
+      // its attachment, and the host was told of no beginning for this one.
+      if (!open_) return;
+      open_ = false;
       if (!info_.readOnly && host_.endGesture) host_.endGesture(index_);
     };
     slider_.onValueChange = [this](float normalised) {
-      if (!info_.readOnly && host_.setParameter)
-        host_.setParameter(index_, (float) toPlainValue(info_, normalised));
-      if (onDisplayChanged) onDisplayChanged(displayText());
+      if (!info_.readOnly && host_.setParameter) {
+        // Whoever hears of the change may take the panel away, and this with
+        // it: the call is made on a copy, and this is read only if still here.
+        const std::weak_ptr<const bool> held = binding_.hold();
+        const std::function<void(int, float)> set = host_.setParameter;
+        set(index_, (float) toPlainValue(info_, normalised));
+        if (held.expired()) return;
+        readBack();
+      }
+      showValue();
     };
+    slider_.setAccessibleValueText(displayText());
     sync();
   }
+
+  /** Unhooks the slider, unless another attachment has taken it over, and ends
+   *  a drag still in progress: an editor closed in the middle of one. A host
+   *  that is never told the drag is over keeps the parameter latched and plays
+   *  none of its automation. */
+  ~SliderAttachment() {
+    if (binding_.release(slider_)) {
+      if (binding_.givesSteps()) slider_.nextStep = nullptr;
+      slider_.onValueChange = nullptr;
+      slider_.onDragStart = nullptr;
+      slider_.onDragEnd = nullptr;
+      slider_.setAccessibleValueText(std::string()); // which nobody keeps true now
+      slider_.abandonDrag(); // ended below, for the host
+    }
+    if (open_ && host_.endGesture) host_.endGesture(index_);
+  }
+  SliderAttachment(const SliderAttachment&) = delete; // the slider calls this one
+  SliderAttachment& operator=(const SliderAttachment&) = delete;
 
   /** Pull the current value from the host. Called on the UI tick, so a knob
    *  follows automation and a preset load. */
   void sync() {
+    detail::showIndication(slider_, host_, index_);
     if (!host_.getParameter) return;
-    const float plain = host_.getParameter(index_);
-    slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    const float before = slider_.value();
+    slider_.setValue((float) toNormalisedValue(info_, host_.getParameter(index_)), /*notify=*/false);
+    if (onDisplayChanged || slider_.value() != before) showValue();
   }
 
   /** The same text the host's generic panel shows, from the same function.
@@ -175,14 +346,29 @@ public:
     float plain = 0.0f;
     if (info_.readOnly) return false; // a reading, not a setting
     if (!parseParamValue(info_, typed.c_str(), &plain)) return false;
-    if (host_.beginGesture) host_.beginGesture(index_);
-    if (host_.setParameter) host_.setParameter(index_, plain);
-    if (host_.endGesture) host_.endGesture(index_);
+    // Any of the three may be the end of this, as in onValueChange. It is open
+    // meanwhile, so the destructor ends it for the host; in the middle of a
+    // drag it is part of that.
+    const std::weak_ptr<const bool> here = alive_;
+    const bool own = !open_;
+    open_ = true;
+    if (own && host_.beginGesture) host_.beginGesture(index_);
+    if (here.expired()) return true;
+    const std::function<void(int, float)> set = host_.setParameter;
+    if (set) set(index_, plain);
+    if (here.expired()) return true;
+    if (own) {
+      open_ = false;
+      if (host_.endGesture) host_.endGesture(index_);
+      if (here.expired()) return true;
+    }
+    if (binding_.hold().expired()) return true; // the slider has gone, or is another's now
     // The knob follows the number, not the other way round -- and without
     // notifying, or it would set the parameter a second time from the value it
     // was just given.
     slider_.setValue((float) toNormalisedValue(info_, plain), /*notify=*/false);
-    if (onDisplayChanged) onDisplayChanged(displayText());
+    readBack();
+    showValue();
     return true;
   }
 
@@ -191,10 +377,28 @@ public:
   std::function<void(const std::string&)> onDisplayChanged;
 
 private:
+  /** After an edit, the slider where the parameter went: with an interval, 5.3
+   *  sets 5, and a slider left at 5.3 showed a value nobody hears. */
+  void readBack() {
+    if (host_.readsBack && host_.getParameter)
+      slider_.setValue((float) toNormalisedValue(info_, host_.getParameter(index_)), /*notify=*/false);
+  }
+
+  /** The value as text, to a screen reader and to whoever listens. A reader
+   *  was told the knob's own 0..1: 1 kHz was "5%". */
+  void showValue() {
+    const std::string text = displayText();
+    slider_.setAccessibleValueText(text);
+    if (onDisplayChanged) onDisplayChanged(text);
+  }
+
   Slider& slider_;
   const ParamInfo& info_;
+  bool open_ = false;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
+  std::shared_ptr<const bool> alive_ = std::make_shared<const bool>(true);
 };
 
 /**
@@ -217,10 +421,12 @@ public:
    *  a read-only parameter, synced now. Each press is one complete edit to the
    *  minimum or the maximum. `button` and `info` must outlive this. */
   ButtonAttachment(Button& button, const ParamInfo& info, int index, EditorHost host)
-      : button_(button), info_(info), index_(index), host_(std::move(host)) {
+      : button_(button), info_(info), index_(index), host_(std::move(host)),
+        binding_(button_, host_, index_) {
     button_.setToggleable(true);
     button_.setAccessibleName(info_.label);
     button_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
+    button_.forgetValueName(); // the last parameter's
     button_.onToggle = [this](bool on) {
       if (info_.readOnly) {
         sync(); // back to what the plugin says
@@ -229,17 +435,35 @@ public:
       // One complete edit, opened and closed around the change -- the same
       // rule a choice follows, and for the same reason: a switch is not a drag
       // and must not leave a gesture open behind it.
-      if (host_.beginGesture) host_.beginGesture(index_);
-      if (host_.setParameter) host_.setParameter(index_, on ? info_.maxValue : info_.minValue);
-      if (host_.endGesture) host_.endGesture(index_);
-      updateLabel();
+      //
+      // On copies: a switch may swap the panel it is in, and this goes with it
+      // before the edit is over.
+      const std::weak_ptr<const bool> held = binding_.hold();
+      const EditorHost host = host_;
+      const int index = index_;
+      const float plain = on ? info_.maxValue : info_.minValue;
+      if (host.beginGesture) host.beginGesture(index);
+      if (host.setParameter) host.setParameter(index, plain);
+      if (host.endGesture) host.endGesture(index);
+      if (held.expired()) return;
+      if (host_.readsBack) sync(); // where the parameter went, which may be nowhere
+      else updateLabel();
     };
     sync();
+  }
+
+  /** Unhooks the button, unless another attachment has taken it over, and
+   *  gives it back the label it had before this wrote a value's name on it. */
+  ~ButtonAttachment() {
+    if (!binding_.release(button_)) return;
+    button_.onToggle = nullptr;
+    button_.forgetValueName();
   }
 
   /** Pull the host's value -- on at or above the middle of the range -- without
    *  calling onToggle. Called on the UI tick. */
   void sync() {
+    detail::showIndication(button_, host_, index_);
     if (!host_.getParameter) return;
     const float plain = host_.getParameter(index_);
     // The MIDPOINT, not equality with maxValue. A host that automates this
@@ -254,11 +478,10 @@ private:
   void updateLabel() {
     const char* name = paramValueName(info_, button_.isToggled() ? 1 : 0);
     if (name && name[0]) {
-      button_.setLabel(name);
       // The reader hears the STATE, from the same string that is drawn. A
       // toggle announced only as pressed or not makes the user work out which
       // of two named states that means.
-      button_.setAccessibleValueText(name);
+      button_.showValueName(name);
     }
   }
 
@@ -266,25 +489,35 @@ private:
   const ParamInfo& info_;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
 };
 
 /** The same, for a stepped parameter drawn as a list of named choices. */
 class ComboAttachment {
 public:
   /** [main-thread] Bind `box` to the stepped parameter `index`: its items become
-   *  the value names (a step's number where a name is missing), it is disabled
-   *  for a read-only parameter and synced now. Each choice is one complete
+   *  the value names (the step's value, as the host shows it, where there is no
+   *  name), a screen reader is given the parameter's label unless the plugin
+   *  gave the box a name, it is disabled for a read-only parameter and synced now. Each choice is one complete
    *  edit. `box` and `info` must outlive this. */
   ComboAttachment(ComboBox& box, const ParamInfo& info, int index, EditorHost host)
-      : box_(box), info_(info), index_(index), host_(std::move(host)) {
+      : box_(box), info_(info), index_(index), host_(std::move(host)),
+        binding_(box_, host_, index_) {
     std::vector<std::string> items;
     for (int i = 0; i < info_.stepCount; ++i) {
       // valueNames is a BARE POINTER with its own count, and bounds-checking
       // against stepCount instead reads past the end of any table with fewer
       // entries than the control has steps.
       if (info_.valueNames && i < info_.numValueNames) items.push_back(info_.valueNames[i]);
-      else items.push_back(std::to_string(i));
+      else {
+        // The value and not its place in the list: a control from 2 to 8 in
+        // four steps read 0, 1, 2, 3 beside a host that said 2, 4, 6, 8.
+        char text[64];
+        formatParamValue(info_, stepValueOf(info_, i), text, sizeof(text));
+        items.push_back(text);
+      }
     }
+    binding_.giveName(box_, info_.label);
     box_.setItems(std::move(items));
     box_.setEnabled(!info_.readOnly); // shown, never set: see SliderAttachment
     box_.onChange = [this](int selected) {
@@ -293,20 +526,32 @@ public:
         return;
       }
       // A choice is a complete edit: opened and closed around one change,
-      // never left open the way a drag is.
-      if (host_.beginGesture) host_.beginGesture(index_);
+      // never left open the way a drag is. On copies, as a button's: given
+      // another parameter by the change, this ended the gesture of that one.
+      const std::weak_ptr<const bool> held = binding_.hold();
+      const EditorHost host = host_;
+      const int index = index_;
       // Where step N sits is plugin.h's rule (stepValueOf), the same one the
       // formatter, the LV2 scale points and the VST3 snap read. This list
       // used to spell it for itself.
-      if (host_.setParameter) host_.setParameter(index_, stepValueOf(info_, selected));
-      if (host_.endGesture) host_.endGesture(index_);
+      const float plain = stepValueOf(info_, selected);
+      if (host.beginGesture) host.beginGesture(index);
+      if (host.setParameter) host.setParameter(index, plain);
+      if (host.endGesture) host.endGesture(index);
+      if (!held.expired() && host_.readsBack) sync(); // as a button's
     };
     sync();
+  }
+
+  /** Unhooks the box, unless another attachment has taken it over. */
+  ~ComboAttachment() {
+    if (binding_.release(box_)) box_.onChange = nullptr;
   }
 
   /** Select the step the host's value is on, without calling onChange. Does
    *  nothing for a parameter with no steps. Called on the UI tick. */
   void sync() {
+    detail::showIndication(box_, host_, index_);
     if (!host_.getParameter || info_.stepCount <= 0) return;
     box_.setSelectedIndex(stepIndexOf(info_, host_.getParameter(index_)), /*notify=*/false);
   }
@@ -316,6 +561,7 @@ private:
   const ParamInfo& info_;
   int index_;
   EditorHost host_;
+  detail::ControlBinding binding_;
 };
 
 /**
@@ -366,6 +612,11 @@ public:
   static constexpr float kSwitchWidth = 96.0f;
   /** The height of the on-screen keyboard an instrument gets along the bottom. */
   static constexpr float kKeyboardHeight = 64.0f;
+
+  /** Closed with a key still down. Nobody else can end that note. */
+  ~GenericEditor() override {
+    if (keyboard_) keyboard_->allNotesOff();
+  }
 
   /**
    * [main-thread] A row for each of `numParams` parameters: a switch for two
@@ -579,6 +830,13 @@ public:
    *  parameter table declares no groups. */
   ConcertinaPanel* sections() { return groups_.count > 0 ? &panel_ : nullptr; }
 
+  /** The slider of parameter `index`, or null for one shown as a switch or a
+   *  list. For what scrolls this editor by dragging, which must leave them
+   *  their drags. */
+  Slider* slider(int index) {
+    return index >= 0 && index < (int) rows_.size() ? rows_[(size_t) index]->slider.get() : nullptr;
+  }
+
   /** Null on an effect. Exposed so a wrapper can light keys the DSP is
    *  sounding, which is the answer to "is it even receiving MIDI". */
   MidiKeyboard* keyboard() { return keyboard_.get(); }
@@ -778,6 +1036,11 @@ private:
  * keep a reference to it, as the reference's editor keeps one to its
  * processor; anything it hands the audio thread still crosses by atomics.
  *
+ * Its window opens at SONORE_UI_WIDTH x SONORE_UI_HEIGHT, which the plugin's
+ * source defines before <sonore/formats.h> (700 x 420 when it does not): a host
+ * asks for the size before there is an editor. The editor is then sized to the
+ * window, so a setSize() in its constructor matters only where there is none.
+ *
  * It is a Widget and nothing more, so it renders into a Bitmap with no window
  * at all: createEditor() with four lambdas for a host, paintTree() into a
  * Graphics, and the pixels are there to check.
@@ -785,9 +1048,10 @@ private:
 class AudioProcessorEditor : public Widget {
 public:
   /**
-   * [main-thread] One UI frame (33 ms), before the repaint: follow the host --
-   * automation, a preset it loaded, its undo. `now` is seconds on the window's
-   * clock, the same one the generic editor animates by.
+   * [main-thread] One UI frame (33 ms; on a phone its screen's own, 60 or 120
+   * a second), before the repaint: follow the host -- automation, a preset it
+   * loaded, its undo. `now` is seconds on the window's clock, the same one the
+   * generic editor animates by.
    */
   virtual void editorTick(double now) { (void) now; }
 
@@ -808,6 +1072,26 @@ public:
     const int n = (int) box.items().size();
     if (n > 0) box.setSelectedIndex((box.selectedIndex() + 1) % n);
   }
+
+  /**
+   * [main-thread] The window this editor is shown in, as the platform knows it:
+   * an HWND, an NSView, an X Window in a pointer, a UIView on iOS. (Android has
+   * one surface and no window for each editor: only what tells them apart.) It
+   * is what OpenGLContext::attachTo, MetalContext::attachTo,
+   * HWNDComponent::setParentWindow, NSViewComponent::setParentView and
+   * XEmbedComponent::setParentWindow want.
+   *
+   * Null in the constructor, where there is no window yet, in the destructor,
+   * where there is none any more, and with no window at all (a test, a headless
+   * render). So attach from editorTick, the first time that it is not null.
+   * What is attached needs no undoing before the window closes: each of those
+   * hears of that itself.
+   */
+  void* nativeWindow() const { return onNativeWindow ? onNativeWindow() : nullptr; }
+
+  /** Set by the window around the editor: what nativeWindow() answers. Asked
+   *  each time, since a host may take its window away with the editor in it. */
+  std::function<void*()> onNativeWindow;
 };
 
 } // namespace gfx

@@ -62,6 +62,7 @@ struct AudioStreamBasicDescription {
 enum {
   kAudioFormatLinearPCM = 0x6C70636D,
   kAudioFormatFlagIsFloat = 1u << 0,
+  kAudioFormatFlagIsBigEndian = 1u << 1,
   kAudioFormatFlagIsPacked = 1u << 3,
   kAudioFormatFlagIsNonInterleaved = 1u << 5,
   kAudioFormatFlagsNativeFloatPacked = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
@@ -75,6 +76,8 @@ enum {
   kAudioUnitScope_Group = 3,
   kAudioUnitScope_Part = 4,
 };
+
+enum { kAudio_ParamError = -50 };
 
 enum {
   kAudioUnitErr_InvalidProperty = -10879,
@@ -112,8 +115,11 @@ enum {
 enum {
   kAudioUnitProperty_ClassInfo = 0,
   kAudioUnitProperty_ElementCount = 11,
+  kAudioUnitProperty_ElementName = 30,
   kAudioUnitProperty_Latency = 12,
   kAudioUnitProperty_SupportedNumChannels = 13,
+  kAudioUnitProperty_AudioChannelLayout = 19,
+  kAudioUnitProperty_SupportedChannelLayoutTags = 32,
   kAudioUnitProperty_MaximumFramesPerSlice = 14,
   kAudioUnitProperty_ParameterList = 3,
   kAudioUnitProperty_ParameterInfo = 4,
@@ -124,6 +130,7 @@ enum {
   kAudioUnitProperty_FactoryPresets = 24,
   kAudioUnitProperty_PresentPreset = 36,
   kAudioUnitProperty_OfflineRender = 37,
+  kAudioUnitProperty_ContextName = 25,
   kAudioUnitProperty_HostCallbacks = 27,
   kAudioUnitProperty_TailTime = 20,
   kAudioUnitProperty_BypassEffect = 21,
@@ -136,6 +143,7 @@ enum {
   kAudioUnitProperty_MIDIOutputCallbackInfo = 47,
   kAudioUnitProperty_MIDIOutputCallback = 48,
   kAudioUnitProperty_RequestViewController = 56,
+  kAudioUnitProperty_SupportsMPE = 58,
   kAudioUnitProperty_RenderContextObserver = 60,
 };
 
@@ -222,7 +230,8 @@ enum { kAudioUnitParameterName_Full = -1 };
 enum {
   kAudioUnitRenderAction_PreRender = 1u << 2,
   kAudioUnitRenderAction_PostRender = 1u << 3,
-  kAudioUnitRenderAction_OutputIsSilence = 1u << 4
+  kAudioUnitRenderAction_OutputIsSilence = 1u << 4,
+  kAudioUnitRenderAction_PostRenderError = 1u << 8
 };
 
 enum {
@@ -484,6 +493,8 @@ OSStatus AUEventListenerCreate(AUEventListenerProc inProc, void* inCallbackRefCo
                                AUEventListenerRef* outListener);
 OSStatus AUEventListenerAddEventType(AUEventListenerRef inListener, void* inObject,
                                      const AudioUnitEvent* inEvent);
+OSStatus AUEventListenerNotify(AUEventListenerRef inSendingListener, void* inSendingObject,
+                               const AudioUnitEvent* inEvent);
 OSStatus AUListenerDispose(AUParameterListenerRef inListener);
 
 // The render context kAudioUnitProperty_RenderContextObserver delivers
@@ -495,6 +506,9 @@ struct AudioUnitRenderContext {
 };
 
 AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription*);
+typedef AudioComponentPlugInInterface* (*AudioComponentFactoryFunction)(const AudioComponentDescription*);
+AudioComponent AudioComponentRegister(const AudioComponentDescription*, CFStringRef, UInt32,
+                                      AudioComponentFactoryFunction);
 OSStatus AudioComponentInstanceNew(AudioComponent, AudioComponentInstance*);
 OSStatus AudioComponentInstanceDispose(AudioComponentInstance);
 AudioComponent AudioComponentInstanceGetComponent(AudioComponentInstance);
@@ -513,6 +527,7 @@ enum {
   kExtAudioFileProperty_FileDataFormat = 0x66666D74,   // 'ffmt'
   kExtAudioFileProperty_ClientDataFormat = 0x63666D74, // 'cfmt'
   kExtAudioFileProperty_FileLengthFrames = 0x2366726D, // '#frm'
+  kExtAudioFileProperty_FileChannelLayout = 0x66636C6F, // 'fclo'
 };
 OSStatus ExtAudioFileOpenURL(CFURLRef inURL, ExtAudioFileRef* outExtAudioFile);
 OSStatus ExtAudioFileDispose(ExtAudioFileRef inExtAudioFile);
@@ -521,6 +536,30 @@ OSStatus ExtAudioFileRead(ExtAudioFileRef inExtAudioFile, UInt32* ioNumberFrames
 OSStatus ExtAudioFileGetProperty(ExtAudioFileRef inExtAudioFile,
                                  ExtAudioFilePropertyID inPropertyID, UInt32* ioPropertyDataSize,
                                  void* outPropertyData);
+OSStatus ExtAudioFileGetPropertyInfo(ExtAudioFileRef inExtAudioFile,
+                                     ExtAudioFilePropertyID inPropertyID, UInt32* outSize,
+                                     Boolean* outWritable);
+typedef struct AudioChannelDescription {
+  UInt32 mChannelLabel;
+  UInt32 mChannelFlags;
+  Float32 mCoordinates[3];
+} AudioChannelDescription;
+typedef struct AudioChannelLayout {
+  UInt32 mChannelLayoutTag;
+  UInt32 mChannelBitmap;
+  UInt32 mNumberChannelDescriptions;
+  AudioChannelDescription mChannelDescriptions[1];
+} AudioChannelLayout;
+enum {
+  kAudioChannelLayoutTag_UseChannelDescriptions = 0,
+  kAudioChannelLayoutTag_UseChannelBitmap = 1 << 16,
+  kAudioFormatProperty_ChannelLayoutForTag = 0x636D706C,    // 'cmpl'
+  kAudioFormatProperty_ChannelLayoutForBitmap = 0x636D7062, // 'cmpb'
+};
+OSStatus AudioFormatGetPropertyInfo(UInt32 inPropertyID, UInt32 inSpecifierSize, const void* inSpecifier,
+                                    UInt32* outPropertyDataSize);
+OSStatus AudioFormatGetProperty(UInt32 inPropertyID, UInt32 inSpecifierSize, const void* inSpecifier,
+                                UInt32* ioPropertyDataSize, void* outPropertyData);
 OSStatus ExtAudioFileSetProperty(ExtAudioFileRef inExtAudioFile,
                                  ExtAudioFilePropertyID inPropertyID, UInt32 inPropertyDataSize,
                                  const void* inPropertyData);

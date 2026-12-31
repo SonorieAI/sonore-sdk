@@ -18,7 +18,8 @@
 //   });
 //
 // Members named with two underscores are the host's way in; a page never
-// calls them, and they are not described here.
+// calls them, and they are not described here. What is described stays within
+// 1.x, and a minor version may add to it (docs/guides/versions.md).
 
 /** One of the plugin's parameters, as the page sees it. */
 interface SonoreParam {
@@ -57,6 +58,26 @@ interface SonoreParam {
   readonly curve: "log" | "linear";
   /** The parameter's display group, or null at the top level. */
   readonly group: string | null;
+  /** What the host says of the parameter, for its control to show, or null:
+   *  see SonoreIndication. */
+  readonly indication: SonoreIndication | null;
+}
+
+/** A hardware control the host mapped to a parameter, and its automation. Only
+ *  a CLAP host says either. Colours are "#rrggbbaa". */
+interface SonoreIndication {
+  readonly mapped: boolean;
+  /** The host's colour for the mapping, or null where it gave none. */
+  readonly mappingColor: string | null;
+  /** A few characters for the hardware control, or "". */
+  readonly label: string;
+  /** The mapping in words, for a tooltip, or "". */
+  readonly description: string;
+  readonly automation: "none" | "present" | "playing" | "recording" | "overriding";
+  /** The host's colour for the automation, or null where it gave none. */
+  readonly automationColor: string | null;
+  /** The one colour to use for a single mark, whatever the host gave. */
+  readonly color: string;
 }
 
 /** A parameter named by the parameter itself, its index, its id or its
@@ -113,6 +134,10 @@ interface Sonore {
    *  and value of the parameter that moved (-1 and 0 when none did). */
   on(callback: (values: SonoreValues, index: number, value: number) => void): void;
 
+  /** Called when the host says something new of a parameter: its index, and
+   *  what is now in its `indication`. */
+  onIndication(callback: (index: number, indication: SonoreIndication | null) => void): void;
+
   /** The output level up to thirty times a second while it moves: linear
    *  0..1 and in dB. A silent or steady signal sends nothing new, so this is
    *  not a clock. */
@@ -151,6 +176,12 @@ interface Sonore {
    *  given. */
   noteOn(note: number, velocity?: number): void;
   noteOff(note: number): void;
+  /** Any channel message, for what a note's on and off cannot say: a pitch
+   *  or modulation wheel, or MPE, a channel to each note. `status` is 0x80 to
+   *  0xEF with the channel in its low four bits, the data 0 to 127, and
+   *  anything else is ignored. A pitch bend is midi(0xE0, v & 127, v >> 7)
+   *  with v from 0 to 16383, 8192 at rest. */
+  midi(status: number, data1?: number, data2?: number): void;
   /** The notes sounding, as four 32-bit words: notes 0..31 in the first. */
   readonly notes: ReadonlyArray<number>;
   isNoteDown(note: number): boolean;
@@ -165,9 +196,17 @@ interface Sonore {
   captureKeys(on: boolean): void;
 
   /** A native file dialog. The answer arrives through onFile; an empty path
-   *  means the user cancelled, which is the common case. */
+   *  means the user cancelled, which is the common case. A double click asks
+   *  once: the same purpose again within a second is not a second dialog,
+   *  unless the first was answered. */
   chooseFile(purpose?: string, mode?: "open" | "save" | "folder"): void;
   onFile(callback: (purpose: string, path: string) => void): void;
+  /** The files of a drop, given to the plugin as if chosen in a dialog: call
+   *  it in a `drop` listener, and onFile answers with each path. One purpose
+   *  takes the first file; a list takes one file for each. The number of
+   *  files asked for, 0 when none were dropped. The page's `dragover` listener
+   *  has to call preventDefault(), as in any page, or there is no drop. */
+  loadDropped(event: DragEvent, purpose?: string | string[]): number;
 
   /** The HOST's menu for a control -- MIDI learn, automation -- at a point
    *  in the plugin window. */
@@ -185,6 +224,35 @@ interface Sonore {
   /** Factory presets, by name; loading one applies its values in the plugin. */
   readonly presets: ReadonlyArray<string>;
   loadPreset(index: number): void;
+
+  /** The user's own presets, by name: files, in a folder every instance of the
+   *  plugin shares. Empty until onPresets() has been called and answered. */
+  readonly userPresets: ReadonlyArray<SonoreUserPreset>;
+  /** The preset the sound is on, factory or the user's, and whether it has been
+   *  changed since. As userPresets, kept up to date once onPresets() is called. */
+  readonly currentPreset: Readonly<SonoreCurrentPreset>;
+  /** Called with both when either changes, whoever changed it. The first call
+   *  comes once the folder is read; in LV2 none does, so a page shows its
+   *  preset menu when it is called. */
+  onPresets(callback: (presets: ReadonlyArray<SonoreUserPreset>,
+                       current: Readonly<SonoreCurrentPreset>) => void): void;
+  /** Called with a sentence for the user when one of the calls below failed. */
+  onPresetError(callback: (reason: string) => void): void;
+  loadUserPreset(id: string): void;
+  /** Without a name, over the current preset, which must be the user's. With
+   *  one, as a new preset; a name that is taken is an error unless `replace`. */
+  saveUserPreset(name?: string, replace?: boolean): void;
+  renameUserPreset(id: string, name: string): void;
+  /** To the Recycle Bin or Trash; an error where there is none, unless `forever`. */
+  deleteUserPreset(id: string, forever?: boolean): void;
+  /** Beside it, as "<name> copy". */
+  duplicateUserPreset(id: string): void;
+  /** Asks the user for a preset file, copies it into the folder and loads it. */
+  importPreset(): void;
+  /** Asks the user where to, and writes the sound there as a preset file. */
+  exportPreset(): void;
+  /** The preset folder in Explorer, Finder or the file manager. */
+  showPresetFolder(): void;
 
   /** A value as the host's own readout shows it: "-6.0 dB", "1.25 kHz",
    *  "Bandpass". The parameter's current value when none is given. */
@@ -208,12 +276,34 @@ interface Sonore {
   onState(callback: (state: Readonly<Record<string, string>>) => void): void;
 
   /** The studio's skin API, in the shape a page written there expects. This
-   *  build serves no skins: an empty list, a null lookup, an empty style. */
+   *  build serves no skins: an empty list, a null lookup, an empty style. The
+   *  SDK's promise of compatibility leaves these five out. */
   readonly accent: string;
   readonly assets: Readonly<Record<string, string>>;
   readonly skins: ReadonlyArray<unknown>;
   skin(name: string): null;
   skinFrame(...args: unknown[]): Record<string, string>;
+}
+
+/** One of the user's presets. `id` is its file's name, and what the calls take. */
+interface SonoreUserPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly author: string;
+  readonly comment: string;
+  readonly category: string;
+  readonly tags: ReadonlyArray<string>;
+}
+
+/** The preset the sound is on. `kind` is '' for none; `index` is into `presets`
+ *  for a factory one, else -1; `id` is a user preset's, and empty for one that
+ *  is not in the folder. */
+interface SonoreCurrentPreset {
+  readonly kind: '' | 'factory' | 'user';
+  readonly index: number;
+  readonly id: string;
+  readonly name: string;
+  readonly modified: boolean;
 }
 
 interface Window {

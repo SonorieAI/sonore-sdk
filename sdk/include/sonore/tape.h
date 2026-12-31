@@ -122,6 +122,10 @@ public:
     driveWant_ = linear < 0.0f ? 0.0f : linear;
     if (glide_ <= 0.0f) drive_ = driveWant_;
   }
+  /** Divide the drive out again on the way out, so it changes the shape and not
+   *  the level; off by default. Here rather than after the oversampler, which
+   *  still holds a few samples of the old drive when the two change together. */
+  void setDriveCompensation(bool on) { compensate_ = on; }
   /** Coercivity k, in units of the anhysteretic scale: how WIDE the loop is.
    *  0..1 maps onto 0.3..2.0; 0.55 is the paper's 27/22 = 1.23. */
   void setWidth(float w) {
@@ -190,12 +194,26 @@ public:
    *  or infinite input leaves is flushed to zero rather than kept. */
   inline float process(float x) {
     if (drive_ != driveWant_) {
+      const float before = drive_;
       drive_ += (driveWant_ - drive_) * glide_;
+      // Too small a step for a float to take: the smallest there is (see Glide).
+      if (drive_ == before) drive_ = std::nextafter(drive_, driveWant_);
       if (std::fabs(driveWant_ - drive_) < 1e-5f * (1.0f + driveWant_)) drive_ = driveWant_;
+      // Turned down, with the output turned up to match: what a loud passage
+      // left on the tape would be turned up with it, and it was the sound of
+      // that drive. The field that made it goes too, or falling to where it now
+      // belongs it would swing the tape right through to the other side.
+      if (compensate_ && drive_ < before) {
+        m_ *= drive_ / before;
+        h1_ *= drive_ / before;
+      }
     }
     if (kNow_ != kWant_ || hNow_ != hWant_) {
+      const float kWas = kNow_, hWas = hNow_;
       kNow_ += (kWant_ - kNow_) * glide_;
       hNow_ += (hWant_ - hNow_) * glide_;
+      if (kNow_ == kWas) kNow_ = std::nextafter(kNow_, kWant_);
+      if (hNow_ == hWas) hNow_ = std::nextafter(hNow_, hWant_);
       // Snapped when close: a one-pole never quite arrives, and cook() per
       // sample for ever after would be paying for a movement that is over.
       if (std::fabs(kWant_ - kNow_) < 1e-4f) kNow_ = kWant_;
@@ -244,7 +262,7 @@ public:
       h1_ += sub;
     }
     h1_ = h;
-    return m_ * norm_;
+    return compensate_ && drive_ > 0.0f ? m_ * norm_ / drive_ : m_ * norm_;
   }
 
 private:
@@ -351,6 +369,7 @@ private:
   Solver solver_ = Solver::RK4;
   float drive_ = 1.0f, driveWant_ = 1.0f, kWant_ = 1.235f, hWant_ = 0.3f, kNow_ = 1.235f, hNow_ = 0.3f;
   float glide_ = 0.0f;
+  bool compensate_ = false;
   float k_ = 1.235f, c_ = 0.7f, norm_ = 1.7f, m_ = 0.0f, h1_ = 0.0f;
 };
 
@@ -378,7 +397,9 @@ enum class TapeEq {
  * 2x, the head's playback loss for the chosen speed, playback equalisation,
  * wow and flutter, makeup. Two of these for stereo -- they hold state and the
  * transports should not be shared. Rates up to 192 kHz: the transport ring
- * is sized for 4 ms + the deepest wobble at that rate.
+ * is sized for 4 ms + the deepest wobble at that rate. In a 44.1 kHz session
+ * the oversampler takes 0.9 dB off at 18 kHz and 3.6 at 20 (see OversamplerT),
+ * on top of the head's own loss.
  */
 class TapeSaturator {
 public:
@@ -389,8 +410,11 @@ public:
    *  gap and recorded depth in microns, up to 50; wow and flutter 0..1;
    *  makeup -24..24 dB; the solver and the EQ standard. The head filter and
    *  the equalisers are redesigned only when the speed, the head or the
-   *  standard change, so passing these every block is cheap. Before the
-   *  first process() a call lands at once rather than gliding. */
+   *  standard change, so passing these every block is cheap. A change that
+   *  brings the 3180 us low cut in or takes it out -- the standard switched to
+   *  or from NAB, or IEC with the speed crossing 11 ips -- mutes the machine
+   *  for about 30 ms, as stopping the tape to flip the switch would. Before
+   *  the first process() a call lands at once rather than gliding. */
   struct Parameters {
     float driveDb = 0.0f;       ///< into the loop, -24..36 dB; 0 dB = full scale at the knee
     float width = 0.55f;        ///< hysteresis loop width 0..1 (0.55 = the paper's k)
@@ -406,18 +430,26 @@ public:
     TapeEq eq = TapeEq::NAB;    ///< record/playback equalisation around the loop
   };
 
-  /** Prepare for a sample rate in Hz (1 or less means 48000): sets the
-   *  transport delay to 4 ms in whole samples and the 20 ms glides,
+  /** Prepare for a sample rate in Hz (1 or less means 48000, past 10 MHz
+   *  10 MHz): sets the transport delay to 4 ms in whole samples and the 20 ms glides,
    *  redesigns the head FIR and the equalisers for the current parameters,
    *  and reset()s. Call it before the first process() and again on a rate
    *  change: a machine that has had neither this nor setParameters() has no
    *  head-filter taps yet and plays silence. No allocation, but the designs
    *  cost thousands of transcendentals: call it from prepare, not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr);
+    // The transport's reach -- 4 ms plus the deepest wow and flutter -- must
+    // fit its delay line, or the read was clamped: at 384 kHz the wow
+    // flattened at its peaks, and past 512 kHz the 4 ms itself did not fit
+    // and the latency reported was longer than the delay. Past where it fits
+    // (about 650 kHz) the machine's times shrink together, so what is
+    // reported is still what is heard.
+    const float reach = (kNominalSeconds + kWowSeconds + kFlutterSeconds) * sr_;
+    fit_ = reach > (float) (kTransportSamples - 3) ? (float) (kTransportSamples - 3) / reach : 1.0f;
     // 4 ms, rounded to a whole sample so the unmodulated read is exact and
     // the reported latency is the real one.
-    nominal_ = (float) (int) (0.004f * sr_ + 0.5f);
+    nominal_ = (float) (int) (kNominalSeconds * sr_ * fit_ + 0.5f);
     if (nominal_ < 8.0f) nominal_ = 8.0f;
     // The flutter's noise component: pink noise smoothed to ~15 Hz.
     noiseCoef_ = 1.0f - std::exp(-2.0f * kPi * 15.0f / sr_);
@@ -427,6 +459,7 @@ public:
     // that jumps is a click -- wow 0 -> 0.5 stepped the output 35 times its
     // largest natural step, makeup +6 dB twice.
     loop_.shaper().setGlide(0.02f * 2.0f * sr_);
+    loop_.shaper().setDriveCompensation(true);
     gainSmooth_.setup(sr_, 20.0f);
     wowSmooth_.setup(sr_, 20.0f);
     flutterSmooth_.setup(sr_, 20.0f);
@@ -439,6 +472,9 @@ public:
    *  on their targets, and the next setParameters() lands at once again
    *  until process() runs. No allocation. */
   void reset() {
+    if (eqPending_) eq_.design(sr_, designedEq_, designedIps_);
+    eqPending_ = false;
+    duck_ = 1.0f;
     loop_.reset();
     loop_.shaper().reset();
     loss_.reset();
@@ -448,9 +484,11 @@ public:
     flutterPhase_[0] = flutterPhase_[1] = 0.0f;
     noiseZ_ = 0.0f;
     dcX1_ = dcY1_ = 0.0f;
-    gainSmooth_.snap(driveComp_ * makeup_);
+    gainSmooth_.snap(makeup_);
     wowSmooth_.snap(wowDepth_);
     flutterSmooth_.snap(flutterDepth_);
+    // The noise as well, or the same song bounced twice is two different files.
+    flutterNoise_.setSeed(kDefaultSeed);
     running_ = false;
   }
 
@@ -460,7 +498,11 @@ public:
    *  head FIR and equalisers are redesigned only when the speed, the head
    *  geometry or the standard changed -- a CPU spike on that block, no
    *  allocation -- so calling this every block with the same values is
-   *  cheap. */
+   *  cheap. While the speed or the head geometry is automated, that is on
+   *  every call: at 192 kHz about the work of 128 samples of process().
+   *  An equaliser that gains or loses its low cut goes in once the input
+   *  has been faded out and the tape has run empty; another change before
+   *  then replaces the one that is waiting. */
   void setParameters(const Parameters& p) {
     params_ = p;
     // Drive is compensated on the way out: turning it up pushes further into
@@ -469,7 +511,6 @@ public:
     // of it is saturation), which is what makeupDb is for.
     const float drive = dbToGain(clampf(p.driveDb, -24.0f, 36.0f));
     loop_.shaper().setDrive(drive);
-    driveComp_ = 1.0f / drive;
     loop_.shaper().setWidth(p.width);
     loop_.shaper().setHysteresis(p.hysteresis);
     loop_.shaper().setSolver(p.accurate ? JilesAtherton::Solver::NewtonRaphson : JilesAtherton::Solver::RK4);
@@ -490,13 +531,23 @@ public:
       designedThickness_ = thickness;
     }
     if (sr_ != designedSr_ || ips != designedIps_ || p.eq != designedEq_) {
-      eq_.design(sr_, p.eq, ips);
+      // The low cut is 20 dB on the way in and as much back on the way out.
+      // Brought in or taken out in one sample, what was between the two had
+      // been recorded with the one and was played with the other: a bass note
+      // came out 10 dB over itself, or stepped. So the tape runs empty first.
+      if (running_ && sr_ == designedSr_ &&
+          (eqPending_ || Equalisation::cutsLow(p.eq, ips) != (eq_.t1_ > 0.0))) {
+        eqPending_ = true;
+      } else {
+        eq_.design(sr_, p.eq, ips);
+        eqPending_ = false;
+      }
       designedEq_ = p.eq;
     }
     designedSr_ = sr_;
     designedIps_ = ips;
-    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * 0.002f * sr_;
-    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * 0.0003f * sr_;
+    wowDepth_ = clampf(p.wow, 0.0f, 1.0f) * kWowSeconds * sr_ * fit_;
+    flutterDepth_ = clampf(p.flutter, 0.0f, 1.0f) * kFlutterSeconds * sr_ * fit_;
     makeup_ = dbToGain(clampf(p.makeupDb, -24.0f, 24.0f));
     // Until the first process() these are settings, and they land: set after
     // setSampleRate() -- the plugin flow -- +18 dB of drive glided in from
@@ -511,6 +562,7 @@ public:
    *  late by latencySamples(). No allocation and no lock. */
   inline float process(float x) {
     running_ = true;
+    if (eqPending_ || duck_ < 1.0f) x *= duck();
     // Record equalisation, then the loop at 2x -- its RK4 wants the field to
     // move a little per step -- then the head, then playback equalisation.
     float y = loop_.process(eq_.record(x));
@@ -550,7 +602,7 @@ public:
                           ? transport_.readCubic(nominal_ + wow + flutter)
                           : transport_.read(nominal_);
     transport_.write(y);
-    return out * gainSmooth_.next(driveComp_ * makeup_);
+    return out * gainSmooth_.next(makeup_);
   }
 
   /** The transport delay, the oversampler and the loss FIR, which the host
@@ -561,7 +613,8 @@ public:
    *  closed-form curve, for checking the filter against the physics. */
   float headLossDb(float hz) const { return loss_.targetDb(hz); }
   /** The record equalisation's gain at `hz`, in dB: what the TAPE sees over
-   *  what came in. Zero with the equalisation off. */
+   *  what came in. Zero with the equalisation off. Of the equaliser that is
+   *  in: one waiting for the tape to run empty (see setParameters()) is not. */
   float recordEmphasisDb(float hz) const { return eq_.recordDb(hz); }
   /** The same, as this rate's digital sections actually realise it. */
   float recordEmphasisBuiltDb(float hz) const { return eq_.recordBuiltDb(hz); }
@@ -575,8 +628,41 @@ public:
   const JilesAtherton& loop() const { return loop_.shaper(); }
 
 private:
-  static constexpr int kTransportSamples = 2048; // 4 ms + 2.3 ms of wobble at 192 kHz
+  // 4 ms + 2.3 ms of wobble at 384 kHz (2419 samples), the highest rate the
+  // SDK is tested at; it held 2048, enough for 192 kHz only.
+  static constexpr int kTransportSamples = 4096;
+  static constexpr float kNominalSeconds = 0.004f, kWowSeconds = 0.002f, kFlutterSeconds = 0.0003f;
   static constexpr float kDcCornerHz = 5.0f;
+  static constexpr float kDuckSeconds = 0.005f, kDuckHoldSeconds = 0.015f;
+
+  /** The input's gain around an equaliser that is waiting: down to nothing,
+   *  held there until the loop, the head and the old playback side are empty,
+   *  then the new one in and up again. The input and not the output: a loop
+   *  that starts again on a note under way keeps an offset from it, which the
+   *  playback side's 20 dB at DC makes a thump of its own. */
+  float duck() {
+    const float step = 1.0f / (kDuckSeconds * sr_);
+    if (eqPending_) {
+      if (duck_ > 0.0f) {
+        duck_ -= step;
+        if (duck_ <= 0.0f) {
+          duck_ = 0.0f;
+          duckHold_ = loop_.latencySamples() + loss_.latencySamples() + (int) (kDuckHoldSeconds * sr_);
+        }
+      } else if (--duckHold_ <= 0) {
+        eqPending_ = false;
+        eq_.design(sr_, designedEq_, designedIps_);
+        eq_.reset();
+        loop_.reset();
+        loss_.reset();
+        dcX1_ = 0.0f; // and not dcY1_, so that what is still dying away goes on doing so
+      }
+    } else {
+      duck_ += step;
+      if (duck_ > 1.0f) duck_ = 1.0f;
+    }
+    return duck_ * duck_ * (3.0f - 2.0f * duck_);
+  }
 
   /** Spacing, thickness and gap losses as one linear-phase FIR. */
   struct HeadLoss {
@@ -622,10 +708,24 @@ private:
         const double w = ((double) q + 0.5) * dw;
         mag[q] = (double) magnitude((float) (w / (2.0 * pi) * (double) sr), v, d, g, t);
       }
+      // Its cosines are all of whole multiples of dw / 2, so they come out of
+      // a table of half a turn; and the grid's upper half has the lower
+      // half's over again, negated for the odd taps. A std::cos for every
+      // tap at every point was 66,000 of them at 192 kHz: with the speed
+      // automated, a 64-frame block took twice as long as it lasts.
+      const int half = 2 * grid; // steps of dw / 2 in half a turn
+      double cosine[4 * kMaxTaps + 1];
+      for (int j = 0; j <= half; ++j) cosine[j] = std::cos((double) j * pi / (double) half);
       double sum = 0.0;
       for (int k = 0; k <= centre; ++k) {
         double acc = 0.0;
-        for (int q = 0; q < grid; ++q) acc += mag[q] * std::cos(((double) q + 0.5) * dw * (double) (k - centre));
+        const int m = centre - k;
+        const double mirror = (m & 1) != 0 ? -1.0 : 1.0;
+        for (int q = 0, at = m; q < grid / 2; ++q) { // at is (2q + 1) m, less whole turns
+          acc += (mag[q] + mirror * mag[grid - 1 - q]) * cosine[at <= half ? at : 2 * half - at];
+          at += 2 * m;
+          if (at >= 2 * half) at -= 2 * half;
+        }
         const double win = 0.5 - 0.5 * std::cos(2.0 * pi * (double) (k + 1) / (double) (count_ + 1));
         const double tap = acc * dw / pi * win;
         taps_[k] = taps_[count_ - 1 - k] = (float) tap;
@@ -778,17 +878,27 @@ private:
      *  bucket nearest `ips`; a standard with no term at that speed bypasses
      *  its sections. No allocation. */
     void design(float sr, TapeEq eq, float ips) {
+      const double fittedT2 = t2_, fittedFs = fs_;
       t1_ = t2_ = 0.0;
       if (eq != TapeEq::Off) timeConstants(eq, ips, t1_, t2_);
       const double pi = 3.14159265358979323846;
+      // The corner held under 0.45 of the rate, which moves nothing above
+      // 112 Hz: at Nyquist tan() passes pi/2 and turns negative, and at a
+      // 100 Hz rate the NAB 50 Hz corner put the playback poles outside the
+      // unit circle -- the output ran to 1e7.
       auto warp = [&](double tau) {
         const double w = 1.0 / tau;
-        return w / std::tan(w / (2.0 * (double) sr));
+        const double half = w / (2.0 * (double) sr);
+        return w / std::tan(half < 0.45 * pi ? half : 0.45 * pi);
       };
       fs_ = (double) sr;
       if (t2_ > 0.0) {
-        recordHf_.fitted(t2_, t2_ / kLimit, fs_, 1.0);
-        playHf_.inverseOf(recordHf_);
+        // The fit in place is still the one, while the speed moves within
+        // its bucket: the search was run again on every block of a ramp.
+        if (t2_ != fittedT2 || fs_ != fittedFs) {
+          recordHf_.fitted(t2_, t2_ / kLimit, fs_, 1.0);
+          playHf_.inverseOf(recordHf_);
+        }
       } else {
         recordHf_.bypass();
         playHf_.bypass();
@@ -803,6 +913,12 @@ private:
         playLf_.bypass();
       }
       (void) pi;
+    }
+    /** Whether a standard has the 3180 us low cut at a speed. */
+    static bool cutsLow(TapeEq eq, float ips) {
+      double t1 = 0.0, t2 = 0.0;
+      if (eq != TapeEq::Off) timeConstants(eq, ips, t1, t2);
+      return t1 > 0.0;
     }
     /** The standards' time constants, seconds, for the nearest tape speed.
      *  Zero means no term. */
@@ -861,12 +977,19 @@ private:
   PinkNoise flutterNoise_;
   Parameters params_{};
   float sr_ = 48000.0f, nominal_ = 192.0f, noiseCoef_ = 0.002f;
-  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f, driveComp_ = 1.0f;
+  float fit_ = 1.0f; ///< the transport's times against what its delay line holds (setSampleRate)
+  float wowDepth_ = 0.0f, flutterDepth_ = 0.0f, makeup_ = 1.0f;
   /** What the head FIR and equalisers were last designed for; zero until the
    *  first design, so that one always happens. */
   float designedSr_ = 0.0f, designedIps_ = 0.0f, designedSpacing_ = -1.0f;
   float designedGap_ = 0.0f, designedThickness_ = 0.0f;
   TapeEq designedEq_ = TapeEq::Off;
+  /** The equaliser designedEq_ and designedIps_ name is not in yet: it waits
+   *  for the tape to run empty. duck_ is where the input's fade is, 1 with
+   *  nothing waiting, and duckHold_ the samples of silence left. */
+  bool eqPending_ = false;
+  float duck_ = 1.0f;
+  int duckHold_ = 0;
   float wowPhase_ = 0.0f, flutterPhase_[2] = {0.0f, 0.0f}, noiseZ_ = 0.0f;
   float dcR_ = 0.9993f, dcX1_ = 0.0f, dcY1_ = 0.0f;
   Smooth gainSmooth_, wowSmooth_, flutterSmooth_;

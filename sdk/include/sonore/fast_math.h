@@ -66,7 +66,10 @@ inline float fastTanh(float x) {
  * over the whole range would need far more terms for the same error.
  */
 inline float fastExp(float x) {
-  if (x < -87.0f) return 0.0f;   // below this a float underflows to zero anyway
+  // Below this a float underflows to zero anyway. Written so NaN is caught
+  // too: it passed both tests, and the power of two below was built from
+  // (int32_t) NaN, which is undefined -- in practice a stray power.
+  if (!(x >= -87.0f)) return 0.0f;
   if (x > 88.0f) return 3.4e38f; // and above it, to infinity
   // log2(e), so the integer part is a power of TWO and can be written straight
   // into the exponent field.

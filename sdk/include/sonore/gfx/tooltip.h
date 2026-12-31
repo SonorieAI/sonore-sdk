@@ -252,6 +252,7 @@ public:
     startW_ = currentW_;
     startH_ = currentH_;
     dragging_ = true;
+    repaint(); // it is drawn as held
   }
 
   void mouseDrag(const MouseEvent& e) override {
@@ -268,7 +269,10 @@ public:
     if (onResize) onResize(w, h);
   }
 
-  void mouseUp(const MouseEvent&) override { dragging_ = false; }
+  void mouseUp(const MouseEvent&) override {
+    dragging_ = false;
+    repaint();
+  }
 
   void paint(Graphics& g) override {
     lookAndFeel().drawResizableCorner(g, localBounds(), hovered_ || dragging_);

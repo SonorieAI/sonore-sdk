@@ -37,8 +37,8 @@ struct Voice {
   void noteOff() { env.noteOff(); }
   bool isActive() const { return env.isActive(); }
   float render() { return osc.saw() * env.getNextSample() * velocity; }
-  // And this one because it exists: All Sound Off (CC 120) silences the
-  // voice at once instead of releasing it. A voice may have more -- stereo,
+  // And this one because it exists: All Sound Off (CC 120) and a reset
+  // silence the voice at once instead of releasing it. A voice may have more -- stereo,
   // legato, per-note bend and pressure; see the SDK's MIDI guide.
   void kill() { env.reset(); }
 };
@@ -55,11 +55,10 @@ struct SonoreDsp {
   // It may also run on the audio thread (see the SDK README, "What runs
   // where"), so it allocates nothing.
   void prepare(const sonore::ProcessSpec& spec) {
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill(); // a host that re-prepares sends no note-offs
-      voices.voice(i).setSampleRate((float) spec.sampleRate);
-    }
-    voices.allNotesOff();
+    // Every voice silent and the pedals up: a host that prepares again sends
+    // no note-offs for what was held.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate((float) spec.sampleRate);
     voices.setSampleRate(spec.sampleRate); // a stolen voice fades out over 2 ms
     levelSm.setup((float) spec.sampleRate, 20.0f);
     lastAttack = lastRelease = -1.0f;
@@ -92,9 +91,8 @@ struct SonoreDsp {
     }
   }
 
-  // A host's voice meter.
+  // How many voices there are, for a host that shows it.
   int voiceCapacity() const { return voices.kNumVoices; }
-  int activeVoices() const { return voices.activeVoices(); }
 };
 
 #include <sonore/plugin.h>

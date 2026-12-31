@@ -92,6 +92,7 @@ public:
     // sat off the left edge, and the field looked empty.
     scrollIntoView();
     repaint();
+    history_.textSet(text_);
     if (notify && onTextChange) onTextChange(getText());
   }
 
@@ -113,7 +114,9 @@ public:
    *  change. */
   bool setAccessibleText(const std::string& utf8) override {
     if (!isEnabled() || readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
     return replaceInputRange(0, text_.size(), fromUtf8(utf8));
   }
 
@@ -144,7 +147,11 @@ public:
     const bool erased = end > start;
     text_.erase(text_.begin() + (long) start, text_.begin() + (long) end);
     size_t at = start;
+    uint32_t before = 0;
     for (uint32_t c : with) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
       if (c < 0x20 || c == 0x7f || !isAllowed(c)) continue;
       if (maxLength_ > 0 && (int) text_.size() >= maxLength_) break;
@@ -266,7 +273,11 @@ public:
     // must leave the selection it would have replaced. Deleting first erased
     // a selected number when letters were pasted over it, silently.
     std::vector<uint32_t> accepted;
+    uint32_t before = 0;
     for (uint32_t c : fromUtf8(incoming)) {
+      const bool sameBreak = c == '\n' && before == '\r'; // CR LF is one break
+      before = c;
+      if (sameBreak) continue;
       // A newline becomes a space rather than being dropped: pasting two lines
       // into a one-line field should give both words, not one.
       if (c == '\n' || c == '\r' || c == '\t') c = ' ';
@@ -290,13 +301,30 @@ public:
     return any;
   }
 
+  // ── Undo ─────────────────────────────────────────────────────────────────
+
+  /** Take back the last edit the user made, or the last word typed, and put
+   *  the caret there; Ctrl+Z. setText with another text clears what can be
+   *  undone. Reported by onTextChange. False when there is nothing to take
+   *  back or the field is read-only. */
+  bool undo() { return stepHistory(true); }
+  /** Put back what undo() took; Ctrl+Shift+Z or Ctrl+Y. */
+  bool redo() { return stepHistory(false); }
+  /** Whether undo() has an edit to take back. */
+  bool canUndo() const { return history_.canUndo(); }
+  /** Whether redo() has an edit to put back. */
+  bool canRedo() const { return history_.canRedo(); }
+
   // ── Keyboard ─────────────────────────────────────────────────────────────
 
-  bool keyPressed(const KeyPress& key) override {
+  bool keyPressed(const KeyPress& pressed) override {
     if (!isEnabled()) return false;
+    const KeyPress key = detail::textFieldKey(pressed);
     // An input method consumes the keys while it composes; one that reaches
     // the field anyway commits the composition before it edits anything.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return true;
 
     switch (key.keyCode) {
       case KeyPress::Left:
@@ -304,12 +332,12 @@ public:
         // moving by one -- left goes to its start, right to its end. That is
         // what every text field on every desktop does, and a field that moved
         // by one instead feels broken in a way people cannot name.
-        if (hasSelection() && !key.shiftDown) collapseSelection(/*toStart=*/true);
-        else moveCaret((int) layout().previousStop((size_t) caret_), key.shiftDown);
+        if (hasSelection() && !key.shiftDown && !key.ctrlDown) collapseSelection(/*toStart=*/true);
+        else moveCaret(key.ctrlDown ? previousWord(caret_) : previousStop(caret_), key.shiftDown);
         return true;
       case KeyPress::Right:
-        if (hasSelection() && !key.shiftDown) collapseSelection(/*toStart=*/false);
-        else moveCaret((int) layout().nextStop((size_t) caret_), key.shiftDown);
+        if (hasSelection() && !key.shiftDown && !key.ctrlDown) collapseSelection(/*toStart=*/false);
+        else moveCaret(key.ctrlDown ? nextWord(caret_) : nextStop(caret_), key.shiftDown);
         return true;
       case KeyPress::Home:
       case KeyPress::Up:
@@ -328,13 +356,14 @@ public:
           // second letter or a family's last member left behind would draw
           // as something else.
           int from = caret_ - 1;
-          const int start = (int) layout().previousStop((size_t) caret_);
+          const int start = previousStop(caret_);
           for (int i = start; i < caret_; ++i)
             if (detail::shaping::isEmojiPart(text_[(size_t) i])) from = start;
+          if (key.ctrlDown) from = previousWord(caret_);
           text_.erase(text_.begin() + from, text_.begin() + caret_);
           caret_ = from;
           selectionAnchor_ = caret_;
-        }
+        } else return true; // nothing before the caret, so nothing changed
         changed();
         return true;
       case KeyPress::Delete:
@@ -344,7 +373,8 @@ public:
         // left behind would be drawn on a dotted circle.
         else if (caret_ < (int) text_.size())
           text_.erase(text_.begin() + caret_,
-                      text_.begin() + (long) (std::min)(layout().nextStop((size_t) caret_), text_.size()));
+                      text_.begin() + (key.ctrlDown ? nextWord(caret_) : nextStop(caret_)));
+        else return true;
         changed();
         return true;
       case KeyPress::Return:
@@ -364,8 +394,10 @@ public:
     }
 
     // Ctrl on Windows and Linux, and this SDK maps Command to the same flag on
-    // macOS, so one branch covers all three.
-    if (key.ctrlDown) {
+    // macOS, so one branch covers all three. Not with Alt as well: on many
+    // Windows layouts the left-hand pair types a character, as AltGr does --
+    // and one that was A selected everything, for the next key to replace.
+    if (key.ctrlDown && !key.altDown) {
       switch (key.character) {
         case 'a':
         case 'A':
@@ -377,8 +409,9 @@ public:
           return true;
         case 'x':
         case 'X':
-          if (!readOnly_) {
-            copyToClipboard();
+          // Only what got there. Another program can be holding the clipboard, and
+          // then this was a Delete.
+          if (!readOnly_ && hasSelection() && copyToClipboard()) {
             deleteSelection();
             changed();
           }
@@ -387,6 +420,18 @@ public:
         case 'V':
           if (!readOnly_) pasteFromClipboard();
           return true;
+        case 'z':
+        case 'Z':
+        case 'y':
+        case 'Y': {
+          // With nothing of the field's own to undo, or redo, the key is the
+          // editor's or the host's, as it was; after a last step back it is
+          // still the field's, or one press too many undid a knob.
+          if (readOnly_ || !(canUndo() || canRedo())) return false;
+          const bool forward = key.shiftDown || key.character == 'y' || key.character == 'Y';
+          stepHistory(!forward);
+          return true;
+        }
         default:
           break;
       }
@@ -411,7 +456,9 @@ public:
   void focusLost() override {
     // What was being composed is what the user was typing: committed, as
     // every platform's own fields do, before the value is reported.
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
     // The other way a person commits a value: type it, then click elsewhere. A
     // field that only reported on Return would silently discard that. Last:
     // the handler is its owner's code, and committing a colour or a file name
@@ -425,26 +472,34 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
     commitComposition();
+    if (here.deleted) return;
+    history_.endRun();
     const int at = indexAt(e.position.x);
     // A double click selects everything, which for a single-line field is what
     // "select the word under the cursor" degenerates to anyway.
-    if (e.clickCount >= 2) {
+    //
+    // And the hand is never still between the press and the release, so what
+    // moves before it is not a drag: it took half the selection away again.
+    selecting_ = e.clickCount < 2;
+    if (!selecting_) {
       selectAll();
       return;
     }
     caret_ = at;
-    selectionAnchor_ = at;
+    if (!e.shiftDown) selectionAnchor_ = at; // with it, everything up to here
     repaint();
   }
 
   void mouseDrag(const MouseEvent& e) override {
-    if (!isEnabled()) return;
+    if (!isEnabled() || !selecting_) return;
     const int at = indexAt(e.position.x);
     if (at == caret_) return;
     // The anchor stays where the press was, so dragging back past it selects
     // the other way without the selection collapsing.
     caret_ = at;
+    scrollIntoView(); // past the edge is how the rest of a long text is reached
     repaint();
   }
 
@@ -534,6 +589,11 @@ protected:
 
 private:
   void changed() {
+    history_.edited(text_);
+    report();
+  }
+
+  void report() {
     scrollIntoView();
     repaint();
     if (onTextChange) onTextChange(getText());
@@ -547,12 +607,51 @@ private:
 
   size_t shownCaret() const { return TextInputSession::shownCaret(*this, (size_t) caret_); }
 
-  void insert(uint32_t c) {
-    if (hasSelection()) deleteSelectionQuiet();
-    if (maxLength_ > 0 && (int) text_.size() >= maxLength_) return;
-    text_.insert(text_.begin() + caret_, c);
-    ++caret_;
+  /** Where the caret goes from here, a character at a time. A field with no
+   *  font has nothing laid out to ask, and is typed in all the same. */
+  int nextStop(int index) const { return nextStop(layout(), index); }
+  int previousStop(int index) const { return previousStop(layout(), index); }
+  int nextStop(const CharacterLayout& chars, int index) const {
+    const int size = (int) text_.size();
+    if (chars.size() == 0) return index < size ? index + 1 : size;
+    return (std::min)((int) chars.nextStop((size_t) index), size);
+  }
+  static int previousStop(const CharacterLayout& chars, int index) {
+    if (chars.size() == 0) return index > 0 ? index - 1 : 0;
+    return (int) chars.previousStop((size_t) index);
+  }
+  int nextWord(int index) const {
+    const CharacterLayout chars = layout();
+    return (int) detail::nextWordStop(text_, (size_t) index,
+                                      [&](size_t i) { return (size_t) nextStop(chars, (int) i); });
+  }
+  int previousWord(int index) const {
+    const CharacterLayout chars = layout();
+    return (int) detail::previousWordStop(text_, (size_t) index,
+                                          [&](size_t i) { return (size_t) previousStop(chars, (int) i); });
+  }
+
+  bool stepHistory(bool back) {
+    if (readOnly_) return false;
+    detail::DeletionWatch here(this); // the commit calls onTextChange, which may delete the field
+    commitComposition();
+    if (here.deleted) return true;
+    if (!history_.step(back, text_, &caret_)) return false;
     selectionAnchor_ = caret_;
+    report();
+    return true;
+  }
+
+  void insert(uint32_t c) {
+    const bool replaced = hasSelection();
+    deleteSelectionQuiet();
+    if (maxLength_ <= 0 || (int) text_.size() < maxLength_) {
+      text_.insert(text_.begin() + caret_, c);
+      ++caret_;
+      selectionAnchor_ = caret_;
+    } else if (!replaced) {
+      return;
+    }
     changed();
   }
 
@@ -571,6 +670,7 @@ private:
    *  dead and a plain Left over a selection moved by one character instead of
    *  collapsing. Out here it cannot be written that way. */
   void collapseSelection(bool toStart) {
+    history_.endRun();
     caret_ = toStart ? selectionStart() : selectionEnd();
     selectionAnchor_ = caret_;
     scrollIntoView();
@@ -578,6 +678,7 @@ private:
   }
 
   void moveCaret(int to, bool extendSelection) {
+    history_.endRun();
     const int clamped = to < 0 ? 0 : (to > (int) text_.size() ? (int) text_.size() : to);
     caret_ = clamped;
     if (!extendSelection) selectionAnchor_ = caret_;
@@ -607,9 +708,10 @@ private:
 
   /** Keep the caret inside the visible part of a string longer than the field.
    *  Without this, typing past the right edge carries on into pixels nobody
-   *  can see and the user is typing blind. */
+   *  can see and the user is typing blind. The caret is one wide and drawn
+   *  from its x on, so it needs that much room at the right edge. */
   void scrollIntoView() {
-    const float inner = localBounds().w - kPadding * 2.0f;
+    const float inner = localBounds().w - kPadding * 2.0f - 1.0f;
     if (inner <= 0.0f) return;
     const CharacterLayout chars = layout();
     const float caretX = chars.caretX(shownCaret());
@@ -699,7 +801,9 @@ private:
   int selectionAnchor_ = 0;
   int maxLength_ = 0;
   float scrollX_ = 0.0f;
+  bool selecting_ = false; // the press began a drag, rather than a double click
   bool readOnly_ = false;
+  detail::TextFieldHistory history_;
 };
 
 } // namespace gfx

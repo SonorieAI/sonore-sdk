@@ -25,6 +25,8 @@
 //
 // The circuit runs at 4x: BJT clipping is tanh-shaped, and measured, the
 // folded products of a hot bright tone stay under the harness's gate there.
+// In a 44.1 kHz session the oversampler takes 0.9 dB off at 18 kHz and 3.6 at
+// 20 (see OversamplerT).
 //
 // Included by dsp.h.
 #pragma once
@@ -36,6 +38,43 @@
 
 namespace sonore {
 
+namespace potdetail {
+/** How often a pot on its way is moved, in samples at the host's rate. */
+inline constexpr int kMoveEvery = 16;
+/** The share of the way each move takes, for TurnedPot's two steps of 20 ms. */
+inline double moveShare(float sr) { return 1.0 - std::exp(-(double) kMoveEvery / (0.02 * (double) sr)); }
+
+/**
+ * A pot inside a circuit, turned while audio runs. Moved in one sample it
+ * steps whatever it carries: a fuzz's bias came out at +7 dBFS on silence.
+ * So the wiper follows a hand that follows the setting, both one-pole: it sets
+ * off and arrives softly, nine tenths of the way in about 80 ms, and a knob
+ * that is dragged stays 40 ms behind.
+ */
+struct TurnedPot {
+  double target; ///< where the setting is
+  double hand;   ///< on its way there
+  double wiper;  ///< where the circuit has it, following the hand
+  /** A pot resting at `at`. */
+  explicit TurnedPot(double at) : target(at), hand(at), wiper(at) {}
+  /** A new setting: a movement while audio is `running`, else it lands. */
+  void set(double v, bool running) {
+    target = v;
+    if (!running) land();
+  }
+  /** At the setting now. */
+  void land() { hand = wiper = target; }
+  /** Still on its way. */
+  bool moving() const { return wiper != target || hand != target; }
+  /** The next move; the last one ends exactly on the setting. */
+  void move(double share) {
+    hand += (target - hand) * share;
+    wiper += (hand - wiper) * share;
+    if (std::fabs(target - hand) < 1e-5 && std::fabs(target - wiper) < 1e-5) land();
+  }
+};
+} // namespace potdetail
+
 /**
  * The Fuzz Face pedal as its circuit: two germanium PNP transistors with the
  * Dallas Arbiter part values, solved whole by circuit.h's nodal engine at 4x
@@ -45,11 +84,11 @@ namespace sonore {
  * +/-1 V, and the output is the volume pot's wiper. Call setSampleRate() in
  * prepare() and report latencySamples() to the host. Fuzz and volume are
  * 0..1 of the pots' travel, the source impedance is in ohms. The setters and
- * process() run on the audio thread. The same value again costs nothing; a
- * new one moves a resistor, which re-factorises the circuit's matrix on the
- * next sample, so set the pots once a block rather than per sample. Before
- * audio runs a knob re-solves the operating point, so a pedal loaded with
- * its settings starts quiet; once it runs the circuit moves with the knob.
+ * process() run on the audio thread. Before audio runs a knob re-solves the
+ * operating point, so a pedal loaded with its settings starts quiet. Once it
+ * runs a new value is a knob being turned: it takes about a tenth of a second
+ * to arrive, the circuit moving with it and its matrix re-factorised every 16
+ * samples meanwhile. The same value again costs nothing.
  */
 class FuzzFace {
 public:
@@ -61,31 +100,35 @@ public:
    *  below is taken as 48 kHz. Resets the state (see reset()). From
    *  prepare(), not per block. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     os_.shaper().ckt.setSampleRate((double) sr_ * (double) factor());
+    share_ = potdetail::moveShare(sr_);
     reset();
   }
   // The knobs. Turned before audio runs -- the plugin flow: prepare, then
   // the parameters -- the operating point is solved again for them. It was
   // solved in setSampleRate() for whatever the pots held then, so every
   // freshly loaded pedal with the fuzz below full thumped at +7 dBFS when
-  // playback started. The same value again is no change at all.
+  // playback started. The same value again is no change at all. Turned while
+  // it runs, the fuzz put the same thump out in one sample: the pot carries
+  // Q2's emitter current. The other two clicked under a note, so all three are
+  // moved as a hand would (TurnedPot).
 
   /** The fuzz pot, 0..1: how much of Q2's emitter resistance is bypassed. */
   void setFuzz(float amount) {
     const float f = clampf(amount, 0.0f, 1.0f);
     if (f == fuzz_) return;
     fuzz_ = f;
-    applyFuzz();
-    settle();
+    fuzzPot_.set((double) f, running_);
+    turned();
   }
   /** The volume pot, 0..1. */
   void setVolume(float amount) {
     const float v = clampf(amount, 0.0f, 1.0f);
     if (v == vol_) return;
     vol_ = v;
-    applyVolume();
-    settle();
+    volumePot_.set((double) v, running_);
+    turned();
   }
   /** What is driving it: a guitar pickup is 5k .. 40k, a line out is tens
    *  of ohms. The fuzz cleans up into a high impedance -- that is the
@@ -94,13 +137,17 @@ public:
     const float r = clampf(ohms, 1.0f, 1e6f);
     if (r == source_) return;
     source_ = r;
-    os_.shaper().ckt.setResistor(rs_, (double) source_);
-    settle();
+    sourcePot_.set(std::log((double) r), running_);
+    turned();
   }
-  /** Clears the oversampler and solves the circuit's operating point for a
-   *  silent input, so the next sample starts from rest. Until process()
-   *  runs again, a knob change re-solves it too. */
+  /** Clears the oversampler, lands the knobs on their settings and solves the
+   *  circuit's operating point for a silent input, so the next sample starts
+   *  from rest. Until process() runs again, a knob change re-solves it too. */
   void reset() {
+    fuzzPot_.land();
+    volumePot_.land();
+    sourcePot_.land();
+    applyPots();
     os_.reset();
     running_ = false;
   }
@@ -113,6 +160,12 @@ public:
   /** One volt per unit: a full-scale sample swings the input +/-1 V. */
   inline float process(float x) {
     running_ = true;
+    if (moving_ && --untilMove_ <= 0) {
+      fuzzPot_.move(share_);
+      volumePot_.move(share_);
+      sourcePot_.move(share_);
+      applyPots();
+    }
     return os_.process(x);
   }
 
@@ -180,29 +233,37 @@ private:
     rv_ = c.addResistor(nVw, 0, 500e3);
     os_.shaper().nC2 = nC2;
     os_.shaper().nOut = nVw;
-    applyFuzz();
-    applyVolume();
+    applyPots();
   }
 
-  void applyFuzz() {
+  /** The pots' resistances into the netlist, as far as they have come. */
+  void applyPots() {
     auto& c = os_.shaper().ckt;
-    c.setResistor(ra_, (1.0 - (double) fuzz_) * 1000.0 + 1.0);
-    c.setResistor(rb_, (double) fuzz_ * 1000.0 + 1.0);
-  }
-  void applyVolume() {
-    auto& c = os_.shaper().ckt;
-    c.setResistor(rt_, (1.0 - (double) vol_) * 500e3 + 1.0);
-    c.setResistor(rv_, (double) vol_ * 500e3 + 1.0);
+    c.setResistor(ra_, (1.0 - fuzzPot_.wiper) * 1000.0 + 1.0);
+    c.setResistor(rb_, fuzzPot_.wiper * 1000.0 + 1.0);
+    c.setResistor(rt_, (1.0 - volumePot_.wiper) * 500e3 + 1.0);
+    c.setResistor(rv_, volumePot_.wiper * 500e3 + 1.0);
+    c.setResistor(rs_, sourcePot_.moving() ? std::exp(sourcePot_.wiper) : (double) source_);
+    moving_ = fuzzPot_.moving() || volumePot_.moving() || sourcePot_.moving();
+    untilMove_ = potdetail::kMoveEvery;
   }
   /** Before audio runs, a knob is a setting: solve the operating point for
-   *  it. Once running it is a movement, and the circuit moves with it. */
-  void settle() {
-    if (!running_) reset();
+   *  it. Once running it is a movement, which the next sample begins. */
+  void turned() {
+    if (!running_) return reset();
+    if (!moving_) untilMove_ = 0;
+    moving_ = true;
   }
 
   Oversampled<Core, 2> os_;
   int rs_ = -1, ra_ = -1, rb_ = -1, rt_ = -1, rv_ = -1;
   float sr_ = 48000.0f, fuzz_ = 1.0f, vol_ = 1.0f, source_ = 1000.0f;
+  // The source's is turned by the ratio, as a logarithm: evenly by the ohm,
+  // 100k to 1k would do nothing for most of the way and all of it at the end.
+  potdetail::TurnedPot fuzzPot_{1.0}, volumePot_{1.0}, sourcePot_{std::log(1000.0)};
+  double share_ = potdetail::moveShare(48000.0f);
+  int untilMove_ = 0;
+  bool moving_ = false;
   bool running_ = false; // process() has run since the last reset()
 };
 

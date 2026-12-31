@@ -36,6 +36,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -202,8 +203,11 @@ public:
    *  pointer. A file stream flushes and closes its file. */
   virtual ~OutputStream() = default;
 
-  /** Pushes anything buffered towards its destination. */
-  virtual void flush() = 0;
+  /** Pushes anything buffered towards its destination. False when it could
+   *  not take everything written so far -- a full disk, usually. A write()
+   *  that only reached a buffer has already answered true, so this is where
+   *  a save finds out. */
+  virtual bool flush() = 0;
   /** Moves the write position, in bytes from the start. False where the
    *  stream cannot go there; each stream says which positions it accepts. */
   virtual bool setPosition(int64_t newPosition) = 0;
@@ -324,6 +328,23 @@ public:
     size_ = copy_.size();
   }
 
+  /** A second reader at the same position, over bytes of its own when this
+   *  one owns them and over the same block when it does not. */
+  // Written out: the one the compiler makes copied the pointer too, into the
+  // vector of the stream it was copied from.
+  MemoryInputStream(const MemoryInputStream& other)
+      : InputStream(other), copy_(other.copy_), data_(other.copy_.empty() ? other.data_ : copy_.data()),
+        size_(other.size_), position_(other.position_) {}
+  /** The same, in place of what this one read. */
+  MemoryInputStream& operator=(const MemoryInputStream& other) {
+    if (this == &other) return *this;
+    copy_ = other.copy_;
+    data_ = copy_.empty() ? other.data_ : copy_.data();
+    size_ = other.size_;
+    position_ = other.position_;
+    return *this;
+  }
+
   /** The bytes being read: the stream's own copy, or the caller's block. */
   const void* getData() const noexcept { return data_; }
   /** Their size in bytes; 0 when the stream was made over a null pointer. */
@@ -358,7 +379,7 @@ public:
   }
 
 private:
-  std::vector<uint8_t> copy_;
+  std::vector<uint8_t> copy_; // empty over someone else's bytes
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
   size_t position_ = 0;
@@ -403,7 +424,8 @@ public:
     position_ = 0;
   }
 
-  void flush() override {}
+  /** Always true: nothing is buffered. */
+  bool flush() override { return true; }
   /** Where the next write goes, in bytes from the start of the target. */
   int64_t getPosition() override { return (int64_t) position_; }
   /** Anywhere from 0 to the current size; false beyond it, so no gap is
@@ -564,13 +586,23 @@ public:
     return length_ < 0 ? available : (length_ < available ? length_ : available);
   }
   /** The source's position less the window's start: the two share one
-   *  position, so reading the source elsewhere moves this too. */
-  int64_t getPosition() override { return source_ ? source_->getPosition() - start_ : 0; }
+   *  position, so reading the source elsewhere moves this too, to a
+   *  negative position if that is before the window. In a source that ends
+   *  before the window starts, it is 0. */
+  int64_t getPosition() override {
+    const int64_t pos = source_ ? source_->getPosition() - start_ : 0;
+    // Only at the source's end: a reader that found 0 with the source merely
+    // elsewhere would not seek, and read what is there as the window's start.
+    return pos < 0 && source_->isExhausted() ? 0 : pos;
+  }
   bool setPosition(int64_t pos) override {
     if (!source_) return false;
     if (pos < 0) pos = 0;
     if (length_ >= 0 && pos > length_) pos = length_;
-    return source_->setPosition(start_ + pos);
+    // A size out of a damaged file: added to the start it wrapped negative,
+    // which a source takes as its beginning.
+    const int64_t most = (std::numeric_limits<int64_t>::max)() - start_;
+    return source_->setPosition(start_ + (pos < most ? pos : most));
   }
   bool isExhausted() override {
     if (!source_) return true;

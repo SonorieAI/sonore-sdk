@@ -46,7 +46,10 @@
 // strongest, the way MidiKeyboard's velocity already works. What comes out is
 // real MPE on onMpeMessage: the bend, CC 74 and pressure first, then the
 // note-on, as the MPE specification orders them, so a synth hears the note
-// begin already shaped.
+// begin already shaped. Ahead of the first note goes the MPE Configuration
+// Message and the bend range, as a controller sends them when it is switched
+// on: a synth nobody told of a zone reads the bend as an ordinary keyboard's,
+// two semitones wide, and a slide of an octave came out as half of one.
 //
 // UI thread only, like every widget: the plugin forwards what its DSP
 // received to it on the UI's own clock.
@@ -116,22 +119,34 @@ public:
 
   // ── Configuration ──────────────────────────────────────────────────────
 
-  /** The zone mouse notes are played in. An inactive zone falls back to
-   *  every channel but the first. */
+  /** The zone mouse notes are played in. It is announced on onMpeMessage
+   *  before the first note, unless a controller has configured that zone
+   *  already (seen through processMidi), whose channels are then the ones
+   *  used. An inactive zone falls back to every channel but the first, with
+   *  nothing announced and bends in an ordinary keyboard's range. */
   void setZone(const MpeZone& zone) { zone_ = zone; }
   /** The zone mouse notes are played in. */
   const MpeZone& zone() const { return zone_; }
 
-  /** The per-note bend range, in semitones, for both directions: what the
-   *  mouse encodes with, and what incoming bends are read with until the
-   *  controller announces its own through RPN 0. */
+  /** The per-note bend range of an MPE zone, in semitones, for both
+   *  directions: what the mouse encodes with and announces, and what a zone's
+   *  incoming bends are read with until the controller announces its own
+   *  through RPN 0. */
   void setPitchBendRange(float semitones) {
     bendRange_ = semitones > 0.0f ? semitones : 0.0f;
     decoder_.setPitchBendRange(bendRange_);
   }
-  /** The member channels' bend range in semitones: the last setPitchBendRange,
-   *  or what a controller announced through RPN 0 since. */
-  float pitchBendRange() const { return decoder_.pitchBendRange(); }
+  /** The member channels' bend range in semitones, in the zone the mouse
+   *  plays in: the last setPitchBendRange, or what a controller announced
+   *  for that zone through RPN 0 since. */
+  float pitchBendRange() const {
+    return zone_.active ? decoder_.pitchBendRange(zone_.isLowerZone) : decoder_.pitchBendRange();
+  }
+
+  /** The range of an ordinary keyboard's pitch wheel, on a channel in no
+   *  zone: 2 semitones unless the plugin has its own (a DSP's
+   *  pitchBendRange()), and then the same number belongs here. */
+  void setLegacyBendRange(float semitones) { decoder_.setLegacyBendRange(semitones); }
 
   /** What dragging up and down a key controls for a mouse note. */
   void setVerticalGesture(VerticalGesture g) { gesture_ = g; }
@@ -168,12 +183,18 @@ public:
     const bool master = isMasterChannel(ch);
 
     if (m.isPitchWheel()) {
-      const float range = master ? decoder_.masterBendRange() : decoder_.pitchBendRange();
-      channelBend_[ch] = ((float) m.getPitchWheelValue() - 8192.0f) / 8192.0f * range;
+      // The decoder's own range for this channel. The per-note one was used
+      // for all but a master, and an ordinary keyboard's wheel, two semitones
+      // to the ear, threw its circle four octaves.
+      channelBend_[ch] = ((float) m.getPitchWheelValue() - 8192.0f) / 8192.0f * decoder_.bendRangeFor(ch);
     } else if (m.isChannelPressure()) {
       channelPressure_[ch] = (float) m.getChannelPressureValue() / 127.0f;
     } else if (m.isController() && m.getControllerNumber() == 74) {
       channelTimbre_[ch] = (float) m.getControllerValue() / 127.0f;
+    } else if (m.isController() && m.getControllerNumber() == 121) {
+      // Reset All Controllers, which the decoder tells the notes of below.
+      channelBend_[ch] = 0.0f;
+      channelPressure_[ch] = 0.0f;
     }
 
     if (m.isNoteOn()) {
@@ -184,23 +205,23 @@ public:
       noteOff(ch, m.getNoteNumber());
       return;
     }
-    if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() == 123)) {
-      // All notes off: on a master channel it means the whole zone.
+    if (m.isController() && (m.getControllerNumber() == 120 || m.getControllerNumber() >= 123)) {
+      // All notes off, as the mode messages 124 to 127 are too: on a master
+      // channel it means the whole zone.
       for (int i = numNotes_ - 1; i >= 0; --i)
         if (notes_[i].channel == ch || (master && zoneOf(notes_[i].channel) == zoneOf(ch)))
           removeAt(i);
       repaint();
       return;
     }
-    if (master) {
-      // Zone-wide: drawn through masterBendFor(), not copied into each note,
-      // so a note's own bend and its zone's stay separate and both show.
-      repaint();
-      return;
-    }
+    // Zone-wide: drawn through masterBendFor(), not copied into each note,
+    // so a note's own bend and its zone's stay separate and both show. Only
+    // the master's own notes are its to move.
+    if (master) repaint();
     // A note's bend here is its OWN, with the zone's added when it is drawn;
     // the decoder's tuning already holds both, as a DSP needs it.
     for (const auto& e : expressions_)
+      if (!master || e.channel == ch)
       setNoteExpression(e.channel, e.key, e.expression,
                         e.expression == kExprTuning ? channelBend_[e.channel] : e.value);
   }
@@ -276,10 +297,21 @@ public:
   /** Forget every note and every channel's expression. The zones and bend
    *  ranges a controller announced are configuration, not notes, and stay. */
   void clearNotes() {
+    detail::DeletionWatch here(this);
     releaseMouse(); // a note the mouse is holding is ended, not orphaned in the synth
+    if (here.deleted) return;
     numNotes_ = 0;
     clearChannelState();
     repaint();
+  }
+
+  /** Every light out and every note gone, the one the mouse is holding ended
+   *  with its note-off. It was MidiKeyboard's alone, which knows nothing of
+   *  this keyboard's mouse: the note stayed drawn, and stayed sounding. */
+  void allNotesOff() override {
+    detail::DeletionWatch here(this);
+    clearNotes();
+    if (!here.deleted) MidiKeyboard::allNotesOff();
   }
 
   /** How many notes are drawn now, at most kMaxNotes. */
@@ -367,7 +399,12 @@ public:
     if (!isEnabled()) return;
     const int key = MidiKeyboard::noteAt(e.position);
     if (key < 0) return;
+    // Everything below that calls the owner may find this gone afterwards, or
+    // the gesture over: an editor closed, a page switched.
+    detail::DeletionWatch here(this);
     releaseMouse();
+    if (here.deleted) return;
+    if (onMpeMessage && !announceZone(here)) return;
     const int channel = chooseChannel();
     const float velocity = velocityAt(e.position, key);
     const float vertical = verticalAt(e.position);
@@ -378,10 +415,6 @@ public:
     sentBend_ = 8192;
     sentPressure_ = toSeven(pressure);
     sentTimbre_ = toSeven(timbre);
-    // Expression first, then the note: the note must begin already shaped.
-    emit(MidiMessage::pitchBend(channel, sentBend_));
-    emit(MidiMessage::controlChange(channel, 74, sentTimbre_));
-    emit(MidiMessage::channelPressure(channel, sentPressure_));
     channelBend_[channel] = 0.0f;
     channelPressure_[channel] = pressure;
     channelTimbre_[channel] = timbre;
@@ -390,9 +423,20 @@ public:
     mouseChannel_ = channel;
     mouseKey_ = key;
     mouseIndexValid_ = true;
+    if (!onMpeMessage) {
+      const std::function<void(int, float)> told = onNoteOn;
+      if (told) told(key, velocity);
+      return;
+    }
     const int v = (int) std::lround(velocity * 127.0f);
-    if (onMpeMessage) emit(MidiMessage::noteOn(channel, key, v < 1 ? 1 : v));
-    else if (onNoteOn) onNoteOn(key, velocity);
+    // Expression first, then the note: the note must begin already shaped.
+    const MidiMessage begin[4] = {
+        MidiMessage::pitchBend(channel, sentBend_), MidiMessage::controlChange(channel, 74, sentTimbre_),
+        MidiMessage::channelPressure(channel, sentPressure_), MidiMessage::noteOn(channel, key, v < 1 ? 1 : v)};
+    for (const MidiMessage& m : begin) {
+      sendMpe(m);
+      if (here.deleted || !mouseIndexValid_) return;
+    }
   }
 
   void mouseDrag(const MouseEvent& e) override {
@@ -402,7 +446,9 @@ public:
     // gesture carries on regardless and the release still sends its
     // note-off; only the drawing has nothing to update.
     Note* n = find(mouseChannel_, mouseKey_);
-    const float range = decoder_.pitchBendRange();
+    // What the plugin will read this channel's bend with.
+    const float range =
+        onMpeMessage ? decoder_.bendRangeFor(mouseChannel_) : pitchBendRange();
     float bend = pitchForX(e.position.x) - pitchForX(downX_);
     if (bend > range) bend = range;
     if (bend < -range) bend = -range;
@@ -410,10 +456,14 @@ public:
 
     if (n) n->bend = bend;
     channelBend_[mouseChannel_] = bend;
+    repaint();
     const int bend14 = range > 0.0f ? clamp14((int) std::lround(8192.0f + bend / range * 8192.0f)) : 8192;
     if (bend14 != sentBend_) {
       sentBend_ = bend14;
-      emit(MidiMessage::pitchBend(mouseChannel_, bend14));
+      detail::DeletionWatch here(this);
+      sendMpe(MidiMessage::pitchBend(mouseChannel_, bend14));
+      if (here.deleted || !mouseIndexValid_) return;
+      n = find(mouseChannel_, mouseKey_); // the owner may have fed notes in
     }
     if (gesture_ == VerticalGesture::Pressure) {
       if (n) n->pressure = vertical;
@@ -421,7 +471,8 @@ public:
       const int p = toSeven(vertical);
       if (p != sentPressure_) {
         sentPressure_ = p;
-        emit(MidiMessage::channelPressure(mouseChannel_, p));
+        repaint(); // before, as the owner may delete this
+        sendMpe(MidiMessage::channelPressure(mouseChannel_, p));
       }
     } else {
       if (n) n->timbre = 1.0f - vertical;
@@ -429,10 +480,10 @@ public:
       const int t = toSeven(1.0f - vertical);
       if (t != sentTimbre_) {
         sentTimbre_ = t;
-        emit(MidiMessage::controlChange(mouseChannel_, 74, t));
+        repaint();
+        sendMpe(MidiMessage::controlChange(mouseChannel_, 74, t));
       }
     }
-    repaint();
   }
 
   void mouseUp(const MouseEvent&) override { releaseMouse(); }
@@ -440,8 +491,9 @@ public:
   /** As MidiKeyboard: leaving with the button down ends the note, or it
    *  would sound until the editor closed. */
   void mouseExit(const MouseEvent& e) override {
+    detail::DeletionWatch here(this);
     releaseMouse();
-    MidiKeyboard::mouseExit(e);
+    if (!here.deleted) MidiKeyboard::mouseExit(e);
   }
 
   // ── Drawing ────────────────────────────────────────────────────────────
@@ -529,9 +581,11 @@ private:
    * shared.
    */
   int chooseChannel() const {
+    const MpeZone& known = zone_.isLowerZone ? decoder_.lowerZone() : decoder_.upperZone();
+    const MpeZone& zone = zone_.active && known.active ? known : zone_;
     int best = -1, busyBest = -1;
     for (int ch = 0; ch < 16; ++ch) {
-      const bool member = zone_.active ? zone_.hasMember(ch) : ch != 0;
+      const bool member = zone.active ? zone.hasMember(ch) : ch != 0;
       if (!member) continue;
       bool busy = false;
       for (int i = 0; i < numNotes_ && !busy; ++i) busy = notes_[i].channel == ch;
@@ -541,17 +595,56 @@ private:
     return best >= 0 ? best : (busyBest >= 0 ? busyBest : 1);
   }
 
+  /** Tells the synth of the zone the mouse is about to play in, once: the
+   *  MPE Configuration Message on its master channel, then the bend range on
+   *  its first member, as RPN 0 in semitones and cents. Nothing when that zone
+   *  is known already, and nothing for an inactive one. This keyboard's own
+   *  decoder reads the same messages, so it draws what the synth plays. False
+   *  when being told ended the gesture. */
+  bool announceZone(const detail::DeletionWatch& here) {
+    if (!zone_.active || zone_.numMemberChannels <= 0) return true;
+    if ((zone_.isLowerZone ? decoder_.lowerZone() : decoder_.upperZone()).active) return true;
+    const int master = zone_.isLowerZone ? 0 : 15;
+    const int member = zone_.isLowerZone ? 1 : 14;
+    const float range = pitchBendRange() < 96.0f ? pitchBendRange() : 96.0f;
+    const int cents = (int) std::lround(range * 100.0f);
+    const MidiMessage said[] = {
+        MidiMessage::controlChange(master, 101, 0), MidiMessage::controlChange(master, 100, 6),
+        MidiMessage::controlChange(master, 6, zone_.numMemberChannels > 15 ? 15 : zone_.numMemberChannels),
+        MidiMessage::controlChange(member, 101, 0), MidiMessage::controlChange(member, 100, 0),
+        MidiMessage::controlChange(member, 6, cents / 100), MidiMessage::controlChange(member, 38, cents % 100),
+        // And no parameter chosen, so a stray data entry changes neither.
+        MidiMessage::controlChange(member, 101, 127), MidiMessage::controlChange(member, 100, 127)};
+    for (const MidiMessage& m : said) {
+      scratch_.clear();
+      scratch_.addEvent(m, 0);
+      expressions_.clear();
+      decoder_.process(scratch_, expressions_);
+    }
+    for (const MidiMessage& m : said) {
+      sendMpe(m);
+      if (here.deleted) return false;
+    }
+    return true;
+  }
+
   void releaseMouse() {
     if (!mouseIndexValid_) return;
     mouseIndexValid_ = false;
     const int channel = mouseChannel_, key = mouseKey_;
     noteOff(channel, key);
-    if (onMpeMessage) emit(MidiMessage::noteOff(channel, key));
-    else if (onNoteOff) onNoteOff(key);
+    if (onMpeMessage) {
+      sendMpe(MidiMessage::noteOff(channel, key));
+      return;
+    }
+    const std::function<void(int)> told = onNoteOff;
+    if (told) told(key);
   }
 
-  void emit(const MidiMessage& m) {
-    if (onMpeMessage) onMpeMessage(m);
+  /** To the owner, through a copy: it may delete this, callback and all. */
+  void sendMpe(const MidiMessage& m) {
+    const std::function<void(const MidiMessage&)> told = onMpeMessage;
+    if (told) told(m);
   }
 
   void clearChannelState() {

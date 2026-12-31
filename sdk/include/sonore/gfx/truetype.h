@@ -236,12 +236,15 @@ public:
 
   /** The glyph for a Unicode code point, or 0 -- which by the specification
    *  is .notdef, the empty box. Returning 0 rather than failing is right: a
-   *  missing character should draw the box a user recognises. */
+   *  missing character should draw the box a user recognises.
+   *
+   *  A symbol font -- Webdings, Wingdings -- keeps its glyphs at U+F000 to
+   *  U+F0FF, and a character up to U+00FF is looked for there too: "4" in
+   *  Webdings is its play triangle. */
   uint16_t glyphForChar(uint32_t codepoint) const {
     if (!ok_ || cmapOffset_ == 0) return 0;
-    if (cmapFormat_ == 4) return lookupFormat4(codepoint);
-    if (cmapFormat_ == 12) return lookupFormat12(codepoint);
-    return 0;
+    const uint16_t glyph = lookupCmap(codepoint);
+    return glyph == 0 && symbolCmap_ && codepoint <= 0xFF ? lookupCmap(0xF000u + codepoint) : glyph;
   }
 
   /** Whether the font has colour glyphs: layers (COLR) or pictures (sbix,
@@ -364,26 +367,33 @@ public:
   }
 
   /** Whether the font has the old `kern` table, read by kernTableKerning. */
-  bool hasKernTable() const { return ok_ && kernOffset_ != 0; }
+  bool hasKernTable() const { return ok_ && !kernTables_.empty(); }
 
   /** Kerning from the old `kern` table alone, whatever GPOS has: what a
    *  shaper applies when the script's GPOS features have no kern. */
   int kernTableKerning(uint16_t left, uint16_t right) const {
-    if (!ok_ || kernOffset_ == 0) return 0;
+    if (!ok_) return 0;
     const uint32_t key = ((uint32_t) left << 16) | (uint32_t) right;
-    // Binary search: the subtable is sorted by that packed key, and a linear
-    // scan of a few thousand pairs per character pair would show up in a
-    // repaint.
-    uint32_t lo = 0, hi = kernPairs_;
-    while (lo < hi) {
-      const uint32_t mid = (lo + hi) / 2;
-      const uint32_t at = kernOffset_ + mid * 6u;
-      const uint32_t k = ((uint32_t) readU16(at) << 16) | (uint32_t) readU16(at + 2);
-      if (k == key) return (int16_t) readU16(at + 4);
-      if (k < key) lo = mid + 1;
-      else hi = mid;
+    int total = 0;
+    for (const KernTable& table : kernTables_) {
+      // Binary search: the subtable is sorted by that packed key, and a linear
+      // scan of a few thousand pairs per character pair would show up in a
+      // repaint.
+      uint32_t lo = 0, hi = table.pairs;
+      while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        const uint32_t at = table.offset + mid * 6u;
+        const uint32_t k = ((uint32_t) readU16(at) << 16) | (uint32_t) readU16(at + 2);
+        if (k == key) {
+          const int value = (int16_t) readU16(at + 4);
+          total = table.replaces ? value : total + value;
+          break;
+        }
+        if (k < key) lo = mid + 1;
+        else hi = mid;
+      }
     }
-    return 0;
+    return total;
   }
 
   /**
@@ -396,7 +406,7 @@ public:
    */
   bool appendGlyph(uint16_t glyph, Path& out, float xOffset = 0.0f, float yOffset = 0.0f,
                    float scale = 1.0f) const {
-    int budget = kMaxGlyphParts;
+    Budget budget;
     return appendGlyphImpl(glyph, out, Transform(scale, 0.0f, 0.0f, -scale, xOffset, yOffset),
                            nullptr, true, 0, &budget);
   }
@@ -520,7 +530,7 @@ public:
   /** appendGlyph, at a location in the design space (see locationFor). */
   bool appendGlyph(uint16_t glyph, Path& out, const std::vector<int16_t>& location,
                    float xOffset = 0.0f, float yOffset = 0.0f, float scale = 1.0f) const {
-    int budget = kMaxGlyphParts;
+    Budget budget;
     const bool varies = !location.empty() && isVariable() && location.size() == axes_.size();
     return appendGlyphImpl(glyph, out, Transform(scale, 0.0f, 0.0f, -scale, xOffset, yOffset),
                            varies ? &location : nullptr, true, 0, &budget);
@@ -534,10 +544,24 @@ private:
    *  components each is 10^15 leaf visits -- a font file that hangs the UI
    *  thread for good. A real accented letter is two or three parts. */
   static constexpr int kMaxGlyphParts = 512;
+  /** And how many points those parts may have between them. 512 parts of
+   *  10,000 points came out of a 43 KB file, and the one letter took 6 to 19
+   *  seconds to fill. The busiest glyph of 309 fonts has 1,900. */
+  static constexpr int kMaxGlyphPoints = 65536;
+  /** What a glyph being built may still use of both. */
+  struct Budget {
+    int parts = kMaxGlyphParts, points = kMaxGlyphPoints;
+    // What gvar may cost: the points each of its delta sets is worked out for.
+    // Ten thousand points and 4,095 sets of them fit in 25 KB, and a sentence
+    // took a quarter of a minute to measure. The most any glyph of Segoe UI
+    // Variable needs is 1,456.
+    int64_t deltas = (int64_t) 1 << 21;
+  };
 
   bool parse() {
     error_.clear();
     kernLookups_.clear();
+    kernTables_.clear();
     if (data_.size() < 12) return fail("file is too small to be a font");
 
     uint32_t base = 0;
@@ -545,7 +569,7 @@ private:
     if (tag == 0x74746366u) { // 'ttcf': a collection, take the first face
       if (data_.size() < 16) return fail("truncated font collection");
       base = readU32(12);
-      if ((size_t) base + 12u > data_.size()) return fail("collection points outside the file");
+      if ((uint64_t) base + 12u > data_.size()) return fail("collection points outside the file");
     } else if (tag != 0x00010000u && tag != 0x74727565u && tag != 0x4F54544Fu) {
       // 0x4F54544F is 'OTTO': an OpenType font with CFF outlines, read by
       // parseCff below.
@@ -556,7 +580,7 @@ private:
     const uint32_t dir = base + 12;
     directory_ = dir;
     numTables_ = numTables;
-    if ((size_t) dir + (size_t) numTables * 16u > data_.size())
+    if ((uint64_t) dir + (uint64_t) numTables * 16u > data_.size())
       return fail("table directory runs past the end of the file");
 
     for (uint16_t i = 0; i < numTables; ++i) {
@@ -574,7 +598,7 @@ private:
         case 0x68656164: headOffset_ = off; break; // head
         case 0x6D617870: maxpOffset_ = off; break; // maxp
         case 0x68686561: hheaOffset_ = off; break; // hhea
-        case 0x686D7478: hmtxOffset_ = off; break; // hmtx
+        case 0x686D7478: hmtxOffset_ = off; hmtxLength_ = len; break; // hmtx
         case 0x636D6170: cmapOffset_ = off; break; // cmap
         case 0x6C6F6361: locaOffset_ = off; locaLength_ = len; break; // loca
         case 0x676C7966: glyfOffset_ = off; glyfLength_ = len; break; // glyf
@@ -634,11 +658,11 @@ private:
     int bestScore = -1;
     for (uint16_t i = 0; i < tables; ++i) {
       const uint32_t rec = cmapOffset_ + 4u + (uint32_t) i * 8u;
-      if ((size_t) rec + 8u > data_.size()) break;
+      if ((uint64_t) rec + 8u > data_.size()) break;
       const uint16_t platform = readU16(rec);
       const uint16_t encoding = readU16(rec + 2);
       const uint32_t sub = cmapOffset_ + readU32(rec + 4);
-      if ((size_t) sub + 4u > data_.size()) continue;
+      if ((uint64_t) sub + 4u > data_.size()) continue;
       const uint16_t format = readU16(sub);
       if (platform == 0 && encoding == 5 && format == 14 && !uvsOffset_) uvsOffset_ = sub;
       if (format != 4 && format != 12) continue;
@@ -652,9 +676,16 @@ private:
         bestScore = score;
         best = sub;
         cmapFormat_ = format;
+        symbolCmap_ = platform == 3 && encoding == 0;
       }
     }
     cmapOffset_ = best;
+  }
+
+  uint16_t lookupCmap(uint32_t cp) const {
+    if (cmapFormat_ == 4) return lookupFormat4(cp);
+    if (cmapFormat_ == 12) return lookupFormat12(cp);
+    return 0;
   }
 
   uint16_t lookupFormat4(uint32_t cp) const {
@@ -677,7 +708,7 @@ private:
       // as an absolute offset gives a plausible wrong glyph rather than an
       // error.
       const uint32_t at = ranges + i + rangeOffset + (cp - readU16(starts + i)) * 2u;
-      if ((size_t) at + 2u > data_.size()) return 0;
+      if ((uint64_t) at + 2u > data_.size()) return 0;
       const uint16_t g = readU16(at);
       return g == 0 ? 0 : (uint16_t) ((g + readU16(deltas + i)) & 0xFFFF);
     }
@@ -695,7 +726,7 @@ private:
     const uint32_t record = (uint32_t) readU16(cpalOffset_ + 12u + which * 2u) + index;
     if (record >= records) return false;
     const uint32_t at = cpalOffset_ + readU32(cpalOffset_ + 8) + record * 4u;
-    if ((size_t) at + 4u > data_.size()) return false;
+    if ((uint64_t) at + 4u > data_.size()) return false;
     // Blue, green, red, alpha.
     layer->blue = data_[at];
     layer->green = data_[at + 1u];
@@ -854,7 +885,7 @@ private:
     while (lo < hi) {
       const uint32_t mid = (lo + hi) / 2;
       const uint32_t at = cmapOffset_ + 16u + mid * 12u;
-      if ((size_t) at + 12u > data_.size()) return 0;
+      if ((uint64_t) at + 12u > data_.size()) return 0;
       const uint32_t first = readU32(at), last = readU32(at + 4);
       if (cp < first) hi = mid;
       else if (cp > last) lo = mid + 1;
@@ -873,7 +904,7 @@ private:
   // order the lookup list gives them, which is the order they apply in.
 
   bool inGpos(uint32_t at, uint32_t bytes) const {
-    return at >= gposOffset_ && (size_t) at + bytes <= (size_t) gposOffset_ + gposLength_;
+    return at >= gposOffset_ && (uint64_t) at + bytes <= (uint64_t) gposOffset_ + gposLength_;
   }
 
   void parseGposKerning(uint32_t off, uint32_t len) {
@@ -1053,23 +1084,36 @@ private:
   }
 
   void parseKern(uint32_t off, uint32_t len) {
-    if (len < 18) return;
-    // Only the first subtable, and only format 0 horizontal. Anything else is
-    // rare enough that guessing is worse than reporting no kerning.
-    const uint16_t coverage = readU16(off + 8);
-    if ((coverage & 0x0001) == 0) return; // not horizontal
-    if (((coverage >> 8) & 0xFF) != 0) return; // not format 0
-    kernPairs_ = readU16(off + 10);
-    // After nPairs come searchRange, entrySelector and rangeShift: the pairs
-    // start at 18. Read from 14, every pair was three fields off -- the
-    // search key made of one pair's right glyph and the next pair's left,
-    // the value out of the next key -- and a font that kerns only here got
-    // pairs it never had: Tahoma, Microsoft YaHei, Malgun Gothic, hundreds
-    // of pairs each against fontTools' reading.
-    kernOffset_ = off + 18;
-    if ((size_t) kernOffset_ + (size_t) kernPairs_ * 6u > data_.size()) {
-      kernOffset_ = 0;
-      kernPairs_ = 0;
+    if (len < 18 || readU16(off) != 0) return; // Apple's own has another version
+    // Every horizontal subtable of format 0, whose values add up. A font with
+    // more pairs than one has room for goes on in the next: of DejaVu Sans
+    // ExtraLight's four only the first was read. The other formats, and the
+    // values that are minimums or go across the line, are rare enough that
+    // guessing is worse than reporting no kerning.
+    const uint64_t end = (std::min)((uint64_t) off + len, (uint64_t) data_.size());
+    const int count = (std::min)((int) readU16(off + 2), 64);
+    uint64_t at = (uint64_t) off + 4;
+    for (int i = 0; i < count && at + 14 <= end; ++i) {
+      const uint32_t t = (uint32_t) at;
+      const uint32_t length = readU16(t + 2);
+      const uint16_t coverage = readU16(t + 4);
+      uint32_t whole = length;
+      if ((coverage >> 8) == 0) {
+        // After nPairs come searchRange, entrySelector and rangeShift: the
+        // pairs start at 14. Read from 10, every pair was three fields off --
+        // the search key made of one pair's right glyph and the next pair's
+        // left, the value out of the next key -- and a font that kerns only
+        // here got pairs it never had: Tahoma, Microsoft YaHei, Malgun Gothic,
+        // hundreds of pairs each against fontTools' reading.
+        const uint32_t pairs = readU16(t + 6);
+        // Sixteen bits are too few for the length of a big one, Calibri's say.
+        whole = (std::max)(length, 14u + pairs * 6u);
+        if (at + 14u + (uint64_t) pairs * 6u > data_.size()) return;
+        if ((coverage & 0x0007) == 1 && pairs > 0)
+          kernTables_.push_back({t + 14u, pairs, (coverage & 0x0008) != 0});
+      }
+      if (whole < 6) return;
+      at += whole;
     }
   }
 
@@ -1078,12 +1122,12 @@ private:
     uint32_t start, end;
     if (indexToLocFormat_ == 0) {
       const uint32_t at = locaOffset_ + (uint32_t) glyph * 2u;
-      if ((size_t) at + 4u > data_.size()) return 0;
+      if ((uint64_t) at + 4u > data_.size()) return 0;
       start = (uint32_t) readU16(at) * 2u;
       end = (uint32_t) readU16(at + 2) * 2u;
     } else {
       const uint32_t at = locaOffset_ + (uint32_t) glyph * 4u;
-      if ((size_t) at + 8u > data_.size()) return 0;
+      if ((uint64_t) at + 8u > data_.size()) return 0;
       start = readU32(at);
       end = readU32(at + 4);
     }
@@ -1103,7 +1147,7 @@ private:
     const uint32_t endPts = at + 10;
     const uint32_t n = (uint32_t) contours;
     if (contours <= 0) return false;
-    if ((size_t) endPts + n * 2u + 2u > data_.size()) return false;
+    if ((uint64_t) endPts + n * 2u + 2u > data_.size()) return false;
     const uint32_t numPoints = (uint32_t) readU16(endPts + (n - 1) * 2u) + 1u;
     if (numPoints > 10000u) return false; // implausible; refuse rather than allocate
 
@@ -1138,7 +1182,7 @@ private:
         const int d = data_[p++];
         v += (f & 0x10) ? d : -d;
       } else if (!(f & 0x10)) {
-        if ((size_t) p + 2u > data_.size()) return false;
+        if ((uint64_t) p + 2u > data_.size()) return false;
         v += (int16_t) readU16(p);
         p += 2;
       }
@@ -1152,7 +1196,7 @@ private:
         const int d = data_[p++];
         v += (f & 0x20) ? d : -d;
       } else if (!(f & 0x20)) {
-        if ((size_t) p + 2u > data_.size()) return false;
+        if ((uint64_t) p + 2u > data_.size()) return false;
         v += (int16_t) readU16(p);
         p += 2;
       }
@@ -1176,9 +1220,9 @@ private:
    *  component is placed by its parent. */
   bool appendGlyphImpl(uint16_t glyph, Path& out, const Transform& m,
                        const std::vector<int16_t>* location, bool top, int depth,
-                       int* budget) const {
+                       Budget* budget) const {
     if (!ok_ || depth > kMaxCompositeDepth) return false;
-    if (--*budget < 0) return false;
+    if (--budget->parts < 0) return false;
     if (cffOffset_) return appendCffGlyph(glyph, out, m.e, m.f, m.a);
     uint32_t length = 0;
     const uint32_t at = glyphOffset(glyph, &length);
@@ -1186,13 +1230,17 @@ private:
 
     const int16_t contours = (int16_t) readU16(at);
     if (contours < 0)
-      return appendComposite(glyph, at, at + length, out, m, location, depth, budget);
+      return appendComposite(glyph, at, at + length, out,
+                             top && !location ? Transform(1.0f, 0.0f, 0.0f, 1.0f, (float) -bearingShift(glyph), 0.0f).then(m) : m,
+                             location, depth, budget);
     if (contours == 0) return true; // a header and no outline: nothing to draw
 
     std::vector<uint8_t> flags;
     std::vector<int> xs, ys;
     std::vector<uint32_t> ends;
     if (!readSimpleGlyph(at, flags, xs, ys, ends)) return false;
+    budget->points -= (int) xs.size();
+    if (budget->points < 0) return false;
     // The glyph's origin is its left phantom point, xMin less the left side
     // bearing hmtx gives it: almost always 0, but a font may set a bearing
     // that is not its outline's xMin, and every rasteriser then places the
@@ -1214,7 +1262,7 @@ private:
       std::vector<double> X(xs.begin(), xs.end()), Y(ys.begin(), ys.end());
       X.insert(X.end(), {left, left + advanceWidth(glyph), 0.0, 0.0});
       Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-      applyVariations(glyph, *location, X, Y, ends);
+      applyVariations(glyph, *location, X, Y, ends, budget);
       // Placed by its VARIED left side, as the advance is measured from it.
       const double shift = top ? X[n] : 0.0;
       for (size_t i = 0; i < n; ++i) {
@@ -1231,13 +1279,40 @@ private:
     return true;
   }
 
+  /**
+   * How far a glyph's outline lies from where its metrics put it.
+   *
+   * For a composite they may be a component's: an accented capital whose accent
+   * reaches left of the letter has an xMin left of the bearing, and takes the
+   * letter's metrics with USE_MY_METRICS. Moved by its own left side, Arial's
+   * I-grave sat 33 units right of the I-grave anyone else draws. One that
+   * borrows nobody's is placed by its own, as FreeType places it.
+   */
+  int bearingShift(uint16_t glyph, int depth = 0) const {
+    uint32_t length = 0;
+    const uint32_t at = glyphOffset(glyph, &length);
+    if (at == 0) return 0;
+    std::vector<Component> parts;
+    if ((int16_t) readU16(at) < 0 && depth < kMaxCompositeDepth && readComponents(at, at + length, parts))
+      for (size_t i = parts.size(); i-- > 0;)
+        if (parts[i].flags & 0x0200) return bearingShift(parts[i].index, depth + 1);
+    return (int16_t) readU16(at + 2) - leftSideBearing(glyph);
+  }
+
   /** hmtx's left side bearing: after the long metrics, a bearing per glyph
-   *  that shares the last advance. */
+   *  that shares the last advance. A font may stop short of giving one, and
+   *  what lies after its table is another table: the glyph is then where it
+   *  was drawn. */
   int leftSideBearing(uint16_t glyph) const {
     if (hmtxOffset_ == 0 || numHMetrics_ == 0) return 0;
-    if (glyph < numHMetrics_) return (int16_t) readU16(hmtxOffset_ + (uint32_t) glyph * 4u + 2u);
-    return (int16_t) readU16(hmtxOffset_ + (uint32_t) numHMetrics_ * 4u +
-                             (uint32_t) (glyph - numHMetrics_) * 2u);
+    const uint32_t bearing = glyph < numHMetrics_
+                                 ? (uint32_t) glyph * 4u + 2u
+                                 : (uint32_t) numHMetrics_ * 4u + (uint32_t) (glyph - numHMetrics_) * 2u;
+    if (bearing + 2u > hmtxLength_) {
+      const uint32_t at = cffOffset_ ? 0 : glyphOffset(glyph, nullptr);
+      return at == 0 ? 0 : (int16_t) readU16(at + 2);
+    }
+    return (int16_t) readU16(hmtxOffset_ + bearing);
   }
 
   /**
@@ -1375,16 +1450,11 @@ private:
   }
 
   bool appendComposite(uint16_t glyph, uint32_t at, uint32_t end, Path& out, const Transform& m,
-                       const std::vector<int16_t>* location, int depth, int* budget) const {
+                       const std::vector<int16_t>* location, int depth, Budget* budget) const {
     std::vector<Component> parts;
     if (!readComponents(at, end, parts)) return false;
 
-    // Placed by its components alone. A composite's own bearing is not its
-    // origin: an accented capital whose accent reaches left of the letter
-    // has an xMin left of the bearing, and the letter's metrics -- which the
-    // composite takes with USE_MY_METRICS -- place it. Moved by its own
-    // left side, Arial's I-grave sat 33 units right of the I-grave anyone
-    // else draws.
+    // Placed by its components, and by whose metrics it has: see bearingShift().
     if (location) {
       // A composite's points are its components' offsets, then the four
       // phantom points; gvar moves them like any other glyph's.
@@ -1399,7 +1469,7 @@ private:
       }
       X.insert(X.end(), {left, left + advanceWidth(glyph), 0.0, 0.0});
       Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-      applyVariations(glyph, *location, X, Y, ends);
+      applyVariations(glyph, *location, X, Y, ends, budget);
       for (size_t i = 0; i < n; ++i)
         if (parts[i].flags & 0x0002) { // ARGS_ARE_XY_VALUES: an offset, which can vary
           parts[i].dx = X[i];
@@ -1460,7 +1530,7 @@ private:
     const uint16_t axisCount = readU16(fvarOffset_ + 8);
     const uint16_t axisSize = readU16(fvarOffset_ + 10);
     if (axisCount == 0 || axisCount > 64 || axisSize < 20 ||
-        (size_t) axesAt + (size_t) axisCount * axisSize > (size_t) fvarOffset_ + fvarLength_)
+        (uint64_t) axesAt + (uint64_t) axisCount * axisSize > (uint64_t) fvarOffset_ + fvarLength_)
       return staticFont();
     for (uint16_t i = 0; i < axisCount; ++i) {
       const uint32_t rec = axesAt + (uint32_t) i * axisSize;
@@ -1489,7 +1559,7 @@ private:
         }
         const uint16_t count = readU16(p);
         p += 2;
-        if ((size_t) p + (size_t) count * 4u > limit) {
+        if ((uint64_t) p + (uint64_t) count * 4u > limit) {
           avar_.clear();
           break;
         }
@@ -1512,8 +1582,8 @@ private:
       gvarData_ = g + readU32(g + 16);
       const size_t offsets = ((size_t) gvarGlyphCount_ + 1u) * (gvarLongOffsets_ ? 4u : 2u);
       const size_t end = (size_t) g + gvarLength_;
-      if (!valid || (size_t) g + 20u + offsets > end ||
-          (size_t) gvarShared_ + (size_t) gvarSharedCount_ * axisCount * 2u > end || gvarData_ > end)
+      if (!valid || (uint64_t) g + 20u + offsets > end ||
+          (uint64_t) gvarShared_ + (uint64_t) gvarSharedCount_ * axisCount * 2u > end || gvarData_ > end)
         gvarOffset_ = 0;
     }
     if (hvarOffset_ && (hvarLength_ < 20 || readU16(hvarOffset_) != 1)) hvarOffset_ = 0;
@@ -1639,9 +1709,10 @@ private:
   /** The glyph's gvar deltas at `location`, added to X and Y -- its points
    *  and then its four phantom points. `ends` are where its contours end,
    *  for the points a delta set does not list. Data that does not hold
-   *  together stops here, with the deltas applied so far. */
+   *  together stops here, with the deltas applied so far, and so does more
+   *  of it than the budget has room for. */
   void applyVariations(uint16_t glyph, const std::vector<int16_t>& location, std::vector<double>& X,
-                       std::vector<double>& Y, const std::vector<uint32_t>& ends) const {
+                       std::vector<double>& Y, const std::vector<uint32_t>& ends, Budget* budget) const {
     if (!gvarOffset_ || glyph >= gvarGlyphCount_ || location.size() != axes_.size()) return;
     const uint32_t table = gvarOffset_ + 20u;
     const uint32_t from = gvarLongOffsets_ ? readU32(table + glyph * 4u) : readU16(table + glyph * 2u) * 2u;
@@ -1650,7 +1721,7 @@ private:
     if (to <= from) return; // this glyph does not vary
     const uint32_t base = gvarData_ + from;
     const uint32_t limit = gvarData_ + to;
-    if ((size_t) limit > (size_t) gvarOffset_ + gvarLength_ || base + 4u > limit) return;
+    if ((uint64_t) limit > (uint64_t) gvarOffset_ + gvarLength_ || base + 4u > limit) return;
 
     const size_t n = X.size();
     const uint16_t countWord = readU16(base);
@@ -1690,6 +1761,8 @@ private:
       data += size;
       if (data > limit) return;
 
+      budget->deltas -= axes;
+      if (budget->deltas < 0) return;
       const double scalar = tupleScalar(location, peak, start, end);
       if (scalar == 0.0) continue;
       const std::vector<uint16_t>* points = &shared;
@@ -1700,6 +1773,8 @@ private:
         all = ownAll;
       }
       const size_t count = all ? n : points->size();
+      budget->deltas -= (int64_t) (std::max)(n, count); // a list may be longer than the glyph
+      if (budget->deltas < 0) return;
       if (!readDeltas(q, data, count, xd) || !readDeltas(q, data, count, yd)) return;
       if (all) {
         for (size_t i = 0; i < n; ++i) {
@@ -1762,7 +1837,8 @@ private:
     const size_t n = X.size();
     X.insert(X.end(), {l, l + advanceWidth(glyph), 0.0, 0.0});
     Y.insert(Y.end(), {0.0, 0.0, 0.0, 0.0});
-    applyVariations(glyph, location, X, Y, ends);
+    Budget budget;
+    applyVariations(glyph, location, X, Y, ends, &budget);
     *left = X[n];
     *right = X[n + 1];
     return true;
@@ -1777,8 +1853,8 @@ private:
     const uint32_t mapOffset = readU32(h + 8);
     if (mapOffset) {
       const uint32_t map = h + mapOffset;
-      const uint8_t format = (size_t) map + 2u <= tableEnd ? data_[map] : 0xFF;
-      const uint8_t entryFormat = (size_t) map + 2u <= tableEnd ? data_[map + 1] : 0;
+      const uint8_t format = (uint64_t) map + 2u <= tableEnd ? data_[map] : 0xFF;
+      const uint8_t entryFormat = (uint64_t) map + 2u <= tableEnd ? data_[map + 1] : 0;
       if (format > 1) return 0.0;
       const uint32_t mapCount = format == 0 ? readU16(map + 2) : readU32(map + 2);
       const uint32_t entries = map + (format == 0 ? 4u : 6u);
@@ -1787,7 +1863,7 @@ private:
       if (mapCount == 0) return 0.0;
       const uint32_t i = glyph < mapCount ? glyph : mapCount - 1;
       const uint32_t at = entries + i * entrySize;
-      if ((size_t) at + entrySize > tableEnd) return 0.0;
+      if ((uint64_t) at + entrySize > tableEnd) return 0.0;
       uint32_t entry = 0;
       for (uint32_t k = 0; k < entrySize; ++k) entry = (entry << 8) | data_[at + k];
       outer = entry >> innerBits;
@@ -1799,12 +1875,12 @@ private:
   /** One delta set of an item variation store, at `location`. */
   double itemDelta(uint32_t store, size_t tableEnd, uint32_t outer, uint32_t inner,
                    const std::vector<int16_t>& location) const {
-    if ((size_t) store + 8u > tableEnd || readU16(store) != 1) return 0.0;
+    if ((uint64_t) store + 8u > tableEnd || readU16(store) != 1) return 0.0;
     const uint32_t regions = store + readU32(store + 2);
     const uint16_t dataCount = readU16(store + 6);
-    if (outer >= dataCount || (size_t) store + 8u + (size_t) dataCount * 4u > tableEnd) return 0.0;
+    if (outer >= dataCount || (uint64_t) store + 8u + (uint64_t) dataCount * 4u > tableEnd) return 0.0;
     const uint32_t ivd = store + readU32(store + 8u + outer * 4u);
-    if ((size_t) ivd + 6u > tableEnd) return 0.0;
+    if ((uint64_t) ivd + 6u > tableEnd) return 0.0;
     const uint16_t itemCount = readU16(ivd);
     const uint16_t wordWord = readU16(ivd + 2);
     const bool longWords = (wordWord & 0x8000) != 0;
@@ -1815,14 +1891,14 @@ private:
     const uint32_t rowSize = longWords ? 4u * words + 2u * (regionCount - words)
                                        : 2u * words + (regionCount - words);
     const uint32_t row = indexes + regionCount * 2u + inner * rowSize;
-    if ((size_t) row + rowSize > tableEnd) return 0.0;
+    if ((uint64_t) row + rowSize > tableEnd) return 0.0;
 
     // The region list: per region, a start, peak and end per axis.
-    if ((size_t) regions + 4u > tableEnd) return 0.0;
+    if ((uint64_t) regions + 4u > tableEnd) return 0.0;
     const uint16_t regionAxes = readU16(regions);
     const uint16_t regionTotal = readU16(regions + 2);
     if (regionAxes != location.size() ||
-        (size_t) regions + 4u + (size_t) regionTotal * regionAxes * 6u > tableEnd)
+        (uint64_t) regions + 4u + (uint64_t) regionTotal * regionAxes * 6u > tableEnd)
       return 0.0;
 
     double sum = 0.0;
@@ -1885,13 +1961,13 @@ private:
    *  starts. False when it does not fit inside the table. */
   bool readIndex(uint32_t at, CffIndex& out, uint32_t* next) const {
     out = CffIndex{};
-    if (at < cffStart_ || (size_t) at + 2u > cffEnd_) return false;
+    if (at < cffStart_ || (uint64_t) at + 2u > cffEnd_) return false;
     out.count = readU16(at);
     if (out.count == 0) {
       if (next) *next = at + 2;
       return true;
     }
-    if ((size_t) at + 3u > cffEnd_) return false;
+    if ((uint64_t) at + 3u > cffEnd_) return false;
     out.offSize = data_[at + 2];
     if (out.offSize < 1 || out.offSize > 4) return false;
     out.offsets = at + 3;
@@ -2151,7 +2227,7 @@ private:
     const uint16_t ranges = readU16(fdSelect_ + 1);
     for (uint32_t r = 0; r < ranges; ++r) {
       const uint32_t at = fdSelect_ + 3u + r * 3u;
-      if ((size_t) at + 5u > cffEnd_) return -1;
+      if ((uint64_t) at + 5u > cffEnd_) return -1;
       const uint16_t first = readU16(at), next = readU16(at + 3);
       if (glyph >= first && glyph < next) return data_[at + 2];
     }
@@ -2213,7 +2289,7 @@ private:
   bool runCharstring(uint32_t p, uint32_t end, Charstring& c, const CffIndex* local, int depth) const {
     if (depth > 10) return false;
     while (p < end && !c.ended) {
-      if (++c.steps > 200000) return false;
+      if (++c.steps > 200000 || c.out->points().size() > (size_t) kMaxGlyphPoints) return false;
       const uint8_t b0 = data_[p];
       // Operands.
       if (b0 == 28 || b0 >= 32) {
@@ -2433,12 +2509,12 @@ private:
   }
 
   uint16_t readU16(uint32_t at) const {
-    if ((size_t) at + 2u > data_.size()) return 0;
+    if ((uint64_t) at + 2u > data_.size()) return 0;
     return (uint16_t) (((uint16_t) data_[at] << 8) | data_[at + 1]);
   }
 
   uint32_t readU32(uint32_t at) const {
-    if ((size_t) at + 4u > data_.size()) return 0;
+    if ((uint64_t) at + 4u > data_.size()) return 0;
     return ((uint32_t) data_[at] << 24) | ((uint32_t) data_[at + 1] << 16) |
            ((uint32_t) data_[at + 2] << 8) | (uint32_t) data_[at + 3];
   }
@@ -2447,10 +2523,15 @@ private:
   std::string error_;
   bool ok_ = false;
 
-  uint32_t headOffset_ = 0, maxpOffset_ = 0, hheaOffset_ = 0, hmtxOffset_ = 0;
+  uint32_t headOffset_ = 0, maxpOffset_ = 0, hheaOffset_ = 0, hmtxOffset_ = 0, hmtxLength_ = 0;
   uint32_t cmapOffset_ = 0, locaOffset_ = 0, locaLength_ = 0, glyfOffset_ = 0, glyfLength_ = 0;
-  uint32_t kernOffset_ = 0, kernPairs_ = 0;
+  struct KernTable {
+    uint32_t offset = 0, pairs = 0; // of its first pair
+    bool replaces = false;          // what the ones before it said
+  };
+  std::vector<KernTable> kernTables_;
   uint16_t cmapFormat_ = 0;
+  bool symbolCmap_ = false; // a Windows symbol table: glyphForChar
   uint32_t uvsOffset_ = 0; // the cmap's variation sequences, format 14, or 0
   static constexpr uint32_t kMaxColourLayers = 256;
   // Colour glyphs: COLR's layers and CPAL's palettes; sbix's pictures, or

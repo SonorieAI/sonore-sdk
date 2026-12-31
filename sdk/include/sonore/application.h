@@ -29,23 +29,30 @@
 //   5. initialise(), the dispatch loop until quit(), shutdown(), and the
 //      return value.
 //
+// When the SESSION ends -- log-out, restart -- shutdown() runs inside the
+// system's own notice of it, on Windows and macOS: once that is answered the
+// process may be ended at any moment, and on macOS it is ended by AppKit, with
+// the loop never returning. So save in shutdown(), not in the destructor.
+//
 // ── The single-instance lock and its message ───────────────────────────────
 //
 // Windows: a named mutex in the session's namespace -- the kernel drops it
 // with the last handle, so an instance that crashed cannot leave the lock
 // held. macOS and Linux: flock on a file in the temporary directory, which the
-// kernel likewise releases with the process. The first instance takes the
-// lock only AFTER its message thread can hear (its message window or socket
-// exists), so a second instance started a moment later cannot find the lock
-// held and nobody listening.
+// kernel likewise releases with the process. A lock that is held does not mean
+// that somebody is listening: the first instance may only just have taken it,
+// or may be in shutdown(), saving for some seconds after its loop has ended. So
+// the second waits, up to thirty seconds, until EITHER the first has taken the
+// command line OR the lock is its own; then it runs as the first, and opens the
+// file itself. From the end of its loop on the first takes no more of them.
 //
 // The command line travels tagged with the application's name, so every other
 // Sonore program ignores it. On Windows it is WM_COPYDATA sent to the first
-// instance's own session window, waiting for as long as its initialise()
-// keeps it from answering (detail::app::forwardToFirstInstance); on macOS
-// MessageManager::broadcastMessage (a distributed notification); on Linux,
-// where broadcastMessage has no transport, an abstract-namespace Unix socket
-// the first instance listens on.
+// instance's own session window, whose answer says whether it was taken; on
+// macOS MessageManager::broadcastMessage (a distributed notification), which
+// the first answers with one of its own; on Linux, where broadcastMessage has
+// no transport, an abstract-namespace Unix socket the first instance listens
+// on, and closes once it has read the whole line (detail::app::handOver).
 //
 // ── Unhandled exceptions ───────────────────────────────────────────────────
 //
@@ -54,15 +61,16 @@
 // unhandledException() and the program carries on (the loop is re-entered);
 // the default prints it to stderr. Nothing unwinds into the OS's loop.
 //
-// RUN on Windows: the whole lifecycle in a child process, the lock and the
-// forwarded command line between two processes, the end-of-session query,
-// the exception hook. macOS and Linux are compiled only.
+// RUN in child processes on all three: the lifecycle, the lock and the
+// forwarded command line between two processes, and each system's way of
+// asking for the end.
 #pragma once
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,6 +84,7 @@
 #include <vector>
 
 #include "message_manager.h"
+#include "win_class.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -91,6 +100,7 @@
 #pragma comment(lib, "shell32.lib")
 #endif
 #elif defined(__APPLE__)
+#include <cerrno>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -202,13 +212,26 @@ inline std::vector<std::string> splitArguments(const std::string& line) {
   return out;
 }
 
-/** A name every OS accepts in a mutex, a file or a socket. */
+/** A name every OS accepts in a mutex, a file or a socket, and short enough
+ *  for each. One that had to be changed for that gets a hash of the whole:
+ *  two names in Japanese were the same row of underscores, and of those two
+ *  applications only one could run at a time. */
 inline std::string safeName(const std::string& name) {
+  constexpr size_t kLongest = 64;
+  uint64_t hash = 14695981039346656037ULL; // FNV-1a
+  bool changed = name.size() > kLongest;
   std::string out;
   for (char c : name) {
+    hash = (hash ^ (uint8_t) c) * 1099511628211ULL;
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                     c == '-' || c == '_' || c == '.';
-    out += ok ? c : '_';
+    if (!ok) changed = true;
+    if (out.size() < kLongest) out += ok ? c : '_';
+  }
+  if (changed) {
+    char suffix[24];
+    std::snprintf(suffix, sizeof(suffix), "-%016llx", (unsigned long long) hash);
+    out += suffix;
   }
   return out.empty() ? std::string("app") : out;
 }
@@ -220,6 +243,24 @@ constexpr const char* kForwardTag = "SonoreApplication";
 inline std::string forwardMessage(const std::string& appName, const std::string& line) {
   return std::string(kForwardTag) + '\x1f' + appName + '\x1f' + line;
 }
+
+/** The first instance's answer on macOS: it has taken this line. */
+inline std::string takenMessage(const std::string& appName, const std::string& line) {
+  return "SonoreApplicationTaken\x1f" + appName + '\x1f' + line;
+}
+
+/** On macOS, from an instance that now holds the lock: whoever waits has told
+ *  a process that is gone. */
+inline std::string nowFirstMessage(const std::string& appName) {
+  return "SonoreApplicationFirst\x1f" + appName;
+}
+
+/** How long a second instance waits for the first to take its command line,
+ *  or to be gone. */
+constexpr int kForwardWaitMs = 30000;
+
+/** macOS: and how long, once the first is gone, for an answer still on its way. */
+constexpr int kLastAnswerMs = 500;
 
 /** The line, if `message` is a forward for `appName`. */
 inline bool parseForward(const std::string& message, const std::string& appName,
@@ -242,7 +283,8 @@ public:
   InstanceLock(const InstanceLock&) = delete;
   InstanceLock& operator=(const InstanceLock&) = delete;
 
-  /** True when this process now holds it; false when another one does. */
+  /** True when this process may run: it now holds the lock, or there is
+   *  nowhere to keep one. False when another process holds it. */
   bool acquire() {
     if (held_) return true;
 #if defined(_WIN32)
@@ -261,13 +303,18 @@ public:
     const char* tmp = std::getenv("TMPDIR");
     std::string dir = tmp && *tmp ? tmp : "/tmp";
     if (dir.back() != '/') dir += '/';
-    path_ = dir + ".sonore-app-" + name_ + "-" + std::to_string((long) getuid()) + ".lock";
-    fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd_ < 0) return false;
+    const std::string file = ".sonore-app-" + name_ + "-" + std::to_string((long) getuid()) + ".lock";
+    fd_ = open((dir + file).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd_ < 0) fd_ = open(("/tmp/" + file).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    // Only a lock somebody HOLDS means another instance. With a TMPDIR that is
+    // gone or cannot be written to, this said so too, and the application
+    // handed its command line to nobody and quit, every time it was started.
+    if (fd_ < 0) return true;
     if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+      const bool taken = errno == EWOULDBLOCK || errno == EINTR;
       close(fd_);
       fd_ = -1;
-      return false;
+      return !taken;
     }
 #endif
     held_ = true;
@@ -300,7 +347,6 @@ private:
   }
   HANDLE mutex_ = nullptr;
 #else
-  std::string path_;
   int fd_ = -1;
 #endif
   std::string name_;
@@ -357,7 +403,9 @@ public:
    *  getCommandLineParameterArray() has them already split. */
   virtual void initialise(const std::string& commandLineParameters) = 0;
 
-  /** The loop has ended: close windows and release everything here. */
+  /** The end: close windows, save, and release everything here. Called once,
+   *  after the loop or, when the user's session is ending, before the system
+   *  is told that it may go on -- and then the destructor may not run. */
   virtual void shutdown() = 0;
 
   /** The OS asked the application to quit -- the session is ending, Cmd-Q,
@@ -365,7 +413,9 @@ public:
   virtual void systemRequestedQuit() { quit(); }
 
   /** A second launch of a single-instance application, with its command
-   *  line -- usually a file somebody opened from the desktop. */
+   *  line -- usually a file somebody opened from the desktop. Not called any
+   *  more once this one is quitting: the second then waits for it to be gone
+   *  and runs itself. */
   virtual void anotherInstanceStarted(const std::string& commandLine) { (void) commandLine; }
 
   /** Something threw where nothing caught it -- a queued callback, a window
@@ -390,7 +440,7 @@ public:
 
   /** End the dispatch loop, after whatever is already queued. Any thread. */
   static void quit() {
-    if (MessageManager* mm = MessageManager::getInstanceWithoutCreating()) mm->stopDispatchLoop();
+    MessageManager::stopDispatchLoop();
   }
 
   /** What run() -- and so main -- returns. 0 unless set. */
@@ -485,13 +535,40 @@ inline void forwardException(const std::exception* e) {
   if (Application* a = current()) a->unhandledException(e, std::string(), 0);
 }
 
-/** Hears the forwarded command lines (Windows and macOS). */
+/** What the end of the session calls: the application's shutdown(), once.
+ *  run()'s, while its loop runs. */
+inline std::function<void()>& sessionEnd() {
+  static std::function<void()> shutDown;
+  return shutDown;
+}
+
+/** systemRequestedQuit(), from a callback of the system's that no exception
+ *  may leave. Whether the application is quitting now. */
+inline bool askToQuit() {
+  try {
+    if (Application* a = current()) a->systemRequestedQuit();
+  } catch (const std::exception& e) {
+    forwardException(&e);
+  } catch (...) {
+    forwardException(nullptr);
+  }
+  MessageManager* mm = MessageManager::getInstanceWithoutCreating();
+  return mm && mm->hasStopMessageBeenSent();
+}
+
+/** Hears the forwarded command lines (macOS, and Windows from an older
+ *  build). */
 class ForwardListener : public MessageManager::BroadcastListener {
 public:
   explicit ForwardListener(std::string name) : name_(std::move(name)) {}
   void broadcastMessageReceived(const std::string& message) override {
     std::string line;
     if (!parseForward(message, name_, &line)) return;
+#if defined(__APPLE__)
+    // Quitting already: unanswered, the second instance opens it itself.
+    if (MessageManager::hasStopMessageBeenSent()) return;
+    MessageManager::broadcastMessage(takenMessage(name_, line));
+#endif
     if (Application* a = current()) a->anotherInstanceStarted(line);
   }
 
@@ -525,6 +602,14 @@ public:
   SessionWindow(const SessionWindow&) = delete;
   SessionWindow& operator=(const SessionWindow&) = delete;
 
+  /** Whether a second instance's command line is taken. Not once the
+   *  application is shutting down, though the window stays: the end of the
+   *  session is still told to it. Message thread. */
+  static bool& takesCommandLines() {
+    static bool takes = true;
+    return takes;
+  }
+
 private:
   static HMODULE module() {
     HMODULE m = nullptr;
@@ -542,22 +627,16 @@ private:
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &SessionWindow::proc;
     wc.hInstance = module();
-    for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-      wchar_t buffer[96];
-      std::swprintf(buffer, 96, L"SonoreAppSession_%p_%d", (void*) module(), attempt);
-      name = buffer;
-      wc.lpszClassName = name.c_str();
-      atom = RegisterClassExW(&wc);
-      if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
+    atom = windowdetail::registerOwnClass(wc, L"SonoreAppSession", name);
     return atom ? name.c_str() : nullptr;
   }
 
   static LRESULT CALLBACK proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_COPYDATA) {
-      // A second instance's command line (forwardToFirstInstance). Copied and
-      // queued, as the message window does with a broadcast: the sender is
-      // blocked until this returns.
+      // A second instance's command line (handOver). Copied and queued, as the
+      // message window does with a broadcast: the sender is blocked until this
+      // returns. Refused once the loop is to end, which it would do first.
+      if (!takesCommandLines() || MessageManager::hasStopMessageBeenSent()) return FALSE;
       const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lp);
       if (data && data->dwData == detail::msgloop::kBroadcastTag) {
         const size_t size = (std::min)((size_t) data->cbData, (size_t) 1 << 20);
@@ -574,15 +653,13 @@ private:
     if (message == WM_QUERYENDSESSION) {
       // The reference's answer: ask the application, and agree to end only
       // if it has decided to quit.
-      try {
-        if (Application* a = current()) a->systemRequestedQuit();
-      } catch (const std::exception& e) {
-        forwardException(&e);
-      } catch (...) {
-        forwardException(nullptr);
-      }
-      MessageManager* mm = MessageManager::getInstanceWithoutCreating();
-      return (mm && mm->hasStopMessageBeenSent()) ? TRUE : FALSE;
+      return askToQuit() ? TRUE : FALSE;
+    }
+    if (message == WM_ENDSESSION) {
+      // It is ending. Windows may end the process as soon as every window has
+      // answered this, which was before the loop had got to shutdown().
+      if (wp && sessionEnd()) sessionEnd()();
+      return 0;
     }
     return DefWindowProcW(hwnd, message, wp, lp);
   }
@@ -590,12 +667,10 @@ private:
   HWND hwnd_ = nullptr;
 };
 
-/** How long a second instance waits for the first to take its command line. */
-constexpr int kForwardWaitMs = 30000;
-
 /**
  * Hand a second instance's command line to the first one ITSELF, and wait
- * for it to take it.
+ * for it to take it. False when it has, or when the wait was too long; true
+ * when the first has gone and this process holds the lock.
  *
  * broadcastMessage gives every recipient two seconds and skips one that looks
  * hung -- right for a broadcast, wrong here: the first instance is often still
@@ -605,9 +680,11 @@ constexpr int kForwardWaitMs = 30000;
  * instance's session window is found by its title (it appears just after the
  * lock is taken, so a moment's absence is waited out) and sent the line, with
  * no hung-window shortcut, for as long as kForwardWaitMs: a hidden process
- * that has nothing else to do waits rather than lose the file.
+ * that has nothing else to do waits rather than lose the file. And one that is
+ * shutting down never takes it, so the lock is tried each time as well.
  */
-inline bool forwardToFirstInstance(const std::string& appName, const std::string& message) {
+inline bool handOver(InstanceLock& lock, const std::string& appName, const std::string& line) {
+  const std::string message = forwardMessage(appName, line);
   const std::string title = "SonoreApplication:" + appName;
   const int n = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, nullptr, 0);
   std::wstring wide((size_t) (n > 0 ? n : 1), L'\0');
@@ -621,13 +698,14 @@ inline bool forwardToFirstInstance(const std::string& appName, const std::string
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                           deadline - std::chrono::steady_clock::now())
                           .count();
+    if (lock.acquire()) return true;
     if (left <= 0) return false;
     if (HWND first = FindWindowW(nullptr, wide.c_str())) {
       DWORD_PTR taken = 0;
       if (SendMessageTimeoutW(first, WM_COPYDATA, 0, (LPARAM) &data, SMTO_NORMAL, (UINT) left,
                               &taken) != 0 &&
           taken == TRUE)
-        return true;
+        return false;
     }
     Sleep(50);
   }
@@ -687,20 +765,111 @@ Ret objc(id target, const char* selector, Args... args) {
   return reinterpret_cast<Fn>(objc_msgSend)(target, sel_registerName(selector), args...);
 }
 
-/** applicationShouldTerminate: -- Cmd-Q, the Dock's Quit, log-out. The
- *  application decides (systemRequestedQuit); AppKit is told to cancel, and
- *  the loop ends through quit() as everywhere else. NSTerminateCancel is 0. */
-inline unsigned long appDelegateShouldTerminate(id, SEL, id) {
-  if (Application* a = current()) a->systemRequestedQuit();
-  return 0ul;
+/** Whether AppKit is being asked to quit because the session ends: that
+ *  request is an Apple event with a reason, which nothing else's has. */
+inline bool sessionIsEnding() {
+  id manager = objc<id>((id) objc_getClass("NSAppleEventManager"), "sharedAppleEventManager");
+  id event = manager ? objc<id>(manager, "currentAppleEvent") : nullptr;
+  const unsigned int kQuitReason = 0x7768793fu; // kAEQuitReason, 'why?'
+  return event && objc<id>(event, "attributeDescriptorForKeyword:", kQuitReason);
 }
 
-/** application:openFile: -- a document opened from the Finder while running. */
+/** applicationShouldTerminate: -- Cmd-Q, the Dock's Quit, log-out. The
+ *  application decides (systemRequestedQuit). AppKit is told to cancel
+ *  (NSTerminateCancel, 0) and the loop ends through quit() as everywhere
+ *  else -- but not when the session is ending: the system took that for a
+ *  refusal, and every log-out and restart stopped at this application. Then
+ *  it is NSTerminateNow, 1, and AppKit ends the process after
+ *  applicationWillTerminate:. */
+inline unsigned long appDelegateShouldTerminate(id, SEL, id) {
+  return askToQuit() && sessionIsEnding() ? 1ul : 0ul;
+}
+
+inline void appDelegateWillTerminate(id, SEL, id) {
+  if (sessionEnd()) sessionEnd()();
+}
+
+/** application:openFile: -- a document opened from the Finder. As a command
+ *  line, quoted where the path has a space in it, like the one a second
+ *  instance sends; and queued, as that one is: the file an application is
+ *  started with can be announced before initialise() has run. */
 inline BOOL appDelegateOpenFile(id, SEL, id, id file) {
   if (!file) return NO;
   const char* utf8 = objc<const char*>(file, "UTF8String");
-  if (Application* a = current()) a->anotherInstanceStarted(utf8 ? utf8 : "");
+  if (!utf8) return NO;
+  const std::string line = joinArguments({std::string(utf8)});
+  MessageManager::callAsync([line]() {
+    if (Application* a = current()) a->anotherInstanceStarted(line);
+  });
   return YES;
+}
+
+/** Command-Q is a menu item, and an application that sets no menu had none:
+ *  the key did nothing. One with its own sets it over this. */
+inline void giveQuitMenu(id nsApp, const std::string& name) {
+  if (objc<id>(nsApp, "mainMenu")) return;
+  const auto text = [](const std::string& utf8) {
+    return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", utf8.c_str());
+  };
+  const auto make = [](const char* cls) { return objc<id>(objc<id>((id) objc_getClass(cls), "alloc"), "init"); };
+  id bar = make("NSMenu"), menu = make("NSMenu"), item = make("NSMenuItem");
+  objc<id>(menu, "addItemWithTitle:action:keyEquivalent:", text("Hide " + name), sel_registerName("hide:"), text("h"));
+  objc<id>(menu, "addItemWithTitle:action:keyEquivalent:", text("Quit " + name), sel_registerName("terminate:"),
+           text("q"));
+  objc<void>(item, "setSubmenu:", menu);
+  objc<void>(bar, "addItem:", item);
+  objc<void>(nsApp, "setMainMenu:", bar);
+  for (id mine : {item, menu, bar}) objc<void>(mine, "release");
+}
+
+/**
+ * Hand a second instance's command line to the first and wait until it says
+ * that it has it. False when it does, or when the wait was too long (a first
+ * instance of an older build takes the line and does not answer); true when
+ * the first has gone and this process holds the lock.
+ *
+ * Sent once: a first instance still in initialise() hears it afterwards. Only
+ * another first, which was not there to hear it, is sent it again.
+ */
+inline bool handOver(InstanceLock& lock, const std::string& appName, const std::string& line) {
+  struct Answers : MessageManager::BroadcastListener {
+    std::string taken, nowFirst;
+    bool isTaken = false, sendAgain = true, sent = false;
+    void broadcastMessageReceived(const std::string& message) override {
+      if (message == taken) isTaken = true;
+      if (message == nowFirst) sendAgain = true;
+    }
+  } answers;
+  answers.taken = takenMessage(appName, line);
+  answers.nowFirst = nowFirstMessage(appName);
+  MessageManager* mm = MessageManager::getInstance();
+  mm->registerBroadcastListener(&answers);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kForwardWaitMs);
+  bool first = false;
+  while (!answers.isTaken && std::chrono::steady_clock::now() < deadline) {
+    first = lock.acquire();
+    if (first) {
+      // One that quits over the very line it took lets the lock go before its
+      // answer is here, and both of them opened the file.
+      const auto enough = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLastAnswerMs);
+      while (answers.sent && !answers.isTaken && std::chrono::steady_clock::now() < enough)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+      if (answers.isTaken) {
+        lock.release();
+        first = false;
+      }
+      break;
+    }
+    if (answers.sendAgain) {
+      answers.sendAgain = false;
+      if (!MessageManager::broadcastMessage(forwardMessage(appName, line))) break;
+      answers.sent = true;
+    }
+    // The run loop alone, not AppKit's: this process shows nothing.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+  }
+  mm->deregisterBroadcastListener(&answers);
+  return first;
 }
 
 inline Class appDelegateClass() {
@@ -713,6 +882,8 @@ inline Class appDelegateClass() {
     if (!c) return objc_getClass(name);
     class_addMethod(c, sel_registerName("applicationShouldTerminate:"),
                     (IMP) appDelegateShouldTerminate, "L@:@");
+    class_addMethod(c, sel_registerName("applicationWillTerminate:"),
+                    (IMP) appDelegateWillTerminate, "v@:@");
     class_addMethod(c, sel_registerName("application:openFile:"), (IMP) appDelegateOpenFile,
                     "c@:@@");
     objc_registerClassPair(c);
@@ -746,10 +917,83 @@ inline socklen_t forwardAddress(const std::string& appName, sockaddr_un* address
   address->sun_family = AF_UNIX;
   const std::string name =
       "sonore-app-" + safeName(appName) + "-" + std::to_string((long) getuid());
-  const size_t room = sizeof(address->sun_path) - 1;
+  const size_t room = sizeof(address->sun_path) - 1; // more than safeName() and a user id take
   const size_t length = name.size() < room ? name.size() : room;
   std::memcpy(address->sun_path + 1, name.data(), length); // sun_path[0] = 0: abstract
   return (socklen_t) (offsetof(sockaddr_un, sun_path) + 1 + length);
+}
+
+/** The most of a command line that is handed over. */
+constexpr size_t kLongestForward = (size_t) 1 << 20;
+
+/** The first instance's side of handOver(): one line off the listening
+ *  socket. False when the sender did not finish it. */
+inline bool receiveForward(int listener, std::string* line) {
+  const int peer = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+  if (peer < 0) return false;
+  timeval wait{1, 0}; // a sender that stalls must not stall us
+  setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+  char buffer[4096];
+  ssize_t got = 0;
+  while (line->size() <= kLongestForward) {
+    got = read(peer, buffer, sizeof(buffer));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    line->append(buffer, (size_t) got);
+  }
+  close(peer);
+  return got == 0;
+}
+
+/**
+ * Hand a second instance's command line to the first and wait until it has
+ * read it. False when it has, or when the wait was too long; true when the
+ * first has gone and this process holds the lock.
+ *
+ * A connection is not enough: the system accepts it on the first instance's
+ * behalf, which may be past its loop and never look again. But the first
+ * closes its end once it has read the line to the end, which is a plain end
+ * of stream here; and where it went, or closed its listener, without reading
+ * it, the system says so with an error. So an older build, which closes too,
+ * is understood as well.
+ */
+inline bool handOver(InstanceLock& lock, const std::string& appName, const std::string& line) {
+  sockaddr_un address;
+  const socklen_t length = forwardAddress(appName, &address);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kForwardWaitMs);
+  for (;;) {
+    if (lock.acquire()) return true;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) return false;
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    timeval wait{(time_t) (left / 1000), (suseconds_t) (left % 1000 * 1000)};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    bool taken = false;
+    if (connect(fd, (const sockaddr*) &address, length) == 0) {
+      const size_t size = line.size() < kLongestForward ? line.size() : kLongestForward;
+      size_t sent = 0;
+      while (sent < size) {
+        const ssize_t n = send(fd, line.data() + sent, size - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += (size_t) n;
+      }
+      if (sent == size && shutdown(fd, SHUT_WR) == 0) {
+        char none;
+        ssize_t end;
+        do end = read(fd, &none, 1);
+        while (end < 0 && errno == EINTR);
+        taken = end == 0;
+      }
+    }
+    close(fd);
+    if (taken) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
 }
 
 #endif
@@ -789,73 +1033,50 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
 #endif
   if (!app->moreThanOneInstanceAllowed()) {
 #if defined(_WIN32) || defined(__APPLE__)
-    // Listening BEFORE the lock is taken: see the header.
+    // Listening BEFORE the lock is taken. On Windows this is for a second
+    // instance of an older build, which broadcasts.
     mm->registerBroadcastListener(&listener);
-    if (!lock.acquire()) {
-      mm->deregisterBroadcastListener(&listener);
-#if defined(_WIN32)
-      // To the first instance's session window, waiting for it; the listener
-      // above stays for a second instance of an older build, which broadcasts.
-      detail::app::forwardToFirstInstance(name, detail::app::forwardMessage(name, commandLine));
-#else
-      MessageManager::broadcastMessage(detail::app::forwardMessage(name, commandLine));
 #endif
-      return finish(0);
+    if (!lock.acquire()) {
+#if defined(_WIN32) || defined(__APPLE__)
+      mm->deregisterBroadcastListener(&listener); // it is not the one to hear them
+#endif
+      if (!detail::app::handOver(lock, name, commandLine)) return finish(0);
+      // The first has gone meanwhile, and this one is the first.
+#if defined(_WIN32) || defined(__APPLE__)
+      mm->registerBroadcastListener(&listener);
+#endif
     }
-#else
-    if (lock.acquire()) {
-      sockaddr_un address;
-      const socklen_t length = detail::app::forwardAddress(name, &address);
-      listenFd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-      if (listenFd >= 0 && (bind(listenFd, (const sockaddr*) &address, length) != 0 ||
-                            listen(listenFd, 8) != 0)) {
-        close(listenFd);
-        listenFd = -1;
-      }
-      if (listenFd >= 0)
-        mm->registerFdCallback(listenFd, [](int fd) {
-          const int peer = accept(fd, nullptr, nullptr);
-          if (peer < 0) return;
-          timeval wait{1, 0}; // a sender that stalls must not stall us
-          setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
-          std::string line;
-          char buffer[4096];
-          for (;;) {
-            const ssize_t got = read(peer, buffer, sizeof(buffer));
-            if (got <= 0 || line.size() > (1u << 20)) break;
-            line.append(buffer, (size_t) got);
-          }
-          close(peer);
-          if (Application* a = detail::app::current()) a->anotherInstanceStarted(line);
-        });
-    } else {
-      // The first instance may be between taking the lock and listening:
-      // a few tries over a second and a half.
-      sockaddr_un address;
-      const socklen_t length = detail::app::forwardAddress(name, &address);
-      for (int attempt = 0; attempt < 15; ++attempt) {
-        const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) break;
-        if (connect(fd, (const sockaddr*) &address, length) == 0) {
-          size_t sent = 0;
-          while (sent < commandLine.size()) {
-            const ssize_t n = write(fd, commandLine.data() + sent, commandLine.size() - sent);
-            if (n <= 0) break;
-            sent += (size_t) n;
-          }
-          close(fd);
-          break;
+#if defined(__APPLE__)
+    MessageManager::broadcastMessage(detail::app::nowFirstMessage(name));
+#endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+    sockaddr_un address;
+    const socklen_t length = detail::app::forwardAddress(name, &address);
+    listenFd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (listenFd >= 0 && (bind(listenFd, (const sockaddr*) &address, length) != 0 ||
+                          listen(listenFd, 8) != 0)) {
+      close(listenFd);
+      listenFd = -1;
+    }
+    if (listenFd >= 0)
+      mm->registerFdCallback(listenFd, [mm](int fd) {
+        // Quitting already: left where it is, it is refused when the listener
+        // closes, and the second instance opens it itself.
+        if (MessageManager::hasStopMessageBeenSent()) {
+          mm->unregisterFdCallback(fd);
+          return;
         }
-        close(fd);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-      return finish(0);
-    }
+        std::string line;
+        if (!detail::app::receiveForward(fd, &line)) return;
+        if (Application* a = detail::app::current()) a->anotherInstanceStarted(line);
+      });
 #endif
   }
 
   // ── The OS's quit requests ───────────────────────────────────────────────
 #if defined(_WIN32)
+  detail::app::SessionWindow::takesCommandLines() = true;
   detail::app::SessionWindow session(name);
   detail::app::consoleCloseWait().set(false);
   SetConsoleCtrlHandler(&detail::app::consoleHandler, TRUE);
@@ -868,19 +1089,28 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     delegate = detail::app::objc<id>(
         detail::app::objc<id>((id) detail::app::appDelegateClass(), "alloc"), "init");
     if (delegate) detail::app::objc<void>(nsApp, "setDelegate:", delegate);
-    detail::app::objc<void>(nsApp, "finishLaunching");
+    // The arguments are initialise()'s. AppKit takes each for a document as
+    // well, and the file an application was started with was opened twice.
+    using detail::app::objc;
+    const auto text = [](const char* utf8) {
+      return objc<id>((id) objc_getClass("NSString"), "stringWithUTF8String:", utf8);
+    };
+    id off = objc<id>((id) objc_getClass("NSDictionary"), "dictionaryWithObject:forKey:", text("NO"),
+                      text("NSTreatUnknownArgumentsAsOpen"));
+    objc<void>(objc<id>((id) objc_getClass("NSUserDefaults"), "standardUserDefaults"), "registerDefaults:", off);
+    detail::app::giveQuitMenu(nsApp, name);
+    objc<void>(nsApp, "finishLaunching");
   }
 #else
   int signalPipe[2] = {-1, -1};
   if (pipe(signalPipe) == 0) {
     for (int fd : signalPipe) fcntl(fd, F_SETFD, FD_CLOEXEC);
-    fcntl(signalPipe[1], F_SETFL, fcntl(signalPipe[1], F_GETFL, 0) | O_NONBLOCK);
+    for (int fd : signalPipe) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     detail::app::signalPipeWrite().store(signalPipe[1]);
     const int readEnd = signalPipe[0];
     mm->registerFdCallback(readEnd, [readEnd](int) {
       char drain[16];
-      const ssize_t got = read(readEnd, drain, sizeof(drain)); // a (void) cast does not
-      (void) got;                                              // satisfy warn_unused_result
+      if (read(readEnd, drain, sizeof(drain)) <= 0) return;
       if (Application* a = detail::app::current()) a->systemRequestedQuit();
     });
     std::signal(SIGINT, &detail::app::quitSignalHandler);
@@ -899,6 +1129,35 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
   }
   app->initialising_ = false;
 
+  bool over = false;
+  const auto shutDown = [&]() {
+    if (over) return;
+    over = true;
+    // No more command lines: what would run anotherInstanceStarted() is over.
+    // The lock is held until shutdown() has saved, and a second instance
+    // started from here on waits for that (handOver).
+#if defined(_WIN32)
+    detail::app::SessionWindow::takesCommandLines() = false;
+    mm->deregisterBroadcastListener(&listener);
+#elif defined(__APPLE__)
+    mm->deregisterBroadcastListener(&listener);
+#else
+    if (listenFd >= 0) {
+      mm->unregisterFdCallback(listenFd);
+      close(listenFd);
+      listenFd = -1;
+    }
+#endif
+    try {
+      app->shutdown();
+    } catch (const std::exception& e) {
+      app->unhandledException(&e, __FILE__, __LINE__);
+    } catch (...) {
+      app->unhandledException(nullptr, __FILE__, __LINE__);
+    }
+  };
+  detail::app::sessionEnd() = shutDown;
+
   // Re-entered after anything that escapes it: the program carries on, as
   // the header promises, until quit().
   for (;;) {
@@ -912,24 +1171,16 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     }
   }
 
-  try {
-    app->shutdown();
-  } catch (const std::exception& e) {
-    app->unhandledException(&e, __FILE__, __LINE__);
-  } catch (...) {
-    app->unhandledException(nullptr, __FILE__, __LINE__);
-  }
+  shutDown();
+  detail::app::sessionEnd() = nullptr;
   const int code = app->getApplicationReturnValue();
 
-#if defined(_WIN32)
-  mm->deregisterBroadcastListener(&listener);
-#elif defined(__APPLE__)
-  mm->deregisterBroadcastListener(&listener);
+#if defined(__APPLE__)
   if (nsApp && delegate) {
     detail::app::objc<void>(nsApp, "setDelegate:", (id) nullptr);
     detail::app::objc<void>(delegate, "release");
   }
-#else
+#elif !defined(_WIN32)
   if (signalPipe[0] >= 0) {
     std::signal(SIGINT, SIG_DFL);
     std::signal(SIGTERM, SIG_DFL);
@@ -937,10 +1188,6 @@ inline int Application::run(Factory create, const std::vector<std::string>& args
     mm->unregisterFdCallback(signalPipe[0]);
     close(signalPipe[0]);
     close(signalPipe[1]);
-  }
-  if (listenFd >= 0) {
-    mm->unregisterFdCallback(listenFd);
-    close(listenFd);
   }
 #endif
   lock.release();

@@ -55,7 +55,7 @@ typedef struct Rect {
 } Rect;
 enum { v = 0, h = 1 };
 enum { normal = 0, bold = 1, italic = 2, underline = 4, outline = 8, shadow = 0x10, condense = 0x20, extend = 0x40 };
-enum { kCFStringEncodingUTF8 = 0x08000100 };
+enum { kCFStringEncodingISOLatin1 = 0x0201, kCFStringEncodingUTF8 = 0x08000100 };
 #define kCFAllocatorDefault ((CFAllocatorRef) nullptr)
 
 typedef struct __CFString* CFStringRef;
@@ -121,6 +121,7 @@ CFTypeID CFArrayGetTypeID(void);
 
 const void* CFDictionaryGetValue(CFDictionaryRef, const void*);
 void CFDictionarySetValue(CFMutableDictionaryRef, const void*, const void*);
+CFMutableDictionaryRef CFDictionaryCreateMutableCopy(CFAllocatorRef, CFIndex, CFDictionaryRef);
 CFMutableDictionaryRef CFDictionaryCreateMutable(CFAllocatorRef, CFIndex, const void*,
                                                  const void*);
 extern const void* kCFTypeDictionaryKeyCallBacks;
@@ -169,6 +170,7 @@ CFPropertyListRef CFPropertyListCreateWithData(CFAllocatorRef, CFDataRef, CFOpti
 
 CFBundleRef CFBundleCreate(CFAllocatorRef, CFURLRef);
 CFTypeRef CFBundleGetValueForInfoDictionaryKey(CFBundleRef, CFStringRef);
+void* CFBundleGetFunctionPointerForName(CFBundleRef, CFStringRef);
 
 typedef SInt32 CFRunLoopRunResult;
 enum {

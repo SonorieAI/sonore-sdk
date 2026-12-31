@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the syllable machines of gfx/text_shaper.h: one DFA per shaper --
-Indic, Khmer, Myanmar, Universal -- from HarfBuzz's grammars (MIT; see
+Indic, Khmer, Myanmar, Universal -- from HarfBuzz's grammars (Old MIT; see
 THIRD_PARTY_NOTICES), as Ragel builds them for HarfBuzz: at each position the
 longest match of any pattern, the earliest pattern on a tie.
 
@@ -323,7 +323,7 @@ def emit(name, machine):
 
 
 def main():
-    print('// HarfBuzz\'s syllable grammars (MIT, see THIRD_PARTY_NOTICES) as minimal DFAs:')
+    print('// HarfBuzz\'s syllable grammars (Old MIT, see THIRD_PARTY_NOTICES) as minimal DFAs:')
     print('// a category\'s column, each state\'s syllable type (0xFF: not an end), and')
     print('// the moves, a row per state. State 0 is dead, state 1 the start.')
     emit('Indic', INDIC)

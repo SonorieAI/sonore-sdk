@@ -17,6 +17,10 @@ struct SonoreDsp {
   sonore::CompensatedDryWetMixer<2, 64> mixer;
   float lastTone = -1.0f;
   float sampleRate = 48000.0f;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
 
   void prepare(const sonore::ProcessSpec& spec) {
     const float sr = (float) spec.sampleRate;
@@ -33,6 +37,7 @@ struct SonoreDsp {
     mixer.setSampleRate(sr);
     mixer.setWetLatency(sonore::Oversampler2x::latencySamples());
     lastTone = -1.0f;
+    arrived = false;
   }
 
   /** The oversampler delays the signal, so the plugin says so. Without this
@@ -67,6 +72,11 @@ struct SonoreDsp {
     // Once per block: the control is constant across it, and the smoother
     // does the ramp, so the dB-to-gain power need not run per sample.
     const float outTarget = sonore::dbToGain(p[3]);
+    if (!arrived) {
+      driveSm.snap(p[0]);
+      outSm.snap(outTarget);
+      arrived = true;
+    }
     for (size_t i = 0; i < n; ++i) {
       const float drive = driveSm.next(p[0]);
       const float outGain = outSm.next(outTarget);

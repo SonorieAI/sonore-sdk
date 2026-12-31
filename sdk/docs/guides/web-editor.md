@@ -12,6 +12,12 @@ and `SONORE_UI_WIDTH` and `SONORE_UI_HEIGHT` as its size (700 by 420 when left
 out). A plugin with a page opens it in the webview, as long as
 `PluginDescriptor::editor` is left at `sonore::EditorKind::Auto`.
 
+Visual Studio refuses a string literal longer than about 16 KB (error C2026),
+which a real page soon is. Keep such a page as a file in a folder of its own and
+compile the folder in, with no `SONORE_UI_HTML` at all (see *A folder beside the
+page* below), or cut the string into adjacent ones, which the compiler joins:
+`R"HTML(...)HTML" R"HTML(...)HTML"`, each opened on the line the last one closed.
+
 ```cpp
 // test-run
 #define SONORE_NUM_PARAMS 2
@@ -69,12 +75,16 @@ window.addEventListener('sonore:ready', function () {
       text.textContent = sonore.format(i, v); // the host's own text
     };
     // A drag is one gesture: one automation pass, one undo step in the host.
+    // It ends when the pointer lets go, not on 'change', which never comes when
+    // the slider is back where it was: the host would go on holding it.
     input.addEventListener('pointerdown', function () { sonore.begin(i); });
     input.addEventListener('input', function () {
       sonore.set(i, sonore.fromNormalised(i, Number(input.value)));
       text.textContent = sonore.format(i);
     });
-    input.addEventListener('change', function () { sonore.end(i); });
+    ['pointerup', 'pointercancel'].forEach(function (up) {
+      input.addEventListener(up, function () { sonore.end(i); });
+    });
     label.appendChild(name); label.appendChild(input); label.appendChild(text);
     rows.appendChild(label);
     show(p.value);
@@ -105,15 +115,55 @@ audio thread through a lock-free queue.
 | `onGR(cb)`, `gr` | gain reduction in positive dB, from a DSP that declares `float gainReduction() const`; 0 from one that does not |
 | `onSpectrum(cb, {input})`, `spectrumFrame`, `sampleRate` | the output's spectrum, and the input's when `input` is true: `cb(out, input, sampleRate)`, 256 dBFS values each (`input` is null unless asked for) on a fixed log grid from 20 Hz to 20 kHz, up to about thirty times a second; see *A spectrum on the page* below |
 | `noteOn(note, velocity)`, `noteOff(note)`, `onNotes(cb)` | on-screen keyboards for an instrument |
+| `midi(status, data1, data2)` | any other channel message: a modulation wheel is `midi(0xB0, 1, value)`, a pitch wheel `midi(0xE0, v & 127, v >> 7)` with `v` at rest at 8192; an MPE keyboard gives each note a channel |
 | `presets`, `loadPreset(i)` | factory presets by name, applied in the plugin |
+| `onPresets(cb)`, `userPresets`, `currentPreset` | the user's own presets, and the preset the sound is on; see *The user's presets* below |
+| `loadUserPreset(id)`, `saveUserPreset(name, replace)`, `renameUserPreset(id, name)`, `deleteUserPreset(id, forever)`, `duplicateUserPreset(id)`, `onPresetError(cb)` | what a preset menu does |
+| `importPreset()`, `exportPreset()`, `showPresetFolder()` | a preset file in from anywhere, and loaded; the sound out to one; the folder in Explorer or Finder. The user picks the file in a native dialog, never the page |
 | `chooseFile(purpose)`, `onFile(cb)` | a native file dialog; the path also reaches the DSP's `loadFile(purpose, path)` |
+| `loadDropped(event, purpose)` | in a `drop` listener: the dropped file, as if chosen in that dialog; a list of purposes takes one file each |
 | `state`, `onState(cb)` | the plugin's state beyond its parameters, as strings |
 | `contextMenu(p, x, y)` | the HOST's menu for a control: MIDI learn, automation |
 | `captureKeys(on)` | take the keyboard for something that reads keys and is not a text field; a focused text field takes it by itself |
 
-In an Audio Unit, `chooseFile` and `contextMenu` do nothing: no dialog opens,
-`onFile` is never called, and AU gives a plugin no way to ask its host for a
-menu. CLAP and VST3 do both.
+Audio Units have no way to ask their host for a menu, so `contextMenu` does
+nothing there, and in an AUv3 `chooseFile` and `loadDropped` do nothing either.
+CLAP and VST3 do all of them.
+
+`alert()`, `confirm()` and `prompt()` ask in a dialog over the editor. The page
+waits for the answer; the host and the sound do not. On macOS, iOS and Android,
+one still up when the editor closes answers as Cancel does. An
+`<input type="file">` opens nothing on macOS and Android: call `chooseFile`,
+which on a phone does nothing either.
+
+### The user's presets
+
+A preset menu of the page's own, over the files the native preset bar uses
+([presets](presets.md)):
+
+```js
+sonore.onPresets((presets, current) => {   // now, and whenever either changes
+  menu.replaceChildren(...presets.map((p) => new Option(p.name, p.id)));
+  menu.value = current.id;
+  title.textContent = current.name + (current.modified ? ' *' : '');
+});
+sonore.onPresetError((why) => { message.textContent = why; });
+menu.onchange = () => sonore.loadUserPreset(menu.value);
+save.onclick = () => sonore.saveUserPreset(nameField.value); // no argument: over the current one
+```
+
+Nothing is read until a page calls `onPresets`. In LV2 it is never answered:
+that interface has the plugin's ports and not its state.
+
+### A dropped sample
+
+A sample dropped on a pad:
+
+```js
+pad.addEventListener('dragover', (e) => e.preventDefault()); // or there is no drop
+pad.addEventListener('drop', (e) => sonore.loadDropped(e, 'sample'));
+sonore.onFile((purpose, path) => { if (path) name.textContent = path.split(/[\\/]/).pop(); });
+```
 
 The complete list, with types, is `sonore/sonore.d.ts`, installed with the
 headers: reference it from TypeScript and the compiler checks the page against
@@ -171,8 +221,9 @@ With `UI_ENTRY` the page itself comes from the folder, so the source needs no
 `SONORE_UI_HTML`; the entry has to sit at the top of the folder. For a target
 made by one of the single-format helpers, call `sonore_add_ui(<target> DIR ui
 ENTRY index.html)`. The folder is read at build time, so an edited file is
-rebuilt in; a new file is picked up on the next configure, which the build
-starts by itself.
+rebuilt in; a file added or taken away is picked up on the next configure, which
+the build starts by itself. Only a file replaced by one of the same name and an
+older date is not noticed: run CMake again after that.
 
 ```html
 <script type="importmap">
@@ -180,16 +231,27 @@ starts by itself.
 </script>
 <script type="module">
   import * as THREE from "three";
-  const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
-  addEventListener("sonore:ready", () => { /* build the scene, bind sonore.on */ });
+  addEventListener("sonore:ready", async () => {
+    const bytes = await (await fetch("models/knob.glb")).arrayBuffer();
+    /* build the scene, bind sonore.on */
+  });
 </script>
 ```
 
-A module runs before `sonore:ready` fires, so a module can listen for it.
+A module runs before `sonore:ready` fires, so a module can listen for it, but
+only up to its first `await`: the event does not wait for the rest, and fires
+once. Add the listener before anything is awaited, or await inside it, as here.
 What the folder holds is answered from memory with its MIME type (a module as
 JavaScript, wasm as `application/wasm`); anything else under the page's
-address is a 404. Nothing comes from the network: a page still cannot navigate
-away, and a CDN address does not resolve inside a plugin. Hidden files
+address is a 404. A sound or a video in the folder plays and can be sought in.
+Set its `src` and leave it at that: on macOS, calling `load()` straight after
+makes WebKit drop the sound now and then.
+
+Put everything the page needs in the folder. The page and its frames cannot
+navigate away, but a script, a style, an image or a `fetch` from another address
+is not a navigation: the webview gets it from the network as any browser does. A
+library left on a CDN is missing when the user is offline, and whatever that
+server answers runs in your page, with `window.sonore` to set parameters. Hidden files
 (`.DS_Store`) stay out. The folder ends up in the binary: about 1.3 MB of
 three.js and an HDRI embeds in two seconds and compiles in one.
 
@@ -201,13 +263,33 @@ scene's shaders, which on Direct3D takes a second or two for a lit scene;
 WebView2 keeps them for the next open. A page should still work if
 `getContext("webgl2")` returns null.
 
+## The keyboard
+
+A key the page does not use goes on to the DAW, so the spacebar still starts
+the transport after a click on the page. A key the page does use stays: call
+`preventDefault()` on its `keydown`. On Windows, what is pressed with Ctrl or
+Alt goes to the DAW without the page being asked, unless a text field or
+`captureKeys` has the keyboard. A text field keeps what is typed in it, and
+`sonore.captureKeys(true)` keeps everything until it is given back. Copy, paste
+and undo work in a text field on every platform. For a button that copies, select
+the text and call `document.execCommand('copy')`: `navigator.clipboard` is there
+only when the page has an address (see "Per platform" below).
+
+The arrow keys, Page Up, Page Down, Home and End move a focused slider or radio
+button, and the DAW does not get those. On Windows every other control passes
+them on, a list that scrolls too, unless its `keydown` keeps them; Linux and
+macOS send an arrow on only when the page has nothing to do with it. Tab and
+Enter stay in the page on Windows, and so does what is pressed in an `<iframe>`
+without Ctrl or Alt.
+
 ## Per platform
 
 - **Windows**: Edge WebView2. Its SDK (BSD-3-Clause) is fetched from nuget.org
   when CMake configures, and linked statically. `SONORE_WEBVIEW2_DIR` (a CMake
   or environment variable) keeps the download where it survives the build, and
-  `-DSONORE_GUI=OFF` leaves the webview out. On a machine without the Edge
-  runtime, a CLAP or VST3 opens the native editor instead.
+  `-DSONORE_GUI=OFF` leaves the webview out. Without it, or on a machine without
+  the Edge runtime, a CLAP or VST3 opens the native editor instead. An LV2 has
+  only the page there, and built without it has no interface of its own.
 - **Linux**: GTK3 and WebKitGTK, loaded at run time, newest WebKit first. The
   plugin loads on distributions with either version, and builds with no GTK
   development packages installed.

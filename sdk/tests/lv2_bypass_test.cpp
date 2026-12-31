@@ -10,6 +10,9 @@
 // The probe effect delays its input by its one parameter, in samples, and
 // reports that as its latency. Bypassed, its output must be its input
 // delayed by whatever the latency port says.
+//
+// And one switched while the plugin is not active stands as it is from the
+// first frame: only a press while it plays is faded.
 #define SONORE_NUM_PARAMS 1
 
 #include <cmath>
@@ -154,6 +157,26 @@ int main() {
                 "...and after the latency moved to %.0f while running, %.0f behind (spread %.0f)",
                 (double) *latencyPort, moved, spread);
   check(moved == (double) *latencyPort && spread == 0.0, line);
+
+  // Started again, bypassed and then not, with no latency: the first run is
+  // its input or half of it, and nothing between the two.
+  d->deactivate(h);
+  *latencyControl = 0.0f;
+  const auto starts = [&](float processing, float gain) {
+    d->deactivate(h);
+    *enabled = processing;
+    d->activate(h);
+    d->run(h, 0); // which asks for the latency, and plays nothing
+    run(1);
+    for (int i = 0; i < 64; ++i)
+      if (outL[i] != gain * inL[i]) return false;
+    return true;
+  };
+  *enabled = 1.0f;
+  d->activate(h);
+  run(1);
+  check(starts(0.0f, 1.0f), "bypassed while it was not active, it starts dry");
+  check(starts(1.0f, 0.5f), "...and no longer bypassed, it starts with the effect");
 
   d->deactivate(h);
   d->cleanup(h);

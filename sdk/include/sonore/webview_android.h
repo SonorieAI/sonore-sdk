@@ -22,6 +22,9 @@
 //    density-independent ones, as a page expects.
 //  - No timer of its own: the app's frame clock calls tick(), which runs
 //    onTick at about 30 Hz.
+//  - The page runs in a process of its own, which Android ends when memory is
+//    short, first of all under an app nobody sees. The view is no use after
+//    that, so tick() makes another, which is once the app is on screen.
 //
 // Needs the activity (android_app.h) and the APK's classes.dex; without them
 // create() says so and returns false, and the native editor opens instead.
@@ -32,6 +35,7 @@
 #include <android/log.h>
 #include <jni.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <set>
@@ -67,6 +71,9 @@ inline void pageMessage(JNIEnv* e, jclass, jlong owner, jstring json) {
   });
 }
 
+/** SonoreBridge.pageGone, on the main thread. */
+inline void pageGone(JNIEnv*, jclass, jlong owner);
+
 /** SonoreBridge.folderFile: a file of the page's folder, on the WebView's
  *  own thread. The folder is a table compiled into the plugin, so it is
  *  there whatever the editor is doing. */
@@ -100,7 +107,10 @@ public:
   bool captureKeys = false;
 
   WebViewHost() = default;
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
+    destroy();
+  }
   WebViewHost(const WebViewHost&) = delete;
   WebViewHost& operator=(const WebViewHost&) = delete;
 
@@ -125,44 +135,25 @@ public:
     if (!bound) {
       static const JNINativeMethod natives[] = {
           {"pageMessage", "(JLjava/lang/String;)V", (void*) &webviewdetail::pageMessage},
+          {"pageGone", "(J)V", (void*) &webviewdetail::pageGone},
           {"folderFile", "(JLjava/lang/String;)[B", (void*) &webviewdetail::folderFile},
           {"folderType", "(JLjava/lang/String;)Ljava/lang/String;", (void*) &webviewdetail::folderType},
       };
-      bound = registerNatives(natives, 3);
+      bound = registerNatives(natives, 4);
       if (!bound) {
-        status_ = "the app's SonoreBridge lacks pageMessage, folderFile or folderType";
+        status_ = "the app's SonoreBridge lacks pageMessage, pageGone, folderFile or folderType";
         return false;
       }
     }
-    jmethodID make = e->GetStaticMethodID(
-        bridgeClass, "createWebView",
-        "(Landroid/app/Activity;JJLjava/lang/String;IIII)Landroid/webkit/WebView;");
-    if (failed(e) || !make) {
-      status_ = "SonoreBridge.createWebView is missing";
-      return false;
-    }
-    webviewdetail::live().insert(this);
     width_ = width;
     height_ = height;
-    int x = 0, y = 0, w = 0, h = 0;
-    placement(&x, &y, &w, &h);
-    jstring page = e->NewStringUTF(withBridge(html, bridge).c_str());
-    jobject view = e->CallStaticObjectMethod(bridgeClass, make, activity->clazz,
-                                             (jlong) (intptr_t) this, (jlong) (intptr_t) assets_, page,
-                                             x, y, w, h);
-    e->DeleteLocalRef(page);
-    if (failed(e) || !view) {
-      webviewdetail::live().erase(this);
-      status_ = "the WebView could not be made";
-      return false;
-    }
-    view_ = e->NewGlobalRef(view);
-    e->DeleteLocalRef(view);
-    ready_ = true;
-    return true;
+    page_ = pageWithBridge(html, bridge);
+    return openView(page_);
   }
 
   void destroy() {
+    gone_ = false;
+    holds_.letGo(onMessage);
     webviewdetail::live().erase(this);
     JNIEnv* e = env();
     jclass bridgeClass = android::bridgeClass();
@@ -174,6 +165,8 @@ public:
     }
     view_ = nullptr;
     ready_ = false;
+    std::string().swap(page_);
+    deaths_ = 0;
   }
 
   bool ready() const { return ready_; }
@@ -197,6 +190,7 @@ public:
   }
 
   void setVisible(bool visible) {
+    visible_ = visible;
     JNIEnv* e = env();
     jclass bridgeClass = android::bridgeClass();
     if (!view_ || !e || !bridgeClass) return;
@@ -220,12 +214,79 @@ public:
 
   /** The app's frame clock: onTick about thirty times a second. */
   void tick() {
+    if (gone_) reopen();
     if (!ready_ || !onTick) return;
     if (++frames_ % 2 == 0) onTick();
   }
 
 private:
   friend void webviewdetail::deliver(WebViewHost*, const std::string&);
+  friend void webviewdetail::pageGone(JNIEnv*, jclass, jlong);
+
+  /** A view on `page`, at the size this has. */
+  bool openView(const std::string& html) {
+    gone_ = false;
+    JNIEnv* e = env();
+    ANativeActivity* activity = currentActivity();
+    jclass bridgeClass = android::bridgeClass();
+    if (!e || !activity || !bridgeClass) return false;
+    jmethodID make = e->GetStaticMethodID(
+        bridgeClass, "createWebView",
+        "(Landroid/app/Activity;JJLjava/lang/String;IIII)Landroid/webkit/WebView;");
+    if (failed(e) || !make) {
+      status_ = "SonoreBridge.createWebView is missing";
+      return false;
+    }
+    webviewdetail::live().insert(this);
+    int x = 0, y = 0, w = 0, h = 0;
+    placement(&x, &y, &w, &h);
+    jstring page = e->NewStringUTF(html.c_str());
+    jobject view = e->CallStaticObjectMethod(bridgeClass, make, activity->clazz,
+                                             (jlong) (intptr_t) this, (jlong) (intptr_t) assets_, page,
+                                             x, y, w, h);
+    e->DeleteLocalRef(page);
+    if (failed(e) || !view) {
+      webviewdetail::live().erase(this);
+      status_ = "the WebView could not be made";
+      return false;
+    }
+    view_ = e->NewGlobalRef(view);
+    e->DeleteLocalRef(view);
+    ready_ = true;
+    return true;
+  }
+
+  /** The page's process has gone: it crashed, ran out of memory, or was ended.
+   *  Java has destroyed the view already. */
+  void pageDied() {
+    if (JNIEnv* e = env()) e->DeleteGlobalRef(view_);
+    view_ = nullptr;
+    ready_ = false;
+    gone_ = true;
+    captureKeys = false; // the page that asked is gone
+    holds_.letGo(onMessage);
+  }
+
+  /** Another view for the page, which says ready as it does at every load and
+   *  is told the plugin's values then. Past three times within a minute of each
+   *  other it says so instead, as webview_cocoa.h does. */
+  void reopen() {
+    const double now =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - diedAt_ > 60.0) deaths_ = 0;
+    diedAt_ = now;
+    bool open = false;
+    if (++deaths_ <= 3) {
+      open = openView(page_);
+    } else {
+      open = openView("<!doctype html><body style='background:#16181c;color:#c8ccd2;"
+                      "font:14px sans-serif;padding:24px'>This interface keeps stopping. "
+                      "Close the app and open it again.");
+      status_ = "the page keeps stopping";
+    }
+    if (!open || deaths_ > 3) __android_log_print(ANDROID_LOG_INFO, "sonore", "%s", status_.c_str());
+    if (!visible_) setVisible(false);
+  }
 
   /** Where the page goes, in device pixels: inside the system bars, its
    *  logical size at the display's density, held to the free area. */
@@ -240,32 +301,28 @@ private:
     if (surface.contentHeight() > 0 && *h > surface.contentHeight()) *h = surface.contentHeight();
   }
 
-  /** The page, with the bridge as the first thing in its head. */
-  static std::string withBridge(const std::string& html, const std::string& bridge) {
-    const std::string script = "<script>" + bridge + "</script>";
-    std::string out = html;
-    size_t at = std::string::npos;
-    for (const char* tag : {"<head>", "<HEAD>", "<head "}) {
-      at = out.find(tag);
-      if (at != std::string::npos) {
-        at = out.find('>', at);
-        break;
-      }
-    }
-    if (at != std::string::npos) out.insert(at + 1, script);
-    else out.insert(0, script);
-    return out;
-  }
-
   jobject view_ = nullptr;
   /** The page's folder, handed to Java by address; null when it has none. */
   const UiAssets* assets_ = nullptr;
   uint32_t width_ = 700, height_ = 420;
   bool ready_ = false;
+  /** The page with its bridge, for when it has to be loaded again. */
+  std::string page_;
+  bool visible_ = true;
+  bool gone_ = false; ///< Its process has, and tick() is to make another view.
+  int deaths_ = 0;
+  double diedAt_ = -1000.0;
   uint64_t frames_ = 0;
   bool heard_ = false;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
   std::string status_;
 };
+
+inline void webviewdetail::pageGone(JNIEnv*, jclass, jlong owner) {
+  auto* host = reinterpret_cast<WebViewHost*>((intptr_t) owner);
+  if (live().count(host)) host->pageDied();
+}
 
 inline void webviewdetail::deliver(WebViewHost* host, const std::string& json) {
   // Once, in the device log: the page reached the plugin. A page that loads
@@ -274,7 +331,7 @@ inline void webviewdetail::deliver(WebViewHost* host, const std::string& json) {
     host->heard_ = true;
     __android_log_print(ANDROID_LOG_INFO, "sonore", "the page is talking to the plugin");
   }
-  if (host->onMessage) host->onMessage(parseBridgeMessage(json));
+  if (host->onMessage) host->holds_.deliver(host->onMessage, parseBridgeMessage(json));
 }
 
 } // namespace android

@@ -5,7 +5,7 @@
 // automatically when the DSP declares the sidechain signature. No custom UI on
 // purpose: this example also proves the SDK-drawn native editor, which is
 // what a plugin without a page of its own gets.
-#define SONORE_NUM_PARAMS 4
+#define SONORE_NUM_PARAMS 5
 
 #include <string>
 
@@ -16,6 +16,16 @@ struct SonoreDsp {
   sonore::EnvFollower env;
   sonore::Smooth duckSm, outSm;
   float lastAttack = -1.0f, lastRelease = -1.0f;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
+  float reduction = 0.0f; // dB, the deepest this block went
+
+  /** The read-only parameter, for a host to show beside the others; and the
+   *  same number for the gain-reduction meter of an interface. */
+  float readout(int index) const { return index == 4 ? reduction : 0.0f; }
+  float gainReduction() const { return reduction; }
 
   void prepare(const sonore::ProcessSpec& spec) {
     const float sr = (float) spec.sampleRate;
@@ -27,6 +37,8 @@ struct SonoreDsp {
     outSm.setup(sr, 12.0f);
     outSm.snap(1.0f);
     lastAttack = lastRelease = -1.0f;
+    arrived = false;
+    reduction = 0.0f;
   }
 
   /** State this DSP owns beyond its parameters. A ducker barely needs one,
@@ -66,6 +78,12 @@ struct SonoreDsp {
     // Once per block: the control is constant across it, and the smoother
     // does the ramp, so the dB-to-gain power need not run per sample.
     const float outTarget = sonore::dbToGain(p[3]);
+    if (!arrived) {
+      duckSm.snap(p[0] * 0.01f);
+      outSm.snap(outTarget);
+      arrived = true;
+    }
+    float deepest = 1.0f;
     for (size_t i = 0; i < n; ++i) {
       const float amount = duckSm.next(p[0] * 0.01f); // percentage control
       const float outGain = outSm.next(outTarget);
@@ -75,9 +93,12 @@ struct SonoreDsp {
       // follower in 0..~1 for sane material; clamp so a hot key cannot invert.
       float duck = 1.0f - amount * env.process(key) * 4.0f;
       if (duck < 0.0f) duck = 0.0f;
+      if (duck < deepest) deepest = duck;
       const float g = duck * outGain;
       for (size_t c = 0; c < nch; ++c) io.getChannelPointer(c)[i] *= g;
     }
+    // Silenced altogether is "all of it", which a meter shows as its end.
+    reduction = deepest >= 1.0f ? 0.0f : deepest > 0.001f ? -sonore::gainToDb(deepest) : 60.0f;
   }
 };
 
@@ -88,6 +109,9 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"attack", "Attack", "ms", 0.1f, 100.0f, 5.0f, 0},
     {"release", "Release", "ms", 10.0f, 1000.0f, 120.0f, 0},
     {"output", "Output", "dB", -24.0f, 12.0f, 0.0f, 0},
+    // What the plugin says rather than what it is told: read-only, the last
+    // field, and so never automated. See readout() above.
+    {"reduction", "Reduction", "dB", 0.0f, 60.0f, 0.0f, 0, nullptr, nullptr, 0, false, false, true},
 };
 
 static const sonore::PluginDescriptor kDesc = {

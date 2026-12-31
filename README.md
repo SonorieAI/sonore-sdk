@@ -78,7 +78,7 @@ legacy `initialize` protocol, and every tool only reads the checkout.
 | `sonore_header` | What one header is for, its public types, and the include line. |
 | `sonore_headers` | Every header with a one-line purpose. |
 | `sonore_example` | A complete working plugin, one file per call, then the local headers it includes by name: effect, instrument, sidechain, aux outputs, MIDI output, sampler, flexible channels, reverb, native editor, or the player app. |
-| `sonore_rules` | The shape of a plugin, which `process` signature makes an instrument, latency reporting, and what is forbidden on the audio thread. |
+| `sonore_rules` | The shape of a plugin, which `process` signature takes what, latency reporting, and what is forbidden on the audio thread. |
 
 "An empty result is a real answer" holds only if search never misses a name the
 headers have, so `npm run verify:mcp` checks it: every public type reads back
@@ -144,13 +144,19 @@ Without the `skills` CLI, copy `skills/sonore-sdk` into `~/.claude/skills/`
 
 Windows and Linux are built and tested continuously: unit tests and our own
 host tests, with clap-validator and pluginval (strictness 5, advisory) run on
-CI over the saturator and the synth. The VST3s have also been exercised in a
-real DAW (REAPER, 2026-08-23). macOS is built and tested by CI too: the same
-unit and host tests, plus Apple's `auval` over six of the eight example Audio
-Units with zero warnings (since 2026-09-01). What no CI runner can
-exercise is a real audio device, a MIDI device or an on-screen window, so the
-CoreAudio, CoreMIDI and Cocoa window paths are compiled but have not yet been
-run by a person.
+CI over the saturator and the synth. macOS is built and tested by CI too: the same
+unit and host tests, plus Apple's `auval` over the nine example Audio Units
+with zero warnings. The same suite also passes on a
+real Mac, an Intel MacBook on macOS 15 (since 2026-12): CoreAudio on its own
+output device, CoreMIDI through virtual ports, plugins hosted as Audio Units,
+and the Cocoa, WKWebView, OpenGL and Metal windows.
+
+The example plugins have also been tested inside three DAWs (2026-12), with
+their editors open:
+
+- **Logic Pro 11** (macOS): Audio Units
+- **REAPER 7** (macOS): Audio Units, VST3, CLAP and LV2
+- **FL Studio 2025** (Windows): VST3 and CLAP
 
 ## Getting help
 
@@ -171,7 +177,8 @@ commercial products; the patent grant and its termination clause come with it.
 Two files are worth reading before you ship something built with this:
 
 - [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md): the vendored headers
-  (CLAP, LV2, VST3 C API, minimp3, stb_vorbis) and their licences, plus the
+  (CLAP, LV2, VST3 C API, minimp3, stb_vorbis) and their licences, the notices
+  of HarfBuzz, Unicode and Microsoft that the native editor's text needs, plus the
   format obligations no software licence can grant you: AAX requires Avid's
   approval and a PACE signature on every build, Steinberg's terms govern the
   VST name and logo, and VST2 is deliberately impossible.

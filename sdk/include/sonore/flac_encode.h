@@ -326,7 +326,8 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
       channelSamples[c].assign(count, 0);
       for (size_t i = 0; i < count; ++i) {
         double v = std::nearbyint((double) interleaved[(start + i) * numChannels + c] * scale);
-        if (!(v >= -scale)) v = -scale; // NaN too
+        if (std::isnan(v)) v = 0.0; // silence, as in the MP3 writer, not a full-scale click
+        if (v < -scale) v = -scale;
         if (v > scale - 1.0) v = scale - 1.0;
         channelSamples[c][i] = (int32_t) v;
       }
@@ -354,7 +355,7 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
     frame.writeBits(headerCrc, 8);
 
     for (uint16_t c = 0; c < numChannels; ++c) {
-      const std::vector<int32_t>& samples = channelSamples[c];
+      std::vector<int32_t>& samples = channelSamples[c];
 
       // Constant subframes are worth checking for: silence and DC are common
       // in rendered material and cost four bytes instead of thousands.
@@ -372,6 +373,18 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
         continue;
       }
 
+      // Low bits that are zero in every sample -- 16-bit audio saved as 24 --
+      // are said once and left out. Coded with the rest, they made a file half
+      // as large again, and in it runs of ones that ffmpeg could take for the
+      // start of a frame: it then refused a file the reference decoder reads.
+      uint32_t used = 0;
+      for (size_t i = 0; i < count; ++i) used |= (uint32_t) samples[i];
+      int wasted = 0;
+      while (wasted < bitDepth - 4 && !((used >> wasted) & 1u)) ++wasted;
+      if (wasted > 0)
+        for (size_t i = 0; i < count; ++i) samples[i] /= (int32_t) 1 << wasted; // exact
+      const int sampleBits = bitDepth - wasted;
+
       // The first order with the smallest total, as when each order's
       // residuals were made in turn and the best kept; then that order's.
       uint64_t totals[5];
@@ -388,8 +401,13 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
 
       frame.writeBits(0, 1);                            // mandatory zero
       frame.writeBits((uint64_t) (8 + bestOrder), 6);   // FIXED, this order
-      frame.writeBits(0, 1);                            // no wasted bits
-      for (int i = 0; i < bestOrder; ++i) frame.writeSigned(samples[(size_t) i], bitDepth);
+      if (wasted > 0) {
+        frame.writeBits(1, 1);      // so many wasted bits, as that many less one zeros and a one
+        frame.writeBits(1, wasted);
+      } else {
+        frame.writeBits(0, 1);      // no wasted bits
+      }
+      for (int i = 0; i < bestOrder; ++i) frame.writeSigned(samples[(size_t) i], sampleBits);
 
       // Method 0 (4-bit parameters, 15 the escape) while the parameter fits
       // under 15; method 1 (5-bit, 31 the escape) above it.
@@ -408,11 +426,7 @@ inline bool writeFlac(const char* path, const float* interleaved, size_t numFram
     out.push_back((uint8_t) (frameCrc & 0xff));
   }
 
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 } // namespace sonore

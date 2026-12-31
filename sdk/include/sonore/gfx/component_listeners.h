@@ -102,7 +102,8 @@ private:
  * component hears it too: an inactivity detector watching a whole editor, a
  * viewport scrolling when its content is dragged. Listeners are told BEFORE
  * the component itself, so a listener cannot be starved by a handler that
- * destroys the component it ran on.
+ * destroys the component it ran on. A listener may destroy the component too;
+ * the listeners after it are then not told of that event.
  */
 class MouseListener {
 public:
@@ -258,7 +259,16 @@ inline std::vector<MouseListener*>& liveMouseListeners() {
  * allocation, no weak pointers, and nothing per component.
  */
 struct DeletionWatch {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+// The address of a local, kept in a static: what the list is. gcc does not see
+// that the destructor always takes it out again.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
   explicit DeletionWatch(const Component* c) : watched(c), next(head()) { head() = this; }
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
+#pragma GCC diagnostic pop
+#endif
   ~DeletionWatch() {
     for (DeletionWatch** p = &head(); *p; p = &(*p)->next)
       if (*p == this) {

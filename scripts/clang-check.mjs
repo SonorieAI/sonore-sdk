@@ -75,6 +75,18 @@ for (const line of configured.stdout.toString().split(/\r?\n/)) {
 }
 
 const db = JSON.parse(readFileSync(join(buildDir, "compile_commands.json"), "utf8"));
+
+// A page's folder is turned into a header by the build (sonore_add_ui), and
+// nothing is built here: the header is made on its own, by the rule for it.
+for (const target of new Set(db.flatMap((e) =>
+  [...e.command.matchAll(/sonore_ui[\\/]([^\\/"]+)[\\/]sonore_ui_assets\.h/g)].map((m) => m[1])))) {
+  const made = spawnSync("nmake", ["/nologo", "/f", `CMakeFiles\\${target}.dir\\build.make`,
+    `sonore_ui\\${target}\\sonore_ui_assets.h`], { cwd: buildDir, env, stdio: "pipe", shell: true });
+  if (made.status !== 0) {
+    log(`clang-check: the page folder of ${target} could not be embedded\n${made.stdout}${made.stderr}`);
+    process.exit(1);
+  }
+}
 const files = [...new Set(db.map((e) => e.file))]
   .filter((f) => !f.includes("_deps") && f.includes(filter))
   .sort();
@@ -96,6 +108,9 @@ const args = (file) => [
   // that one TU never takes went unchecked here and failed both of CI's
   // non-Windows compilers (a stb_vorbis macro, R, in resample.h).
   "--extra-arg=/Zc:twoPhase",
+  // offsetof as a constant. cl and clang-cl set this themselves; clang-tidy
+  // reading the UCRT's stddef.h gets a cast, which clang refuses in one.
+  "--extra-arg=/D_CRT_USE_BUILTIN_OFFSETOF",
   file,
 ];
 

@@ -197,7 +197,7 @@ private:
     hunks_.clear();
   }
 
-  void emit(size_t aFrom, size_t aTo, size_t bFrom, size_t bTo) {
+  void addHunk(size_t aFrom, size_t aTo, size_t bFrom, size_t bTo) {
     if (aFrom == aTo && bFrom == bTo) return;
     // Hunks arrive left to right; two that touch are one change.
     if (!hunks_.empty() && hunks_.back().aTo == aFrom && hunks_.back().bTo == bFrom) {
@@ -221,7 +221,7 @@ private:
       --bHi;
     }
     if (aLo == aHi || bLo == bHi) {
-      emit(aLo, aHi, bLo, bHi);
+      addHunk(aLo, aHi, bLo, bHi);
       return;
     }
     size_t splitA = 0, splitB = 0;
@@ -234,7 +234,7 @@ private:
     // Nothing in common: replacing the whole region IS the minimal edit.
     // Otherwise it is the fallback, and the result is no longer minimal.
     if (found != Search::nothingInCommon) minimal_ = false;
-    emit(aLo, aHi, bLo, bHi);
+    addHunk(aLo, aHi, bLo, bHi);
   }
 
   enum class Search { split, nothingInCommon, gaveUp };

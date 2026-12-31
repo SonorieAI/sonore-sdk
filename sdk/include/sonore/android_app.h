@@ -93,8 +93,33 @@ struct ActivityHooks {
 // ── JNI, on framework classes (currentActivity, env and failed are in
 // android_jni.h, with the SDK's own Java class) ─────────────────────────────
 
-/** The density scale: one logical pixel in device pixels (dpi / 160). */
+/** The density scale: one logical pixel in device pixels (dpi / 160). From the
+ *  activity's own configuration: the asset manager's stays the one the activity
+ *  started with, on Android 15 at least, whatever the density has become. */
 inline float densityScale(ANativeActivity* activity) {
+  if (JNIEnv* e = activity->env) {
+    jint own = 0;
+    jclass ctx = e->GetObjectClass(activity->clazz);
+    jmethodID getResources = e->GetMethodID(ctx, "getResources", "()Landroid/content/res/Resources;");
+    jobject resources = (!failed(e) && getResources) ? e->CallObjectMethod(activity->clazz, getResources) : nullptr;
+    if (!failed(e) && resources) {
+      jclass resourcesClass = e->GetObjectClass(resources);
+      jmethodID getConfiguration =
+          e->GetMethodID(resourcesClass, "getConfiguration", "()Landroid/content/res/Configuration;");
+      jobject now = (!failed(e) && getConfiguration) ? e->CallObjectMethod(resources, getConfiguration) : nullptr;
+      if (!failed(e) && now) {
+        jclass configurationClass = e->GetObjectClass(now);
+        jfieldID densityDpi = e->GetFieldID(configurationClass, "densityDpi", "I");
+        if (!failed(e) && densityDpi) own = e->GetIntField(now, densityDpi);
+        e->DeleteLocalRef(configurationClass);
+        e->DeleteLocalRef(now);
+      }
+      e->DeleteLocalRef(resourcesClass);
+      e->DeleteLocalRef(resources);
+    }
+    e->DeleteLocalRef(ctx);
+    if (own > 0) return (float) own / 160.0f; // 0 is Configuration.DENSITY_DPI_UNDEFINED
+  }
   AConfiguration* config = AConfiguration_new();
   if (!config) return 1.0f;
   AConfiguration_fromAssetManager(config, activity->assetManager);
@@ -301,7 +326,11 @@ inline void keepScreenOn(ANativeActivity* activity) {
 
 // ── The activity's loop ──────────────────────────────────────────────────────
 
-/** The state of the one activity this process runs, and its looper wiring. */
+/** The state of the activity this process shows, and its looper wiring. There
+ *  can be two activities for a moment: an app left and opened again at once has
+ *  its new one started before the old one is stopped and destroyed. run() ends
+ *  the old one's app then, and what that one is told afterwards is ignored:
+ *  every callback asks isCurrent() first. */
 struct ActivityState {
   ANativeActivity* activity = nullptr;
   ActivityHooks* hooks = nullptr;
@@ -311,6 +340,8 @@ struct ActivityState {
   int frameTimer = -1;
   bool visible = false;
   float scale = 1.0f;
+  int insets[4] = {0, 0, 0, 0}; ///< Left, top, right, bottom, as last laid out.
+  unsigned frames = 0;
 };
 
 inline ActivityState& state() {
@@ -318,27 +349,39 @@ inline ActivityState& state() {
   return s;
 }
 
+/** Whether a callback is for the activity this process shows. */
+inline bool isCurrent(ANativeActivity* activity) { return activity && activity == state().activity; }
+
 enum : int { kLooperInput = 1, kLooperFrame = 2, kLooperMessages = 3 };
 
-inline int onInputReady(int, int, void*) {
-  ActivityState& s = state();
-  if (!s.queue) return 1;
+inline int onInputReady(int, int, void* data) {
+  auto* queue = static_cast<AInputQueue*>(data);
   AInputEvent* event = nullptr;
-  while (AInputQueue_getEvent(s.queue, &event) >= 0) {
+  while (AInputQueue_getEvent(queue, &event) >= 0) {
     // The IME gets first refusal; then the surface, which hands back what it
     // does not use -- the Back key above all.
-    if (AInputQueue_preDispatchEvent(s.queue, event)) continue;
+    if (AInputQueue_preDispatchEvent(queue, event)) continue;
     const bool handled = gfx::AndroidSurface::instance().handleInput(event);
-    AInputQueue_finishEvent(s.queue, event, handled ? 1 : 0);
+    AInputQueue_finishEvent(queue, event, handled ? 1 : 0);
   }
   return 1;
 }
+
+inline void windowChanged();
 
 inline int onFrame(int fd, int, void*) {
   uint64_t expirations = 0;
   (void) ::read(fd, &expirations, sizeof(expirations));
   ActivityState& s = state();
   if (!s.visible) return 1;
+  // The bars get their new size some time after a new density was told, and
+  // change sides without a word when a phone is turned right over. So they are
+  // looked at twice a second.
+  if (s.window && ++s.frames % 30 == 0) {
+    int now[4];
+    if (systemInsets(&now[0], &now[1], &now[2], &now[3]) && std::memcmp(now, s.insets, sizeof(now)) != 0)
+      windowChanged();
+  }
   if (s.hooks) s.hooks->frame();
   gfx::AndroidSurface::instance().tick();
   return 1;
@@ -366,67 +409,32 @@ inline void windowChanged() {
   gfx::AndroidSurface& surface = gfx::AndroidSurface::instance();
   surface.attach(s.window);
   surface.resized();
-  int l = 0, t = 0, r = 0, b = 0;
-  systemInsets(&l, &t, &r, &b);
-  surface.setInsets(l, t, r, b);
+  systemInsets(&s.insets[0], &s.insets[1], &s.insets[2], &s.insets[3]);
+  surface.setInsets(s.insets[0], s.insets[1], s.insets[2], s.insets[3]);
   if (s.hooks && s.window) s.hooks->windowReady(surface.contentWidth(), surface.contentHeight(), s.scale);
 }
 
-// The NativeActivity callbacks, every one on the main thread.
-inline void onStart(ANativeActivity*) {
-  ActivityState& s = state();
-  s.visible = true;
-  setFrameClock(true);
-  if (s.hooks) s.hooks->started();
-}
-inline void onResume(ANativeActivity*) {
-  if (state().hooks) state().hooks->resumed();
-}
-inline void onPause(ANativeActivity*) {
-  if (state().hooks) state().hooks->paused();
-}
-inline void onStop(ANativeActivity*) {
+inline void stopActivity() {
   ActivityState& s = state();
   s.visible = false;
   setFrameClock(false);
   if (s.hooks) s.hooks->stopped();
 }
-inline void onWindowCreated(ANativeActivity*, ANativeWindow* window) {
-  state().window = window;
-  windowChanged();
-}
-inline void onWindowResized(ANativeActivity*, ANativeWindow*) { windowChanged(); }
-inline void onWindowRedrawNeeded(ANativeActivity*, ANativeWindow*) {
-  gfx::AndroidSurface::instance().invalidate();
-  gfx::AndroidSurface::instance().present();
-}
-/** The bars appeared, went or moved: the editor follows the free area. */
-inline void onContentRectChanged(ANativeActivity*, const ARect*) {
-  if (state().window) windowChanged();
-}
-inline void onWindowDestroyed(ANativeActivity*, ANativeWindow*) {
+inline void loseWindow() {
   ActivityState& s = state();
   if (s.hooks) s.hooks->windowLost();
   gfx::AndroidSurface::instance().detach();
   s.window = nullptr;
 }
-inline void onInputQueueCreated(ANativeActivity*, AInputQueue* queue) {
+
+/** End the app of the activity there is, from wherever its life has got to. */
+inline void endActivity() {
   ActivityState& s = state();
-  s.queue = queue;
-  AInputQueue_attachLooper(queue, s.looper, kLooperInput, &onInputReady, nullptr);
-}
-inline void onInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) {
-  AInputQueue_detachLooper(queue);
-  state().queue = nullptr;
-}
-inline void onConfigurationChanged(ANativeActivity* activity) {
-  ActivityState& s = state();
-  s.scale = densityScale(activity);
-  gfx::AndroidSurface::instance().setDensityScale(s.scale);
-  if (s.window) windowChanged();
-}
-inline void onDestroy(ANativeActivity*) {
-  ActivityState& s = state();
+  if (!s.activity) return;
+  if (s.visible) stopActivity();
+  if (s.window) loseWindow();
+  if (s.queue) AInputQueue_detachLooper(s.queue);
+  s.queue = nullptr;
   setFrameClock(false);
   if (s.hooks) {
     s.hooks->destroyed();
@@ -445,8 +453,68 @@ inline void onDestroy(ANativeActivity*) {
   s.activity = nullptr;
 }
 
+// The NativeActivity callbacks, every one on the main thread.
+inline void onStart(ANativeActivity* activity) {
+  if (!isCurrent(activity)) return;
+  ActivityState& s = state();
+  s.visible = true;
+  setFrameClock(true);
+  if (s.hooks) s.hooks->started();
+}
+inline void onResume(ANativeActivity* activity) {
+  if (isCurrent(activity) && state().hooks) state().hooks->resumed();
+}
+inline void onPause(ANativeActivity* activity) {
+  if (isCurrent(activity) && state().hooks) state().hooks->paused();
+}
+inline void onStop(ANativeActivity* activity) {
+  if (isCurrent(activity)) stopActivity();
+}
+inline void onWindowCreated(ANativeActivity* activity, ANativeWindow* window) {
+  if (!isCurrent(activity)) return;
+  state().window = window;
+  windowChanged();
+}
+inline void onWindowResized(ANativeActivity* activity, ANativeWindow*) {
+  if (isCurrent(activity)) windowChanged();
+}
+inline void onWindowRedrawNeeded(ANativeActivity* activity, ANativeWindow*) {
+  if (!isCurrent(activity)) return;
+  gfx::AndroidSurface::instance().invalidate();
+  gfx::AndroidSurface::instance().present();
+}
+/** The bars appeared, went or moved: the editor follows the free area. */
+inline void onContentRectChanged(ANativeActivity* activity, const ARect*) {
+  if (isCurrent(activity) && state().window) windowChanged();
+}
+inline void onWindowDestroyed(ANativeActivity* activity, ANativeWindow*) {
+  if (isCurrent(activity)) loseWindow();
+}
+inline void onInputQueueCreated(ANativeActivity* activity, AInputQueue* queue) {
+  if (!isCurrent(activity)) return;
+  ActivityState& s = state();
+  s.queue = queue;
+  AInputQueue_attachLooper(queue, s.looper, kLooperInput, &onInputReady, queue);
+}
+inline void onInputQueueDestroyed(ANativeActivity*, AInputQueue* queue) {
+  AInputQueue_detachLooper(queue);
+  if (state().queue == queue) state().queue = nullptr;
+}
+inline void onConfigurationChanged(ANativeActivity* activity) {
+  if (!isCurrent(activity)) return;
+  ActivityState& s = state();
+  s.scale = densityScale(activity);
+  gfx::AndroidSurface::instance().setDensityScale(s.scale);
+  if (s.window) windowChanged();
+}
+inline void onDestroy(ANativeActivity* activity) {
+  if (isCurrent(activity)) endActivity();
+}
+
 /** Wire an activity to `hooks` (taken over: deleted when the activity ends). */
 inline void run(ANativeActivity* activity, ActivityHooks* hooks) {
+  // First of all: what the app before this one saves is what this one opens with.
+  endActivity();
   ActivityState& s = state();
   s.activity = activity;
   s.hooks = hooks;

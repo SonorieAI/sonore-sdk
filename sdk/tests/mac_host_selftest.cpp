@@ -239,6 +239,16 @@ void testRegistry() {
   viaHost.format = "AU";
   viaHost.id = "aufx:dely:appl";
   ok(sonore::host::loadPlugin(viaHost) != nullptr, "host.h's loadPlugin routes format AU here");
+  viaHost.id = "aufx:dist:appl"; // which has presets, as AUDelay has not
+  if (const auto dist = sonore::host::loadPlugin(viaHost)) {
+    int right = 0;
+    for (int i = 0; i < dist->numPresets(); ++i)
+      right += dist->loadPreset(i) && dist->currentPreset() == i && dist->currentPresetName() == dist->presetName(i);
+    ok(right > 0 && right == dist->numPresets(), "AUDistortion is on each preset it is given",
+       std::to_string(right) + " of " + std::to_string(dist->numPresets()));
+  } else {
+    skip("AUDistortion", "not found");
+  }
   const std::vector<std::string> folders = sonore::host::AudioUnitPluginFormat::defaultSearchPaths();
   bool described = false;
   for (const std::string& folder : folders) {
@@ -293,6 +303,35 @@ double rms(const std::vector<float>& v) {
   return v.empty() ? 0.0 : std::sqrt(sum / (double) v.size());
 }
 
+/** What an open editor that listens does: hear that parameter `id` moved. */
+struct ListeningEditor {
+  AUEventListenerRef listener = nullptr;
+  int heard = 0;
+  ListeningEditor(AudioUnit unit, AudioUnitParameterID id) {
+    AUEventListenerCreate(&ListeningEditor::on, this, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode, 0.0f, 0.0f,
+                          &listener);
+    AudioUnitEvent event{};
+    event.mEventType = kAudioUnitEvent_ParameterValueChange;
+    event.mArgument.mParameter.mAudioUnit = unit;
+    event.mArgument.mParameter.mParameterID = id;
+    event.mArgument.mParameter.mScope = kAudioUnitScope_Global;
+    if (listener) AUEventListenerAddEventType(listener, this, &event);
+  }
+  ~ListeningEditor() {
+    if (listener) AUListenerDispose(listener);
+  }
+  static void on(void* self, void*, const AudioUnitEvent*, UInt64, AudioUnitParameterValue) {
+    ++static_cast<ListeningEditor*>(self)->heard;
+  }
+  /** Whether it has heard anything since it was last asked. */
+  bool told() {
+    for (int i = 0; i < 5; ++i) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+    const bool any = heard > 0;
+    heard = 0;
+    return any;
+  }
+};
+
 void testEffect() {
   std::printf("\n-- AUDelay, loaded, rendered, automated, saved --\n");
   std::string error;
@@ -331,6 +370,16 @@ void testEffect() {
     ok(au->setParameterValue(0, target), "setParameterValue", au->lastError());
     ok(std::fabs(au->parameterValue(0) - target) < 1e-3 * (1.0 + std::fabs(target)),
        "and parameterValue reads it back");
+    ListeningEditor editor(au->audioUnit(), p.id);
+    editor.told();
+    std::vector<sonore::host::ParamEdit> echoed;
+    au->drainParameterEdits(echoed);
+    echoed.clear();
+    ok(au->setParameterValue(0, p.defaultValue) && editor.told(), "an open editor hears what the host sets");
+    ok(au->drainParameterEdits(echoed) == 0, "and the host does not hear itself", std::to_string(echoed.size()));
+    if (au->numPresets() > 0) ok(au->loadPreset(0) && editor.told(), "it hears of a preset");
+    std::vector<uint8_t> kept;
+    ok(au->saveState(kept) && au->loadState(kept.data(), kept.size()) && editor.told(), "and of a session");
   }
   std::vector<uint8_t> state;
   ok(au->saveState(state) && state.size() > 5 && std::memcmp(state.data(), "<?xml", 5) == 0,

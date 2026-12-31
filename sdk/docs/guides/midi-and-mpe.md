@@ -21,7 +21,32 @@ void process(sonore::AudioBlock<float>& io, const float* p, sonore::MidiBuffer& 
 
 To have everything at once (MIDI in and out, per-note expression, aux outputs,
 the sidechain), use the `sonore::ProcessContext` form instead:
-`void process(sonore::ProcessContext& ctx, const float* p)`.
+`void process(sonore::ProcessContext& ctx, const float* p)`. The host is offered
+a sidechain input when the DSP also declares the form that names one,
+`void process(sonore::AudioBlock<float>& io, sonore::AudioBlock<float>& sidechain, const float* p)`;
+with the `ProcessContext` form there, that one is never called.
+
+An instrument's `ProcessContext` form gets the notes. An effect's gets them when
+the plugin asks for a MIDI input; until it does, the host offers none and
+`ctx.midi` is always empty. There are two ways to ask:
+
+- `producesMidi` in the descriptor, for an effect that sends MIDI as well;
+- for one that only reads it, the three-argument form above declared beside the
+  `ProcessContext` form, which is then never called.
+
+The browser preview does not know the descriptor and hands the notes to every
+`ProcessContext` form, so an effect that forgot to ask gets them there and not
+in a host.
+
+A MIDI-taking effect written with the three-argument form alone has asked. As an
+Audio Unit, either kind needs `AU_TYPE aumf` (a music effect): a host sends no
+MIDI to an `aufx`.
+
+Only one form is called for a block, so the three-argument form and the sidechain
+form without a `ProcessContext` form do not compile. Nor does the plain 64-bit
+form, `process(sonore::AudioBlock<double>& io, const float* p)`, beside any of
+the three, as it is handed no MIDI, no sidechain and no aux outputs: declare
+`process(sonore::ProcessContextT<double>& ctx, const float* p)`.
 
 Each event in a `sonore::MidiBuffer` carries its frame within the block
 (`samplePosition`). Apply it at that frame rather than at the block's start:
@@ -57,7 +82,7 @@ manager finds them at compile time:
 | `void setTuning(float semitones)` | this note's own bend (MPE) |
 | `void setPressure(float)`, `void setBrightness(float)` | this note's pressure and timbre, 0 to 1 |
 | `void setModWheel(float)` | CC 1, 0 to 1 |
-| `void kill()` | silence now: All Sound Off (CC 120) stops the voice outright |
+| `void kill()` | silence now: All Sound Off (CC 120), a host's choke and `reset()` stop the voice outright |
 | `void setParamMod(int param, float amount)`, `void setParamModWide(int param, float amount)` | a host's offset to a parameter for this note alone, and for every note (below) |
 
 `sonore::renderVoices(voices, ctx)` is a whole instrument block. It applies every
@@ -79,7 +104,12 @@ The MIDI goes through `sonore::applyMidi()`, which also works on its own:
 - notes, with their channel;
 - the pedals, and All Notes Off and All Sound Off;
 - the pitch wheel, at `setPitchBendRange()` (2 semitones by default);
-- channel pressure, and the mod wheel.
+- channel pressure, poly aftertouch and the mod wheel.
+
+Call `reset()` from the DSP's `prepare()`, and from its `reset()` if it has one:
+every voice is silenced, every key and both pedals are up. `allNotesOff()` is not
+enough there. It leaves the pedals as the player has them, and a pedal whose
+release the host never sends would hold every note played afterwards.
 
 `drainEndedNotes()` reports each note that has finished sounding, release tail
 included: its key, its channel and, where `noteOn()` was given one, the host's
@@ -94,12 +124,16 @@ with no new attack. Either way the manager remembers the keys held:
 
 - lifting the note that sounds returns to a key still down, which is what a
   trill needs;
+- each key's own bend, pressure and brightness are kept with it, and the line
+  plays with them when it comes back to that key;
 - `setNotePriority()` picks which held key sounds: the last pressed (the
   default), the lowest (a bass line) or the highest (a lead).
 
 The glide itself is the voice's: `sonore::Portamento` moves a pitch in
 semitones, over a fixed time or at a rate per octave. `jumpTo()` the note in
-`noteOn()`, `glideTo()` it in `legatoTo()`, and read `next()` every sample.
+`noteOn()`, `glideTo()` it in `legatoTo()`, and read `next()` every sample. The
+new note's velocity is glided to as well, through a `sonore::Smooth`: the voice
+is sounding, and a level that steps is heard as a click.
 
 ## A modulation matrix
 
@@ -123,13 +157,18 @@ struct Voice {
   sonore::ModMatrix<kNumSources, kNumDestinations> mod;
   const sonore::ModRouting<4>* routing = nullptr; // the patch's, shared by every voice
   float cutoffOctaves = 0.0f, pitchSemitones = 0.0f;
+  static constexpr int kEvery = 16; // samples from one modulate() to the next
 
+  void prepare(double sampleRate) {
+    lfo.setSampleRate((float) sampleRate / kEvery); // the rate next() is called at
+    lfo.reset(); // its random shapes from the start, so two bounces are the same
+  }
   void noteOn(int, float velocity) {
     mod.reset();
     mod.setSource(kVelocity, velocity);
     lfo.retrigger(); // each note's LFO from the top of its cycle
   }
-  // Every few samples: the control rate a filter's coefficients can afford.
+  // Every kEvery samples: the control rate a filter's coefficients can afford.
   void modulate() {
     mod.setSource(kLfo, lfo.next());
     mod.process(*routing);
@@ -186,6 +225,14 @@ the CLAP wrapper sends it to the host as NOTE_END. A DSP that renders its
 voices by hand calls `sonore::reportEndedNotes(voices, *ctx.endedNotes, frame)`
 once per block, when `ctx.endedNotes` is not null.
 
+A CLAP host can also choke one note: a pad in a drum rack that cuts another,
+a closed hi-hat over the open one. That is not a release, and a sustain pedal
+does not hold it. MIDI has no message for it, so the note comes as a note-off
+in `ctx.midi` and `ctx.chokes` says that it is a choke; `renderVoices()` then
+stops the voice through its `kill()`, faded over 2 ms. A DSP that takes its
+MIDI by hand calls `sonore::applyChoke(voices, event, ctx.chokes)` for each
+event ahead of its own note-off, as the example sampler does.
+
 A DSP with a Voices control also declares `int voiceCount() const` beside
 `voiceCapacity()`, and a CLAP host is told when it moves. The example synth
 (`sdk/examples/synth/plugin.cpp`) does all of this: its Cutoff and Resonance
@@ -196,21 +243,32 @@ are modulatable per note.
 An MPE controller bends, presses and brightens each finger on its own. Setting
 `supportsMpe = true` in the descriptor does three things:
 
-- it declares MPE to CLAP and VST3 hosts (an Audio Unit does not report
-  `kAudioUnitProperty_SupportsMPE`);
+- it declares MPE to CLAP, VST3 and Audio Unit hosts, and tells a VST3 host which
+  expression each movement of a finger drives;
 - it decodes MPE's channel-per-note MIDI into expression events, in every
-  format;
+  format, and an ordinary keyboard's poly aftertouch into a pressure for its
+  key;
 - it fills `ctx.expression`.
 
 It needs the `ProcessContext` form: the simpler signatures have nowhere to put
-the expression. Each event belongs to a voice by key AND channel, since under
-MPE two fingers on the same key are two notes; `renderVoices()` matches them
-for you.
+the expression. `renderVoices()` finds the voice each event belongs to. An event
+with a `noteId` belongs to the note the host started with that id. One without,
+which is what MIDI is decoded into, belongs to a key AND channel, since under
+MPE two fingers on the same key are two notes. A DSP that reads the events
+itself must look at `noteId` first, as `voices.forEachVoiceOf()` does: a CLAP or
+VST3 host may go on sending expression for a note in its release, and by key and
+channel alone that also moves a newer note on the same key.
+
+Without `supportsMpe` a DSP is given one per-note expression: pressure, as the
+poly aftertouch of the note's key in `ctx.midi`. A host's others (tuning,
+brightness, volume, pan) have no MIDI message for a single note and are left
+out; a VST3 host is not offered any.
 
 Call `voices.setMpe(true)`: the wrapper has already folded the pitch wheel and
 channel pressure into each note's expression, and the voice manager then
 leaves the raw messages alone rather than bend every note twice. A keyboard
-that is not MPE still has a wheel, and it bends at two semitones, or at what the
+that is not MPE still has a wheel, which bends the notes a pedal holds along
+with the keys that are down. It bends at two semitones, or at what the
 DSP's `float pitchBendRange(const float* params) const` returns (a "Bend Range"
 control). The wrapper asks before every block, with the values that block will
 be handed. A range the keyboard announces itself (RPN 0) takes over for its
@@ -227,6 +285,7 @@ struct Voice {
   sonore::Oscillator osc;
   sonore::ADSR env;
   sonore::Portamento glide;
+  sonore::Smooth velocitySm;
   float velocity = 1.0f, bend = 0.0f, pressure = 0.0f;
 
   void setSampleRate(float sr) {
@@ -234,6 +293,7 @@ struct Voice {
     env.setSampleRate(sr);
     glide.setSampleRate(sr);
     glide.setTime(0.08f); // 80 ms from one legato note to the next
+    velocitySm.setup(sr, 5.0f);
     sonore::ADSR::Parameters a;
     a.attack = 0.005f;
     a.decay = 0.2f;
@@ -244,6 +304,7 @@ struct Voice {
   // The four methods VoiceManager calls.
   void noteOn(int note, float vel) {
     velocity = vel;
+    velocitySm.snap(vel);
     bend = pressure = 0.0f;
     glide.jumpTo((float) note);
     osc.reset();
@@ -253,15 +314,16 @@ struct Voice {
   bool isActive() const { return env.isActive(); }
   float render() {
     osc.setFreq(440.0f * std::exp2((glide.next() + bend - 69.0f) / 12.0f));
-    return osc.saw() * env.getNextSample() * velocity * (0.6f + 0.4f * pressure);
+    return osc.saw() * env.getNextSample() * velocitySm.next(velocity) * (0.6f + 0.4f * pressure);
   }
   // Found at compile time, because they exist.
   void legatoTo(int note, float vel) { // Legato: the next note, no new attack
-    velocity = vel;
+    velocity = vel; // where render() glides to
     glide.glideTo((float) note);
   }
   void setTuning(float semitones) { bend = semitones; } // this finger's bend
   void setPressure(float p) { pressure = p; }            // and its pressure, 0..1
+  void kill() { env.reset(); }                           // silent now, no release
 };
 
 using Voices = sonore::VoiceManager<Voice, 8>;
@@ -271,6 +333,9 @@ struct SonoreDsp {
   sonore::Smooth levelSm;
 
   void prepare(const sonore::ProcessSpec& spec) {
+    // Nothing from before is still sounding, and no pedal is down: a host
+    // that prepares again, or resets, may never say that they were let go.
+    voices.reset();
     for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate((float) spec.sampleRate);
     voices.setSampleRate(spec.sampleRate); // times the 2 ms steal fade
     voices.setMpe(true);                   // bend and pressure arrive per note
@@ -339,6 +404,26 @@ Pass on what the plugin does not use itself, such as the sustain pedal, the mod
 wheel or a clock, or everything after it in the chain stops working.
 `sonore::forwardSysex(ctx.midi, ctx.midiOut)` does that for SysEx. The arp example
 (`sdk/examples/arp/plugin.cpp`) is the whole pattern.
+
+## The standalone build's MIDI input
+
+With nothing chosen, it plays from the first MIDI input on Windows, and from
+every keyboard that is plugged in on macOS and Linux, one plugged in later
+among them. The picker, or `--midi-input`, chooses one. On Linux the app also
+has a port of its own in ALSA's sequencer, which `aconnect` or a patchbay can
+connect to another program.
+
+## A sequencer's clock
+
+In a DAW the host says the tempo. The standalone build says it too when a
+sequencer or drum machine clocks its MIDI input: `setTransport()` gets the
+tempo, whether it plays, and the beat it is at, from its Start, Continue, Stop
+and song position. A synced delay follows it with nothing to write. MIDI clock
+has no time signature, so bars are of four quarters.
+
+To follow one yourself, `MidiClock` (`midi_clock.h`) reads the same from the
+MIDI you give it. It needs each event at the frame it came, not all of them at
+the start of the block.
 
 ## Beyond a plugin's notes
 

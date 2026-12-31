@@ -30,8 +30,8 @@
     {
       "query": "Turn my Sonore effect into a polyphonic instrument.",
       "expected_behavior": [
-        "Changes the process signature to take a sonore::MidiBuffer&, which is what makes it an instrument",
-        "Sets the descriptor's instrument flag to true",
+        "Changes the process signature to take a sonore::MidiBuffer&, which is what gives it a MIDI input",
+        "Sets isInstrument in the descriptor, which is what makes it an instrument, and AU_TYPE aumu if it builds an Audio Unit",
         "Reads an instrument example (sonore_example with kind instrument) or starts from -DTYPE=instrument"
       ]
     },

@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 #include "geometry.h"
@@ -92,6 +93,14 @@ public:
   /** Everything in `other`, after what is here: its contours as they are. */
   void append(const Path& other) {
     if (other.verbs_.empty()) return;
+    // A path appended to itself -- a shape drawn twice -- is inserted from
+    // a copy: a vector's insert from its own elements is undefined, and the
+    // checked standard library stops the program there.
+    if (&other == this) {
+      const Path copy(other);
+      append(copy);
+      return;
+    }
     verbs_.insert(verbs_.end(), other.verbs_.begin(), other.verbs_.end());
     points_.insert(points_.end(), other.points_.begin(), other.points_.end());
     start_ = other.start_;
@@ -119,6 +128,9 @@ public:
     out.verbs_ = verbs_;
     out.points_.reserve(points_.size());
     for (const Point& p : points_) out.points_.push_back(t.apply(p));
+    out.start_ = t.apply(start_); // or what is added to it next starts somewhere new
+    out.current_ = t.apply(current_);
+    out.hasCurrent_ = hasCurrent_;
     return out;
   }
 
@@ -338,11 +350,19 @@ public:
     std::vector<Point> contour;
     bool closed = false;
     size_t pi = 0;
-    Point cursor{};
+    Point cursor{}, start{};
+
+    // What follows a close() without a moveTo() carries on from where that shape
+    // began, and that point belongs to the new one too.
+    auto carryOn = [&]() {
+      if (contour.empty()) contour.push_back(transform.apply(cursor));
+    };
 
     auto flush = [&]() {
       // Two points is a line: no area to fill, but a real thing to STROKE.
-      if (contour.size() >= 2) out.push_back(Contour{contour, closed});
+      // So is one point that was closed -- SVG's "M12 12z" -- which a round
+      // or a square cap draws as a dot; a move alone draws nothing.
+      if (contour.size() >= 2 || (closed && !contour.empty())) out.push_back(Contour{contour, closed});
       contour.clear();
       closed = false;
     };
@@ -351,21 +371,24 @@ public:
       switch (v) {
         case Verb::Move:
           flush();
-          cursor = points_[pi++];
+          start = cursor = points_[pi++];
           contour.push_back(transform.apply(cursor));
           break;
         case Verb::Line:
+          carryOn();
           cursor = points_[pi++];
           contour.push_back(transform.apply(cursor));
           break;
         case Verb::Quad: {
           const Point c = points_[pi++], e = points_[pi++];
+          carryOn();
           subdivideQuad(cursor, c, e, tol, transform, contour, 0);
           cursor = e;
           break;
         }
         case Verb::Cubic: {
           const Point c1 = points_[pi++], c2 = points_[pi++], e = points_[pi++];
+          carryOn();
           subdivideCubic(cursor, c1, c2, e, tol, transform, contour, 0);
           cursor = e;
           break;
@@ -373,6 +396,7 @@ public:
         case Verb::Close:
           closed = true;
           flush();
+          cursor = start;
           break;
       }
     }
@@ -442,7 +466,7 @@ private:
     float m = 0.0f;
     for (int i = 0; i < n; ++i) {
       const float ax = std::fabs(p[i].x), ay = std::fabs(p[i].y);
-      if (!(ax <= 3.4e38f) || !(ay <= 3.4e38f)) return HUGE_VALF;
+      if (!(ax <= 3.4e38f) || !(ay <= 3.4e38f)) return std::numeric_limits<float>::infinity();
       if (ax > m) m = ax;
       if (ay > m) m = ay;
     }
@@ -458,7 +482,7 @@ private:
     const Point hull[3] = {p0, p1, p2};
     const float noise = noiseFloor(hull, 3);
     const float reach = tol > noise ? tol : noise;
-    if (depth >= kMaxDepth || noise == HUGE_VALF || (dx * dx + dy * dy) <= reach * reach) {
+    if (depth >= kMaxDepth || noise == std::numeric_limits<float>::infinity() || (dx * dx + dy * dy) <= reach * reach) {
       out.push_back(t.apply(p2));
       return;
     }
@@ -487,7 +511,7 @@ private:
     const float noise = noiseFloor(hull, 4);
     const float fine = tol * (4.0f / 3.0f);
     const float reach = fine > noise ? fine : noise;
-    if (depth >= kMaxDepth || noise == HUGE_VALF || worst <= reach * reach) {
+    if (depth >= kMaxDepth || noise == std::numeric_limits<float>::infinity() || worst <= reach * reach) {
       out.push_back(t.apply(p3));
       return;
     }

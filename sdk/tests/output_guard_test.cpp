@@ -54,7 +54,15 @@ struct SonoreDsp {
     static int samples = 0;
     return samples;
   }
-  int latencySamples() const { return delay(); }
+  int latencySamples() const { return follows() ? learned : delay(); }
+  /** The same, worked out in process() alone as many a compressor does it, and
+   *  an echo with it: after prepare() both still answer 0. */
+  static bool& follows() {
+    static bool on = false;
+    return on;
+  }
+  int learned = 0, ringing = 0;
+  int tailSamples() const { return ringing; }
   double line[2][64] = {};
   size_t lineAt = 0;
 
@@ -63,6 +71,7 @@ struct SonoreDsp {
     blocks = 0;
     preparedOffline = spec.offline;
     ranOffline = false;
+    learned = ringing = 0;
     for (auto& channel : line)
       for (double& v : channel) v = 0.0;
     lineAt = 0;
@@ -86,6 +95,7 @@ struct SonoreDsp {
       for (size_t i = 0; i < n; ++i) x[i] = x[i] * (S) 0.5;
     }
     const int d = delay();
+    if (follows()) learned = d, ringing = 500;
     if (d > 0 && d <= 64)
       for (size_t i = 0; i < n; ++i, ++lineAt)
         for (size_t c = 0; c < main.getNumChannels() && c < 2; ++c) {
@@ -1001,6 +1011,27 @@ void standalonePath() {
     std::snprintf(line, sizeof(line), "a bounce through a 64-sample latency is aligned and whole "
                   "(%zu frames for %u; first misplaced frame %ld)", got, kFrames, firstWrong);
     check(loaded && got >= kFrames && firstWrong < 0, line);
+
+    // The same through a DSP that knows its latency and its tail only once it
+    // has run: the render read both straight after prepare(), when they were
+    // 0, left the delay in the file and cut the rest off.
+    sonore::writeWav(kPath, ramp.data(), kFrames, 2, 48000);
+    static App follows;
+    const bool again = follows.fileSource.load(kPath, 48000.0);
+    SonoreDsp::delay() = 64;
+    SonoreDsp::follows() = true;
+    const std::vector<float> echoed = again ? renderOffline(follows, 0.0) : std::vector<float>();
+    SonoreDsp::follows() = false;
+    SonoreDsp::delay() = 0;
+    std::remove(kPath);
+    firstWrong = -1;
+    for (uint32_t i = 0; i < kFrames && firstWrong < 0; ++i)
+      if (i >= echoed.size() / 2 || std::fabs(echoed[(size_t) i * 2] - 0.5f * ramp[(size_t) i * 2]) > 1e-6f)
+        firstWrong = (long) i;
+    std::snprintf(line, sizeof(line), "...and through one that works its latency and its tail out as it runs "
+                  "(%zu frames for %u and a tail of 500; first misplaced frame %ld)",
+                  echoed.size() / 2, kFrames, firstWrong);
+    check(again && echoed.size() / 2 == kFrames + 500 && firstWrong < 0, line);
   }
 }
 

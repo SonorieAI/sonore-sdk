@@ -137,7 +137,9 @@ public:
   /** Whether a region of more than zero width is selected. */
   bool hasSelection() const { return selectionTo_ > selectionFrom_; }
 
-  /** Clicking scrubs, dragging selects. Fired with 0..1 positions. */
+  /** Clicking scrubs, dragging selects. Fired with 0..1 positions. A click also
+   *  takes an existing selection away, and says so with one of no width: told
+   *  nothing, a sampler went on looping a region no longer on the screen. */
   std::function<void(float position)> onClick;
   /** The new selection, 0..1, on each move of a drag. The press itself
    *  empties the selection and calls onClick instead; setSelection calls
@@ -147,7 +149,13 @@ public:
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
     dragFrom_ = positionOf(e.position.x);
+    const bool had = hasSelection();
     setSelection(dragFrom_, dragFrom_);
+    if (had && onSelectionChange) {
+      detail::DeletionWatch alive(this); // its owner may answer by deleting this
+      onSelectionChange(dragFrom_, dragFrom_);
+      if (alive.deleted) return;
+    }
     if (onClick) onClick(dragFrom_);
   }
 
@@ -259,7 +267,7 @@ public:
           peak_[i] = shownOut_[i];
           peakAge_[i] = 0.0;
         } else if ((peakAge_[i] += dt) > holdSeconds_) {
-          const float fall = (float) (18.0 * dt), next = std::max(shownOut_[i], peak_[i] - fall);
+          const float fall = (float) (18.0 * dt), next = (std::max)(shownOut_[i], peak_[i] - fall);
           if (next != peak_[i]) {
             peak_[i] = next;
             moved = true;
@@ -402,7 +410,7 @@ private:
   void shape(const float* src, float* dst) const {
     const double perPoint = std::log2(SpectrumFeed::kHighHz / SpectrumFeed::kLowHz) / (kPoints - 1);
     const double sm = smoothingNow();
-    const int half = sm > 0.0 ? std::max(1, (int) std::lround(sm / 2.0 / perPoint)) : 0;
+    const int half = sm > 0.0 ? (std::max)(1, (int) std::lround(sm / 2.0 / perPoint)) : 0;
     for (int i = 0; i < kPoints; ++i) {
       double v = src[i];
       if (half > 0) {
@@ -455,7 +463,7 @@ private:
       const bool pastHigh = f > highHz_ && !(i > 0 && SpectrumFeed::pointHz(i - 1) <= highHz_);
       if (beforeLow || pastHigh) continue;
       xs[n] = xOf(a, f);
-      ys[n] = std::max(a.y - 2.0f, std::min(a.bottom() + 2.0f, yOf(a, v[i])));
+      ys[n] = (std::max)(a.y - 2.0f, (std::min)(a.bottom() + 2.0f, yOf(a, v[i])));
       ++n;
     }
     if (n < 2) return;
@@ -499,22 +507,22 @@ private:
         const double f = SpectrumFeed::pointHz(i);
         if (f < f0 || f >= f1) continue;
         any = true;
-        best = std::max(best, v[i]);
+        best = (std::max)(best, v[i]);
       }
       if (!any) {
         const int k = (int) std::lround(std::log(std::sqrt(f0 * f1) / SpectrumFeed::kLowHz) / std::log(ratio));
-        best = v[std::max(0, std::min(kPoints - 1, k))];
+        best = v[(std::max)(0, (std::min)(kPoints - 1, k))];
       }
       out[b] = best;
     }
   }
 
   void paintBars(Graphics& g, const Rect& a, Colour c) {
-    int count = bands_ > 0 ? bands_ : std::max(10, std::min(64, (int) (a.w / 14.0f)));
+    int count = bands_ > 0 ? bands_ : (std::max)(10, (std::min)(64, (int) (a.w / 14.0f)));
     const float gap = a.w / count > 6.0f ? 2.0f : 1.0f;
     float bw = (a.w - gap * (count - 1)) / count;
     if (bw < 1.0f) {
-      count = std::max(1, (int) ((a.w + gap) / (1.0f + gap)));
+      count = (std::max)(1, (int) ((a.w + gap) / (1.0f + gap)));
       if (count > 128) count = 128;
       bw = (a.w - gap * (count - 1)) / count;
     }
@@ -524,13 +532,13 @@ private:
     if (style_ == Style::Bars) {
       g.setGradient(ColourGradient::vertical(c.withMultipliedAlpha(0.95f), a.y, c.withMultipliedAlpha(0.25f), a.bottom()));
       for (int b = 0; b < count; ++b) {
-        const float x = a.x + b * (bw + gap), y = std::max(a.y, yOf(a, vals[b])), h = a.bottom() - y;
-        if (h > 0.0f) g.fillRoundedRect(Rect(x, y, bw, h), std::min(2.0f, bw * 0.5f));
+        const float x = a.x + b * (bw + gap), y = (std::max)(a.y, yOf(a, vals[b])), h = a.bottom() - y;
+        if (h > 0.0f) g.fillRoundedRect(Rect(x, y, bw, h), (std::min)(2.0f, bw * 0.5f));
       }
       if (peakHold_) {
         g.setColour(c.withMultipliedAlpha(0.9f));
         for (int b = 0; b < count; ++b) {
-          const float y = std::max(a.y, yOf(a, peaks[b]));
+          const float y = (std::max)(a.y, yOf(a, peaks[b]));
           if (y < a.bottom() - 2.0f) g.fillRect(Rect(a.x + b * (bw + gap), y, bw, 1.5f));
         }
       }
@@ -539,7 +547,7 @@ private:
     // LED ladders: the trace colour, amber within 18 dB of the top, red within
     // 6, and the unlit segments faintly there.
     const float seg = a.h > 160.0f ? 4.0f : 3.0f, segGap = 1.0f, stepY = seg + segGap;
-    const int rows = std::max(1, (int) (a.h / stepY));
+    const int rows = (std::max)(1, (int) (a.h / stepY));
     const float warn = yOf(a, highDb_ - 18.0f), over = yOf(a, highDb_ - 6.0f);
     const Colour amber = Colour::fromRGB(0xFFB02E), red = Colour::fromRGB(0xFF4D4D);
     for (int b = 0; b < count; ++b) {
@@ -558,13 +566,13 @@ private:
   void paintCurve(Graphics& g, const Rect& a, Colour c) {
     const float mid = a.y + a.h * 0.5f, scale = a.h * 0.5f * 0.9f / curveRange_;
     Path line, fill;
-    const int steps = std::max(2, (int) (a.w / 2.0f));
+    const int steps = (std::max)(2, (int) (a.w / 2.0f));
     for (int s = 0; s <= steps; ++s) {
       const float x = a.x + a.w * s / steps;
       const double hz = lowHz_ * std::pow(highHz_ / lowHz_, (double) s / steps);
       double db = curve_(hz);
       if (!(db == db)) db = 0.0;
-      const float y = std::max(a.y - 4.0f, std::min(a.bottom() + 4.0f, mid - (float) db * scale));
+      const float y = (std::max)(a.y - 4.0f, (std::min)(a.bottom() + 4.0f, mid - (float) db * scale));
       if (s == 0) {
         line.moveTo(x, y);
         fill.moveTo(x, mid);
@@ -585,7 +593,7 @@ private:
   void paintLabels(Graphics& g, const Rect& a, const Rect& plot, LookAndFeel& laf) {
     if (a.w < 120.0f || a.h < 48.0f) return;
     // Not `small`: <rpcndr.h> defines it as a macro for char.
-    const Font labelFont = font().withHeight(std::min(font().height(), 10.0f));
+    const Font labelFont = font().withHeight((std::min)(font().height(), 10.0f));
     g.setColour(laf.dimText());
     static const double wide[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000};
     static const double middle[] = {50, 100, 500, 1000, 5000, 10000};
@@ -596,7 +604,7 @@ private:
       const double f = marks[i];
       if (f < lowHz_ || f > highHz_) continue;
       const std::string text = f >= 1000.0 ? std::to_string((int) (f / 1000.0)) + "k" : std::to_string((int) f);
-      const float x = std::max(a.x + 3.0f, std::min(a.right() - 30.0f, xOf(a, f) + 3.0f));
+      const float x = (std::max)(a.x + 3.0f, (std::min)(a.right() - 30.0f, xOf(a, f) + 3.0f));
       labelFont.drawIn(g, text, Rect(x, a.bottom() - labelFont.height() - 3.0f, 30.0f, labelFont.height() + 2.0f), Justify::Left);
     }
     const float span = highDb_ - lowDb_, base = span > 72.0f ? 12.0f : span > 36.0f ? 6.0f : 3.0f;

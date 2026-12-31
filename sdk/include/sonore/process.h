@@ -33,10 +33,13 @@
 // handles are restricted to exactly those three with
 // PROC_THREAD_ATTRIBUTE_HANDLE_LIST (without it, every inheritable handle in
 // the host -- some other plugin's pipe, a file it has open -- leaks into
-// the child and keeps it alive); on POSIX every descriptor is close-on-exec
-// and macOS is additionally told POSIX_SPAWN_CLOEXEC_DEFAULT. stdin is the
-// null device, never the host's. The child's signal mask and dispositions
-// are reset: a host that blocks SIGPIPE must not hand that to a converter.
+// the child and keeps it alive); macOS is told POSIX_SPAWN_CLOEXEC_DEFAULT;
+// on Linux every other descriptor is closed in the child, the host's
+// included (before glibc 2.34, and with musl, those open as the child is
+// started: one that another thread opens at that moment without O_CLOEXEC is
+// inherited still). stdin is the null device, never the host's. The child's
+// signal mask and dispositions are reset: a host that blocks SIGPIPE must not
+// hand that to a converter.
 //
 // THE CHILD DIES WITH THE OBJECT. The destructor kills a child that is still
 // running. A plugin removed from a track must not leave a process behind.
@@ -65,6 +68,7 @@
 #include <thread>
 #include <vector>
 
+#include "dialog_program.h"
 #include "file_types.h"
 #include "path_io.h"
 
@@ -144,6 +148,27 @@ inline bool isWindowsBatchFile(const std::string& program) {
   for (char& c : ext) c = (char) ((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
   return ext == ".bat" || ext == ".cmd";
 }
+
+#if defined(_WIN32)
+/** The program at `path` as CreateProcessW has to be given it when that is 260
+ *  characters or more, which are "not found" on the command line alone and
+ *  without the long-path prefix. Empty for a shorter path, for a bare name,
+ *  which is looked up, and where there is no such file. The program is told its
+ *  own path as it is given here, so the others are left as they were. */
+inline std::wstring longProgramPath(const std::string& path) {
+  if (path.find_first_of("/\\") == std::string::npos) return std::wstring();
+  std::wstring program = pathio::widenPath(path.c_str());
+  if (program.compare(0, 4, L"\\\\?\\") != 0) return std::wstring();
+  const auto isFile = [](const std::wstring& name) {
+    const DWORD attributes = GetFileAttributesW(name.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+  };
+  // As on a command line, ".exe" is implied.
+  if (program.find(L'.', program.rfind(L'\\')) == std::wstring::npos && isFile(program + L".exe")) program += L".exe";
+  const bool given = path.compare(0, 4, "\\\\?\\") == 0;
+  return (given || program.size() >= MAX_PATH + 4) && isFile(program) ? program : std::wstring();
+}
+#endif
 
 inline std::string windowsCommandLine(const std::vector<std::string>& arguments) {
   std::string line;
@@ -304,8 +329,10 @@ inline std::string currentModulePath() {
  *
  * The first argument is the program: a path, or a bare name looked up the
  * way the platform looks one up (PATH; on Windows also the system folders,
- * with ".exe" implied). See the header for what the child does and does not
- * inherit, and why the destructor kills it.
+ * with ".exe" implied). On Windows a path may be of any length, but a bare
+ * name is found only where it makes a path of less than 260 characters, and
+ * all the arguments together have room for 32,766. See the header for what the
+ * child does and does not inherit, and why the destructor kills it.
  */
 class ChildProcess {
 public:
@@ -356,23 +383,37 @@ public:
   }
 
   /** Waits for the child to exit: true if it did within timeoutMs (negative:
-   *  wait for ever). */
+   *  wait for ever). When it has, what it wrote has been captured too, so
+   *  getStandardOutput() and getStandardError() are whole. The readers are
+   *  threads of their own and what was in the pipes when the child died is
+   *  still theirs to read: this returned as the child exited, and on a busy
+   *  machine getStandardError() came back empty from a child that had
+   *  written to it. A grandchild that inherited the pipes keeps them open;
+   *  for that the wait for the output ends at timeoutMs, or after two
+   *  seconds when waiting for ever, as the destructor's does. */
   bool waitForProcessToFinish(int timeoutMs) {
     if (!started_) return false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
 #if defined(_WIN32)
     const DWORD r = WaitForSingleObject(process_, timeoutMs < 0 ? INFINITE : (DWORD) timeoutMs);
-    std::lock_guard<std::mutex> lock(processMutex_);
-    return r == WAIT_OBJECT_0 && !pollRunning();
+    {
+      std::lock_guard<std::mutex> lock(processMutex_);
+      if (r != WAIT_OBJECT_0 || pollRunning()) return false;
+    }
 #else
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs < 0 ? 0 : timeoutMs);
     int sleepMs = 1;
     for (;;) {
-      if (!isRunning()) return true;
+      if (!isRunning()) break;
       if (timeoutMs >= 0 && std::chrono::steady_clock::now() >= deadline) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
       if (sleepMs < 10) ++sleepMs;
     }
 #endif
+    const auto now = std::chrono::steady_clock::now();
+    const auto until = timeoutMs < 0 ? now + std::chrono::seconds(2) : (std::max)(deadline, now + std::chrono::milliseconds(20));
+    std::unique_lock<std::mutex> lock(outputMutex_);
+    outputChanged_.wait_until(lock, until, [this] { return openStreams_ == 0; });
+    return true;
   }
 
   /** The exit code once it has exited: what it returned, or 128 + the signal
@@ -451,7 +492,10 @@ private:
     // quoteWindowsArgument inverts -- an argument would no longer be sure to
     // stay one argument, the promise at the top of this header. A caller who
     // wants the interpreter names cmd.exe itself, and owns its quoting.
-    if (processdetail::isWindowsBatchFile(args[0])) return false;
+    const std::wstring program = processdetail::longProgramPath(args[0]);
+    if (processdetail::isWindowsBatchFile(args[0]) ||
+        processdetail::isWindowsBatchFile(pathio::narrow(program.c_str())))
+      return false;
     SECURITY_ATTRIBUTES sa;
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = nullptr;
@@ -497,7 +541,8 @@ private:
     line.push_back(L'\0'); // CreateProcessW may write into the buffer
     PROCESS_INFORMATION pi;
     std::memset(&pi, 0, sizeof(pi));
-    const BOOL ok = haveList && CreateProcessW(nullptr, &line[0], nullptr, nullptr, TRUE,
+    const BOOL ok = haveList && CreateProcessW(program.empty() ? nullptr : program.c_str(), &line[0],
+                                               nullptr, nullptr, TRUE,
                                                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT |
                                                    CREATE_UNICODE_ENVIRONMENT,
                                                nullptr, nullptr, &si.StartupInfo, &pi);
@@ -601,6 +646,7 @@ private:
     else posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0);
     if (errPipe[1] >= 0) posix_spawn_file_actions_adddup2(&actions, errPipe[1], 2);
     else posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    const short descriptors = detail::keepDescriptorsFromChild(&actions);
 
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
@@ -611,11 +657,7 @@ private:
       sigaddset(&defaults, s);
     posix_spawnattr_setsigmask(&attributes, &noSignals);
     posix_spawnattr_setsigdefault(&attributes, &defaults);
-    short spawnFlags = (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-    spawnFlags = (short) (spawnFlags | POSIX_SPAWN_CLOEXEC_DEFAULT);
-#endif
-    posix_spawnattr_setflags(&attributes, spawnFlags);
+    posix_spawnattr_setflags(&attributes, (short) (POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | descriptors));
 
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
@@ -970,8 +1012,16 @@ public:
     close();
     if (name.empty()) return false;
 #if defined(_WIN32)
-    const bool absolute = (name.size() > 2 && name[1] == ':') || (name.size() > 1 && name[0] == '\\' && name[1] == '\\');
-    handle_ = (void*) LoadLibraryExW(pathio::widenPath(name.c_str()).c_str(), nullptr,
+    const auto slash = [](char c) { return c == '\\' || c == '/'; };
+    const bool absolute = (name.size() > 2 && name[1] == ':') || (name.size() > 1 && slash(name[0]) && slash(name[1]));
+    // The loader finds the folder to search for the dependencies by its
+    // backslashes: with a '/' before the name it opened the library and not
+    // what lies beside it.
+    std::string path = name;
+    if (absolute) std::replace(path.begin(), path.end(), '/', '\\');
+    // A bare name is the loader's to find, whatever the current folder is.
+    const bool bare = path.find_first_of("/\\") == std::string::npos;
+    handle_ = (void*) LoadLibraryExW((bare ? pathio::widen(path.c_str()) : pathio::widenPath(path.c_str())).c_str(), nullptr,
                                      absolute ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
 #else
     handle_ = dlopen(name.c_str(), RTLD_LOCAL | RTLD_NOW);

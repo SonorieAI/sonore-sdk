@@ -60,8 +60,10 @@ public:
    *  input falls: 2 by default, and anything under 1 is 1, no expansion. */
   void setRatio(float ratio) { ratio_.set(ratio >= 1.0f ? ratio : 1.0f); }
   /** Knee width in dB, centred on the threshold: 6 by default, 0 a hard
-   *  knee, a negative width 0. Not glided: it takes effect at once. */
-  void setKnee(float db) { kneeDb_ = db < 0.0f ? 0.0f : db; }
+   *  knee, a negative width 0, and so is one too wide to square in float or
+   *  infinite: t * t overflowed inside it and put NaN on the gain. Not
+   *  glided: it takes effect at once. */
+  void setKnee(float db) { kneeDb_ = db > 0.0f && db < 1e15f ? db : 0.0f; }
   /** Maximum attenuation in dB (positive number). */
   void setRange(float db) { rangeDb_ = db < 0.0f ? 0.0f : db; range_.set(rangeDb_); }
   /** The detector's attack in ms, 5 by default: how fast it follows a rising
@@ -152,8 +154,10 @@ public:
   /** Glides as its slope, 1 - 1/R, the boost per dB under. */
   void setRatio(float ratio) { slope_.set(1.0f - 1.0f / (ratio >= 1.0f ? ratio : 1.0f)); }
   /** Knee width in dB, centred on the threshold: 6 by default, 0 a hard
-   *  knee, a negative width 0. Not glided: it takes effect at once. */
-  void setKnee(float db) { kneeDb_ = db < 0.0f ? 0.0f : db; }
+   *  knee, a negative width 0, and so is one too wide to square in float or
+   *  infinite: t * t overflowed inside it and put NaN on the gain. Not
+   *  glided: it takes effect at once. */
+  void setKnee(float db) { kneeDb_ = db > 0.0f && db < 1e15f ? db : 0.0f; }
   /** Maximum boost in dB. */
   void setMaxGain(float db) { maxGain_.set(db >= 0.0f ? db : 0.0f); }
   /** The detector's attack in ms, 20 by default: how fast it follows a
@@ -222,7 +226,9 @@ private:
  * as gain (a hit gets louder by however much it out-ran the slow follower),
  * -1 applies it inverted (the hit is pulled down to the slow follower's
  * level), 0 does nothing. Both are capped at +/-24 dB, because a difference
- * detector on a signal that starts from digital silence is unbounded.
+ * detector on a signal that starts from digital silence is unbounded. Both
+ * glide once audio runs (see Glide): a difference of several dB took a new
+ * amount in one sample, a click on every block of a turned knob.
  */
 class TransientShaper {
 public:
@@ -234,6 +240,8 @@ public:
    *  followers' times are set here. No allocation. */
   void setSampleRate(float sr) {
     sr_ = sr;
+    attack_.setSampleRate(sr);
+    sustain_.setSampleRate(sr);
     attackFast_.setSampleRate(sr);
     attackSlow_.setSampleRate(sr);
     sustainFast_.setSampleRate(sr);
@@ -243,12 +251,14 @@ public:
     sustainFast_.setTimes(kSustainAttack, 30.0f);
     sustainSlow_.setTimes(kSustainAttack, 300.0f);
   }
-  /** -1..+1 */
-  void setAttack(float amount) { attack_ = clampf(amount, -1.0f, 1.0f); }
-  /** -1..+1 */
-  void setSustain(float amount) { sustain_ = clampf(amount, -1.0f, 1.0f); }
-  /** Clear the four followers; the amounts are kept. */
+  /** -1..+1. Glides once audio runs. */
+  void setAttack(float amount) { attack_.set(clampf(amount, -1.0f, 1.0f)); }
+  /** -1..+1. Glides once audio runs. */
+  void setSustain(float amount) { sustain_.set(clampf(amount, -1.0f, 1.0f)); }
+  /** Clear the four followers; the amounts are kept, and land. */
   void reset() {
+    attack_.snap();
+    sustain_.snap();
     attackFast_.reset(); attackSlow_.reset();
     sustainFast_.reset(); sustainSlow_.reset();
     gainDb_ = 0.0f;
@@ -265,8 +275,8 @@ public:
     // differences stay finite while a note starts from nothing.
     const float attackDiff = gainToDbFloor(af) - gainToDbFloor(as);   // >= 0 on a hit
     const float sustainDiff = gainToDbFloor(ss) - gainToDbFloor(sf);  // >= 0 in a decay
-    float g = attack_ * (attackDiff > 0.0f ? attackDiff : 0.0f) +
-              sustain_ * (sustainDiff > 0.0f ? sustainDiff : 0.0f);
+    float g = attack_.next() * (attackDiff > 0.0f ? attackDiff : 0.0f) +
+              sustain_.next() * (sustainDiff > 0.0f ? sustainDiff : 0.0f);
     gainDb_ = clampf(g, -kMaxDb, kMaxDb);
     return dbToGain(gainDb_);
   }
@@ -281,7 +291,8 @@ private:
   static constexpr float kAttackRelease = 100.0f; // ms, shared, so only attack differs
   static constexpr float kSustainAttack = 1.0f;   // ms, shared, so only release differs
 
-  float sr_ = 48000.0f, attack_ = 0.0f, sustain_ = 0.0f, gainDb_ = 0.0f;
+  float sr_ = 48000.0f, gainDb_ = 0.0f;
+  Glide attack_, sustain_;
   EnvFollower attackFast_, attackSlow_, sustainFast_, sustainSlow_;
 };
 
@@ -310,7 +321,7 @@ public:
    *  reset(). Call it before processing and whenever the rate changes. No
    *  allocation. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     detector_.setSampleRate(sr_);
     split_.setSampleRate(sr_);
     comp_.setSampleRate(sr_);

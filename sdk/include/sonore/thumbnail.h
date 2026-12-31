@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+#include "number_text.h"
+
 namespace sonore {
 
 /** One bucket: what the loudest and quietest samples in it were, and how much
@@ -105,9 +107,12 @@ public:
    * every bucket takes the same samples in the same order, with the same
    * arithmetic. A stereo frame's two channels are taken together, in one
    * pass over the bucket.
+   *
+   * Frames before channels, as WaveformPeaks::build() and every other call here
+   * that takes interleaved audio; build() above has them the other way round.
    */
-  void buildInterleaved(const float* interleaved, uint32_t numChannels, uint64_t numFrames,
-                        uint32_t buckets) {
+  void buildFromInterleaved(const float* interleaved, uint64_t numFrames, uint32_t numChannels,
+                            uint32_t buckets) {
     channels_ = 0;
     buckets_ = 0;
     data_.clear();
@@ -347,10 +352,8 @@ private:
     // numbers -- each row twice as long as the bucket count, every value
     // after the first misplaced, and a "peak" that made the whole object
     // unparseable. Only the decimal separator varies in %f's output, so it
-    // is put back to the one JSON knows, as jsNumber (gui.h) does; that
-    // header is far too heavy for this one to include.
-    for (char* p = text; *p; ++p)
-      if (*p == ',') *p = '.';
+    // is put back to the one JSON knows.
+    numtext::useFullStop(text);
     // Trailing zeroes removed, because "0.5000" and "0.5" draw the same
     // waveform and one of them is half the bytes.
     std::string s(text);

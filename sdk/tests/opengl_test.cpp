@@ -13,14 +13,18 @@
 // a custom fragment shader, the component's own software painting composited
 // over GL content, a core profile, a shared context, multisampling, the
 // renderer callbacks' order and thread, the surface following its component,
-// the host destroying the editor window under a running render thread, and
-// two hundred attach/detach cycles with the process's GDI, USER and kernel
-// handles counted.
+// the editor window closing under running render threads and in the middle of
+// a frame, and two hundred attach/detach cycles with the process's GDI, USER
+// and kernel handles counted.
 //
-// The GL half runs on Windows. Where no context can be created -- a CI runner
-// with no GPU driver, a remote session with only the GDI 1.1 renderer -- it
-// says so and SKIPS rather than failing. The macOS and X11 surfaces are
-// compiled elsewhere and are not run by this program.
+// On X11 there is a third part: two modules with a surface each, as two OpenGL
+// plugins in one host are, and an X error of the host's own after each of them
+// has come and gone.
+//
+// The GL half runs on Windows, on X11 and on macOS (`plat` is what differs).
+// Where no context can be created -- a CI runner with no GPU driver, a remote
+// session with only the GDI 1.1 renderer, no display -- it says so and SKIPS
+// rather than failing.
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -28,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,9 +52,30 @@
 #include <sonore/gfx/opengl.h>
 #if defined(_WIN32)
 #include <sonore/gfx/window_win32.h>
+#elif defined(__APPLE__)
+#include <sonore/gfx/window_cocoa.h>
+#include <dirent.h>
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <sonore/gfx/window_x11.h>
+#if (defined(SONORE_X11_HEADERS) && defined(TEST_LINKS_X11))
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+#endif
+#if defined(_WIN32) || defined(__APPLE__) || (defined(SONORE_X11_HEADERS) && defined(TEST_LINKS_X11))
+#define TEST_HAS_WINDOWS 1
 #endif
 
 using namespace sonore::gfx;
+#if defined(__APPLE__)
+using NativeWindow = NativeWindowCocoa;
+#elif (defined(SONORE_X11_HEADERS) && defined(TEST_LINKS_X11))
+using NativeWindow = NativeWindowX11;
+#endif
 
 static int g_checks = 0, g_failures = 0;
 static void check(bool ok, const char* what) {
@@ -156,6 +182,19 @@ static void mathsTests() {
   Q::slerp(Q(), q90, 1.0f / 3.0f).toAngleAxis(&angle, &axis);
   check(approx(angle, pi / 6.0f, 1.0e-4f) && approxV(axis, V::zAxis()),
         "a third of the way to 90 degrees is 30 degrees about the same axis");
+  {
+    float worstAngle = 0.0f, worstLength = 0.0f;
+    for (const float turn : {1.0e-5f, 3.0e-4f, 2.0e-3f, 0.02f, 1.0f, 3.1f, 6.0f}) {
+      Q::fromAngle(turn, V(1, 2, 3)).toAngleAxis(&angle, &axis);
+      worstAngle = (std::max)(worstAngle, std::fabs(angle / turn - 1.0f));
+      worstLength = (std::max)(worstLength, std::fabs(axis.length() - 1.0f));
+    }
+    std::printf("       angle at most %.2g out, axis length %.2g, from 0.00001 to 6 radians\n", worstAngle,
+                worstLength);
+    check(worstAngle < 1.0e-5f && worstLength < 1.0e-5f, "a small rotation comes back as itself, about a unit axis");
+    Q().toAngleAxis(&angle, &axis);
+    check(angle == 0.0f && approxV(axis, V::zAxis()), "and no rotation as none");
+  }
 
   Draggable3DOrientation ball;
   ball.setViewport(Rect(0, 0, 200, 200));
@@ -177,25 +216,312 @@ static void mathsTests() {
         "two thousand drags later the orientation is still a unit quaternion");
 }
 
-#if defined(_WIN32)
+#if defined(TEST_HAS_WINDOWS)
 // ── The GL half ─────────────────────────────────────────────────────────────
 
+/** What a test asks of the window system, one implementation each. A surface
+ *  and a host are the void* that the SDK hands out and takes. */
+namespace plat {
+
+struct Box {
+  int left = 0, top = 0, right = 0, bottom = 0;
+};
+struct Counts {
+  long gdi = 0, user = 0, handles = 0;
+  size_t bytes = 0;
+};
+
+/** The windows and contexts a pump looks after: X11 has no clock of its own,
+ *  and what an editor's onTick would do is done here. */
+static std::vector<NativeWindow*> g_windows;
+static std::vector<OpenGLContext*> g_contexts;
+struct Pumped {
+  explicit Pumped(OpenGLContext& c) : context(&c) { g_contexts.push_back(&c); }
+  explicit Pumped(NativeWindow& w) : window(&w) { g_windows.push_back(&w); }
+  ~Pumped() {
+    for (size_t i = 0; i < g_contexts.size(); ++i)
+      if (g_contexts[i] == context) g_contexts.erase(g_contexts.begin() + (long) i--);
+    for (size_t i = 0; i < g_windows.size(); ++i)
+      if (g_windows[i] == window) g_windows.erase(g_windows.begin() + (long) i--);
+  }
+  OpenGLContext* context = nullptr;
+  NativeWindow* window = nullptr;
+};
+
+#if defined(_WIN32)
+static void pumpOnce() {
+  MSG msg;
+  while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  Sleep(2);
+}
+static bool offersMultisampling() { return true; }
+static bool openWindow(NativeWindow& w, Component& root, int width, int height) {
+  return w.open(nullptr, root, width, height);
+}
+/** Device rectangle of a surface, in its parent's client coordinates. */
+static Box childRect(void* child, float) {
+  RECT r{};
+  GetWindowRect((HWND) child, &r);
+  MapWindowPoints(nullptr, GetParent((HWND) child), (POINT*) &r, 2);
+  return {(int) r.left, (int) r.top, (int) r.right, (int) r.bottom};
+}
+static void* parentOf(void* surface) { return (void*) GetParent((HWND) surface); }
+static bool exists(void* surface) { return IsWindow((HWND) surface) != 0; }
+static bool shown(void* surface) { return (GetWindowLongPtrW((HWND) surface, GWL_STYLE) & WS_VISIBLE) != 0; }
+static bool letsClicksThrough(void* parent, void* surface, int x, int y) {
+  POINT screen{x, y};
+  ClientToScreen((HWND) parent, &screen);
+  return SendMessageW((HWND) surface, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTTRANSPARENT;
+}
+static bool parentPaintsAround(void* parent) {
+  return (GetWindowLongPtrW((HWND) parent, GWL_STYLE) & WS_CLIPCHILDREN) != 0;
+}
+/** How much of the surface shows, from its corner; false when all of it does. */
+static bool clip(void* surface, float, Box& box) {
+  RECT r{};
+  if (GetWindowRgnBox((HWND) surface, &r) != SIMPLEREGION) return false;
+  box = {(int) r.left, (int) r.top, (int) r.right, (int) r.bottom};
+  return true;
+}
+static void* makeHost() {
+  return (void*) CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 220, 170, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+}
+static void destroyHost(void* host) { DestroyWindow((HWND) host); }
+static Counts processCounts() {
+  Counts c;
+  c.gdi = (long) GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+  c.user = (long) GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+  DWORD handles = 0;
+  GetProcessHandleCount(GetCurrentProcess(), &handles);
+  c.handles = (long) handles;
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &pmc, sizeof(pmc));
+  c.bytes = (size_t) pmc.PrivateUsage;
+  return c;
+}
+
+#elif defined(__APPLE__)
+static long openDescriptors() {
+  long n = 0;
+  if (DIR* d = opendir("/dev/fd")) {
+    while (readdir(d)) ++n;
+    closedir(d);
+  }
+  return n;
+}
+/** What a host's run loop has around every event: without one, nothing that
+ *  AppKit autoreleases is ever let go of. */
+struct Pool {
+  id pool = cocoa::msg<id>(cocoa::msg<id>((id) objc_getClass("NSAutoreleasePool"), sel_registerName("alloc")),
+                           sel_registerName("init"));
+  ~Pool() { cocoa::msg<void>(pool, sel_registerName("drain")); }
+};
+static void pumpOnce() {
+  const Pool pool;
+  // By name: CoreFoundation's headers bring a Rect and a Point of their own.
+  id mode = cocoa::msg<id>((id) objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"),
+                           "kCFRunLoopDefaultMode");
+  id until = cocoa::msg<id>((id) objc_getClass("NSDate"), sel_registerName("dateWithTimeIntervalSinceNow:"), 0.003);
+  cocoa::msg<BOOL>(cocoa::msg<id>((id) objc_getClass("NSRunLoop"), sel_registerName("currentRunLoop")),
+                   sel_registerName("runMode:beforeDate:"), mode, until);
+}
+static bool offersMultisampling() { return true; }
+/** The view that clips the surface: that one is what is in the editor's. */
+static id around(void* surface) { return cocoa::msg<id>((id) surface, sel_registerName("superview")); }
+static Box childRect(void* child, float s) {
+  const cocoa::CGRect2 f = cocoa::msgRect<cocoa::CGRect2>(around(child), sel_registerName("frame"));
+  auto dev = [s](double v) { return (int) std::floor(v * s + 0.5); };
+  return {dev(f.origin.x), dev(f.origin.y), dev(f.origin.x + f.size.width), dev(f.origin.y + f.size.height)};
+}
+static void* parentOf(void* surface) {
+  return (void*) cocoa::msg<id>(around(surface), sel_registerName("superview"));
+}
+/** The surface's view is retained by nobody once it is gone, so this asks the
+ *  windows rather than the view. */
+static bool holds(id view, void* wanted) {
+  if ((void*) view == wanted) return true;
+  id subviews = cocoa::msg<id>(view, sel_registerName("subviews"));
+  const unsigned long n = cocoa::msg<unsigned long>(subviews, sel_registerName("count"));
+  for (unsigned long i = 0; i < n; ++i)
+    if (holds(cocoa::msg<id>(subviews, sel_registerName("objectAtIndex:"), i), wanted)) return true;
+  return false;
+}
+static bool exists(void* surface) {
+  for (NativeWindow* w : g_windows)
+    if (w->handle() && holds((id) w->handle(), surface)) return true;
+  return false;
+}
+static bool shown(void* surface) { return cocoa::msg<BOOL>((id) surface, sel_registerName("isHidden")) == NO; }
+static bool letsClicksThrough(void* parent, void*, int x, int y) {
+  using HitTest = id (*)(id, SEL, cocoa::CGPoint2);
+  id up = cocoa::msg<id>((id) parent, sel_registerName("superview"));
+  using Convert = cocoa::CGPoint2 (*)(id, SEL, cocoa::CGPoint2, id);
+  const cocoa::CGPoint2 at = reinterpret_cast<Convert>(objc_msgSend)(
+      (id) parent, sel_registerName("convertPoint:toView:"), cocoa::CGPoint2{(double) x, (double) y}, up);
+  return (void*) reinterpret_cast<HitTest>(objc_msgSend)((id) parent, sel_registerName("hitTest:"), at) == parent;
+}
+static bool parentPaintsAround(void*) { return true; }
+static bool clip(void* surface, float s, Box& box) {
+  const cocoa::CGRect2 all = cocoa::msgRect<cocoa::CGRect2>((id) surface, sel_registerName("bounds"));
+  const cocoa::CGRect2 r = cocoa::msgRect<cocoa::CGRect2>((id) surface, sel_registerName("visibleRect"));
+  if (r.size.width >= all.size.width && r.size.height >= all.size.height) return false;
+  box = {(int) std::lround(r.origin.x * s), (int) std::lround(r.origin.y * s),
+         (int) std::lround((r.origin.x + r.size.width) * s), (int) std::lround((r.origin.y + r.size.height) * s)};
+  return true;
+}
+/** A window's content view, the window with it. Off every screen: nothing here
+ *  is for anybody to see, but a drawable needs a window that is in. */
+static void* makeHost() {
+  id w = cocoa::msg<id>((id) objc_getClass("NSWindow"), sel_registerName("alloc"));
+  using Init = id (*)(id, SEL, cocoa::CGRect2, unsigned long, unsigned long, BOOL);
+  w = reinterpret_cast<Init>(objc_msgSend)(w, sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+                                           cocoa::CGRect2{{-4000, 200}, {220, 170}}, 0ul, 2ul, NO);
+  cocoa::msg<void>(w, sel_registerName("setReleasedWhenClosed:"), (BOOL) NO);
+  cocoa::msg<void>(w, sel_registerName("orderBack:"), (id) nullptr);
+  return (void*) cocoa::msg<id>(w, sel_registerName("contentView"));
+}
+static void destroyHost(void* host) {
+  id w = cocoa::msg<id>((id) host, sel_registerName("window"));
+  cocoa::msg<void>(w, sel_registerName("close"));
+  cocoa::msg<void>(w, sel_registerName("release"));
+}
+static bool openWindow(NativeWindow& w, Component& root, int width, int height) {
+  return w.open(makeHost(), root, width, height);
+}
+static Counts processCounts() {
+  Counts c;
+  c.handles = openDescriptors();
+  mach_task_basic_info info{};
+  mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+  if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t) &info, &n) == KERN_SUCCESS)
+    c.bytes = (size_t) info.resident_size;
+  return c;
+}
+
+#else
+/** A connection of the test's own: what the server says, not what the SDK
+ *  believes. */
+static ::Display* display() {
+  static ::Display* d = XOpenDisplay(nullptr);
+  return d;
+}
+/** Asking about a window that is gone is an error, and the answer wanted. */
+struct Quiet {
+  Quiet() { XSync(display(), False); previous = XSetErrorHandler([](::Display*, ::XErrorEvent*) { return 0; }); }
+  ~Quiet() { XSync(display(), False); XSetErrorHandler(previous); }
+  ::XErrorHandler previous;
+};
+static void pumpOnce() {
+  for (size_t i = 0; i < g_windows.size(); ++i) g_windows[i]->processEvents();
+  for (size_t i = 0; i < g_contexts.size(); ++i) g_contexts[i]->tick();
+  usleep(3000);
+}
+static bool openWindow(NativeWindow& w, Component& root, int width, int height) {
+  return w.open(nullptr, root, width, height);
+}
+static ::XWindowAttributes attributes(void* surface) {
+  ::XWindowAttributes a{};
+  const Quiet quiet;
+  if (!XGetWindowAttributes(display(), (::Window) (uintptr_t) surface, &a)) a = ::XWindowAttributes{};
+  return a;
+}
+static Box childRect(void* child, float) {
+  const ::XWindowAttributes a = attributes(child);
+  return {a.x, a.y, a.x + a.width, a.y + a.height};
+}
+static void* parentOf(void* surface) {
+  const Quiet quiet;
+  ::Window root = 0, up = 0, *children = nullptr;
+  unsigned n = 0;
+  if (!XQueryTree(display(), (::Window) (uintptr_t) surface, &root, &up, &children, &n)) return nullptr;
+  if (children) XFree(children);
+  return (void*) (uintptr_t) up;
+}
+static bool exists(void* surface) { return parentOf(surface) != nullptr; }
+static bool shown(void* surface) { return attributes(surface).map_state == IsViewable; }
+/** Nobody asked for the button on it, so the server gives it to the parent. */
+static bool letsClicksThrough(void*, void* surface, int, int) {
+  const long buttons = ButtonPressMask | ButtonReleaseMask | PointerMotionMask;
+  const ::XWindowAttributes a = attributes(surface);
+  return a.width > 0 && !(a.all_event_masks & buttons) && !(a.do_not_propagate_mask & buttons);
+}
+static bool parentPaintsAround(void*) { return true; } // a GC's default
+static bool clip(void* surface, float, Box& box) {
+  using Query = int (*)(::Display*, ::Window, int*, int*, int*, unsigned*, unsigned*, int*, int*, int*,
+                        unsigned*, unsigned*);
+  static void* lib = dlopen("libXext.so.6", RTLD_LAZY);
+  static Query query = lib ? (Query) dlsym(lib, "XShapeQueryExtents") : nullptr;
+  if (!query) return false;
+  const Quiet quiet;
+  int bounding = 0, clipped = 0, x = 0, y = 0, cx = 0, cy = 0;
+  unsigned w = 0, h = 0, cw = 0, ch = 0;
+  if (!query(display(), (::Window) (uintptr_t) surface, &bounding, &x, &y, &w, &h, &clipped, &cx, &cy, &cw, &ch) ||
+      !bounding)
+    return false;
+  box = {x, y, x + (int) w, y + (int) h};
+  return true;
+}
+/** Whether the server has a multisampled configuration at all: Xvfb with
+ *  Mesa's software renderer does not. */
+static bool offersMultisampling() {
+  const auto& g = gldetail::glxLibrary();
+  const int wanted[] = {gldetail::kGlxDrawableType, gldetail::kGlxWindowBit, gldetail::kGlxDoubleBuffer, 1,
+                        gldetail::kGlxSampleBuffers, 1, gldetail::kGlxSamples, 2, 0};
+  int count = 0;
+  void** configs = g.glXChooseFBConfig(display(), DefaultScreen(display()), wanted, &count);
+  if (configs) XFree(configs);
+  return count > 0;
+}
+static void* makeHost() {
+  const ::Window w = XCreateSimpleWindow(display(), DefaultRootWindow(display()), 0, 0, 220, 170, 0, 0, 0);
+  XSync(display(), False);
+  return (void*) (uintptr_t) w;
+}
+static void destroyHost(void* host) {
+  XDestroyWindow(display(), (::Window) (uintptr_t) host);
+  XSync(display(), False);
+}
+static Counts processCounts() {
+  Counts c;
+  if (DIR* d = opendir("/proc/self/fd")) {
+    while (readdir(d)) ++c.handles;
+    closedir(d);
+  }
+  if (DIR* d = opendir("/proc/self/task")) { // a leaked render thread
+    while (readdir(d)) ++c.user;
+    closedir(d);
+  }
+  if (std::FILE* f = std::fopen("/proc/self/statm", "r")) {
+    unsigned long total = 0, resident = 0;
+    if (std::fscanf(f, "%lu %lu", &total, &resident) == 2) c.bytes = resident * (size_t) sysconf(_SC_PAGESIZE);
+    std::fclose(f);
+  }
+  return c;
+}
+#endif
+#if !defined(__APPLE__)
+struct Pool {
+  Pool() {}
+};
+#endif
+} // namespace plat
+
+using Clock = std::chrono::steady_clock;
 static void pump(int ms) {
-  const ULONGLONG until = GetTickCount64() + (ULONGLONG) ms;
-  do {
-    MSG msg;
-    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
-    Sleep(2);
-  } while (GetTickCount64() < until);
+  const Clock::time_point until = Clock::now() + std::chrono::milliseconds(ms);
+  do plat::pumpOnce();
+  while (Clock::now() < until);
 }
 
 template <typename Predicate>
 static bool waitUntil(Predicate ready, int timeoutMs) {
-  const ULONGLONG until = GetTickCount64() + (ULONGLONG) timeoutMs;
-  while (GetTickCount64() < until) {
+  const Clock::time_point until = Clock::now() + std::chrono::milliseconds(timeoutMs);
+  while (Clock::now() < until) {
     if (ready()) return true;
     pump(4);
   }
@@ -252,14 +578,6 @@ struct CountingRenderer : OpenGLRenderer {
     ++closed;
   }
 };
-
-/** Device rectangle of a child window, in its parent's client coordinates. */
-static RECT childRect(HWND child) {
-  RECT r{};
-  GetWindowRect(child, &r);
-  MapWindowPoints(nullptr, GetParent(child), (POINT*) &r, 2);
-  return r;
-}
 
 static Bitmap quadrantBitmap() {
   Bitmap b(32, 32);
@@ -531,6 +849,37 @@ static void sceneChecks(OpenGLContext& c, const char* label) {
   }
 }
 
+/** Asks the window system itself, in its last call, whether there is still a
+ *  surface to delete GL objects on. */
+struct AskingRenderer : CountingRenderer {
+  explicit AskingRenderer(OpenGLContext& c) : context(c) {}
+  OpenGLContext& context;
+  std::atomic<bool> hadSurface{false};
+  void* surface = nullptr;
+  std::function<void()> duringFrame;
+
+  void renderOpenGL() override {
+    CountingRenderer::renderOpenGL();
+    if (duringFrame) duringFrame();
+  }
+  void openGLContextClosing() override {
+    CountingRenderer::openGLContextClosing();
+    hadSurface = context.isActive() && plat::exists(surface);
+  }
+  bool attach(Component& view, void* parent) {
+    context.setRenderer(this);
+    context.setContinuousRepainting(true);
+    const bool ok = context.attachTo(view, parent);
+    surface = context.nativeSurfaceHandle();
+    return ok;
+  }
+  /** Shut down with the window, in order, before the surface went. */
+  bool closedInTime() const {
+    return closed == 1 && outOfOrder == 0 && hadSurface && closedOn.load() == createdOn.load() &&
+           !context.isAttached() && !plat::exists(surface);
+  }
+};
+
 /** The component's own painting, composited by the context into a
  *  framebuffer the size of the surface, over opaque blue. */
 static Bitmap compositeOf(OpenGLContext& context) {
@@ -548,22 +897,6 @@ static Bitmap compositeOf(OpenGLContext& context) {
       },
       true);
   return out;
-}
-
-struct Counts {
-  DWORD gdi = 0, user = 0, handles = 0;
-  size_t bytes = 0;
-};
-static Counts processCounts() {
-  Counts c;
-  c.gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-  c.user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
-  GetProcessHandleCount(GetCurrentProcess(), &c.handles);
-  PROCESS_MEMORY_COUNTERS_EX pmc{};
-  pmc.cb = sizeof(pmc);
-  GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*) &pmc, sizeof(pmc));
-  c.bytes = (size_t) pmc.PrivateUsage;
-  return c;
 }
 
 struct AppCounters {
@@ -595,16 +928,18 @@ static int glTests() {
   root.addChild(&view);
   view.setBounds(Rect(10, 10, 64, 48));
   NativeWindow window;
-  if (!window.open(nullptr, root, 200, 150)) {
+  const plat::Pumped pumpWindow(window);
+  if (!plat::openWindow(window, root, 200, 150)) {
     std::printf("  SKIPPED -- no window could be opened to attach a context to\n");
     return 0;
   }
-  HWND parent = (HWND) window.handle();
+  void* const parent = window.handle();
   const std::thread::id mainThread = std::this_thread::get_id();
 
   // ── Attach, render-thread mode ──
   CountingRenderer renderer;
   OpenGLContext context;
+  const plat::Pumped pumpContext(context);
   context.setRenderer(&renderer);
   if (!context.attachTo(view, parent)) {
     std::printf("  SKIPPED -- no OpenGL context could be created: %s\n", context.lastError().c_str());
@@ -622,23 +957,19 @@ static int glTests() {
   check(context.areShadersAvailable() && context.functions().hasFramebuffers,
         "the context has shaders and framebuffers");
 
-  HWND surface = (HWND) context.nativeSurfaceHandle();
+  void* const surface = context.nativeSurfaceHandle();
   pump(60);
   const float s = context.renderingScale();
-  RECT r = childRect(surface);
+  plat::Box r = plat::childRect(surface, s);
   auto dev = [s](float v) { return (int) std::floor(v * s + 0.5f); };
-  check(GetParent(surface) == parent && r.left == dev(10) && r.top == dev(10) &&
+  check(plat::parentOf(surface) == parent && r.left == dev(10) && r.top == dev(10) &&
             r.right == dev(74) && r.bottom == dev(58),
         "the GL surface is a child of the editor window, over the component, in device pixels");
   check(context.frameBufferWidth() == dev(74) - dev(10) && context.frameBufferHeight() == dev(58) - dev(10),
         "...and the framebuffer is that size");
-  const POINT centre{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-  POINT screen = centre;
-  ClientToScreen(parent, &screen);
-  check(SendMessageW(surface, WM_NCHITTEST, 0, MAKELPARAM(screen.x, screen.y)) == HTTRANSPARENT,
+  check(plat::letsClicksThrough(parent, surface, (r.left + r.right) / 2, (r.top + r.bottom) / 2),
         "the surface is transparent to the mouse, so the component tree still gets every click");
-  check((GetWindowLongPtrW(parent, GWL_STYLE) & WS_CLIPCHILDREN) != 0,
-        "the editor window stops painting over the surface (WS_CLIPCHILDREN)");
+  check(plat::parentPaintsAround(parent), "the editor window stops painting over the surface (WS_CLIPCHILDREN)");
 
   // ── Real pixels ──
   check(context.executeOnGLThread([](OpenGLContext& c) { sceneChecks(c, "compatibility"); }, true),
@@ -684,20 +1015,20 @@ static int glTests() {
   // ── Following the component ──
   view.setBounds(Rect(30, 20, 80, 60));
   pump(80);
-  r = childRect(surface);
+  r = plat::childRect(surface, s);
   check(r.left == dev(30) && r.top == dev(20) && r.right == dev(110) && r.bottom == dev(80) &&
             context.frameBufferWidth() == dev(110) - dev(30),
         "moving and resizing the component moves and resizes the surface");
   view.setVisible(false);
   pump(80);
-  check((GetWindowLongPtrW(surface, GWL_STYLE) & WS_VISIBLE) == 0, "hiding the component hides the surface");
+  check(!plat::shown(surface), "hiding the component hides the surface");
   const uint64_t hiddenFrames = context.frameCount();
   context.triggerRepaint();
   pump(100);
   check(context.frameCount() == hiddenFrames, "...and nothing is drawn while it is hidden");
   view.setVisible(true);
   pump(80);
-  check((GetWindowLongPtrW(surface, GWL_STYLE) & WS_VISIBLE) != 0, "showing it shows the surface again");
+  check(plat::shown(surface), "showing it shows the surface again");
 
   Component clipper;
   clipper.setBounds(Rect(0, 0, 50, 50));
@@ -705,16 +1036,15 @@ static int glTests() {
   clipper.addChild(&view);
   view.setBounds(Rect(30, 30, 64, 48));
   pump(80);
-  RECT box{};
-  const int kind = GetWindowRgnBox(surface, &box);
-  check(kind == SIMPLEREGION && box.left == 0 && box.top == 0 && box.right == dev(50) - dev(30) &&
+  plat::Box box;
+  check(plat::clip(surface, s, box) && box.left == 0 && box.top == 0 && box.right == dev(50) - dev(30) &&
             box.bottom == dev(50) - dev(30),
         "a component half outside its parent clips the surface to the visible part");
   root.addChild(&view);
   root.removeChild(&clipper);
   view.setBounds(Rect(10, 10, 64, 48));
   pump(80);
-  check(GetWindowRgnBox(surface, &box) == ERROR, "...and the clip is removed when it fits again");
+  check(!plat::clip(surface, s, box), "...and the clip is removed when it fits again");
 
   // ── Detach ──
   const int renderedBeforeDetach = renderer.rendered;
@@ -722,9 +1052,10 @@ static int glTests() {
   check(renderer.closed == 1 && renderer.closedOn.load() == renderer.createdOn.load(),
         "detach closes the renderer once, on its own thread");
   check(renderer.outOfOrder == 0, "created, rendered, closed: never out of order");
-  check(!context.isAttached() && !IsWindow(surface), "the surface window is gone");
-  check((GetWindowLongPtrW(parent, GWL_STYLE) & WS_CLIPCHILDREN) == 0,
-        "the editor window's style is put back as it was");
+  check(!context.isAttached() && !plat::exists(surface), "the surface window is gone");
+#if defined(_WIN32)
+  check(!plat::parentPaintsAround(parent), "the editor window's style is put back as it was");
+#endif
   pump(100);
   check(renderer.rendered == renderedBeforeDetach, "no frame after detach");
 
@@ -732,6 +1063,7 @@ static int glTests() {
   {
     CountingRenderer r2;
     OpenGLContext onMessageThread;
+    const plat::Pumped pumpIt(onMessageThread);
     onMessageThread.setRenderer(&r2);
     onMessageThread.setRenderThreadEnabled(false);
     check(onMessageThread.attachTo(view, parent) && r2.created == 1 &&
@@ -759,9 +1091,10 @@ static int glTests() {
     // A host that has its own context current on its UI thread must find it
     // still current after a plugin attaches one.
     check(onMessageThread.makeActive(), "a context made current on the message thread (the 'host's')");
-    const HGLRC host = gldetail::saveCurrentGLContext().context;
+    const auto host = gldetail::saveCurrentGLContext().context;
     CountingRenderer r3;
     OpenGLContext guest;
+    const plat::Pumped pumpGuest(guest);
     guest.setRenderer(&r3);
     check(guest.attachTo(view, parent) && gldetail::saveCurrentGLContext().context == host,
           "attaching another context puts the host's current context back");
@@ -777,6 +1110,7 @@ static int glTests() {
   {
     CountingRenderer rc;
     OpenGLContext core;
+    const plat::Pumped pumpCore(core);
     core.setRenderer(&rc);
     core.setOpenGLVersionRequired(OpenGLVersion::openGL3_2);
     core.setMultisamplingEnabled(true);
@@ -792,12 +1126,16 @@ static int glTests() {
       check(core.isCoreProfile() && core.functions().isVersionAtLeast(3, 2) &&
                 core.functions().hasVertexArrays,
             "...it IS a core profile, 3.2 or later, with vertex arrays");
-      check(core.multisamplingSamples() >= 2, "...and the surface is multisampled");
+      if (plat::offersMultisampling())
+        check(core.multisamplingSamples() >= 2, "...and the surface is multisampled");
+      else
+        std::printf("       (this server has no multisampled configuration)\n");
       check(core.executeOnGLThread([](OpenGLContext& c) { sceneChecks(c, "core 3.2"); }, true),
             "the same scene runs on the core profile, shaders translated");
 
       CountingRenderer rs;
       OpenGLContext shared;
+      const plat::Pumped pumpShared(shared);
       shared.setRenderer(&rs);
       shared.setOpenGLVersionRequired(OpenGLVersion::openGL3_2);
       shared.setMultisamplingEnabled(true);
@@ -837,24 +1175,115 @@ static int glTests() {
     root2.addChild(&view2);
     view2.setBounds(Rect(5, 5, 50, 40));
     NativeWindow doomedWindow;
-    doomedWindow.open(nullptr, root2, 120, 90);
+    const plat::Pumped pumpDoomedWindow(doomedWindow);
+    {
+      const plat::Pool pool;
+      plat::openWindow(doomedWindow, root2, 120, 90);
+    }
     CountingRenderer rd;
     OpenGLContext doomed;
+    const plat::Pumped pumpDoomed(doomed);
     doomed.setRenderer(&rd);
     doomed.setContinuousRepainting(true);
-    check(doomed.attachTo(view2, doomedWindow.handle()), "a continuously rendering context in a second window");
+    bool attached = false;
+    {
+      const plat::Pool pool;
+      attached = doomed.attachTo(view2, doomedWindow.handle());
+    }
+    check(attached, "a continuously rendering context in a second window");
     check(waitUntil([&]() { return rd.rendered >= 3; }, 2000), "...is drawing frames");
-    HWND doomedSurface = (HWND) doomed.nativeSurfaceHandle();
-    doomedWindow.close();
+    void* const doomedSurface = doomed.nativeSurfaceHandle();
+    {
+      const plat::Pool pool;
+      doomedWindow.close();
+    }
     check(rd.closed == 1 && rd.closedOn.load() == rd.createdOn.load(),
           "destroying the editor window closes the renderer inside the destruction, on its thread");
-    check(!doomed.isAttached() && !IsWindow(doomedSurface), "the context knows its surface is gone");
+    check(!doomed.isAttached() && !plat::exists(doomedSurface), "the context knows its surface is gone");
     const int frozen = rd.rendered;
     pump(120);
     check(rd.rendered == frozen, "no frame is drawn after the window is gone");
     check(!doomed.executeOnGLThread([](OpenGLContext&) {}, true), "work for a dead context is refused");
     doomed.detach();
     check(rd.closed == 1 && rd.outOfOrder == 0, "a detach afterwards closes nothing twice");
+  }
+
+  // ── Two editors, one of them with three contexts, closing under them ──
+  {
+    Background rootA, rootB;
+    Overlay one, two, three, other;
+    for (Overlay* v : {&one, &two, &three}) rootA.addChild(v);
+    rootB.addChild(&other);
+    one.setBounds(Rect(0, 0, 40, 30));
+    two.setBounds(Rect(45, 0, 40, 30));
+    three.setBounds(Rect(0, 40, 40, 30));
+    other.setBounds(Rect(5, 5, 50, 40));
+    NativeWindow windowA, windowB;
+    const plat::Pumped pumpA(windowA), pumpB(windowB);
+    OpenGLContext first, onMessageThread, elsewhere;
+    std::unique_ptr<OpenGLContext> doomed(new OpenGLContext());
+    AskingRenderer r1(first), r2(onMessageThread), r3(elsewhere);
+    struct Deletes : CountingRenderer {
+      std::unique_ptr<OpenGLContext>* what = nullptr;
+      void openGLContextClosing() override {
+        CountingRenderer::openGLContextClosing();
+        what->reset();
+      }
+    } deletes;
+    onMessageThread.setRenderThreadEnabled(false);
+    bool attached = false;
+    {
+      const plat::Pool pool;
+      plat::openWindow(windowA, rootA, 120, 90);
+      plat::openWindow(windowB, rootB, 120, 90);
+      // The first one is in the other window before, which must not matter.
+      attached = first.attachTo(other, windowB.handle());
+      first.detach();
+      attached = attached && r1.attach(one, windowA.handle()) && r2.attach(two, windowA.handle()) &&
+                 r3.attach(other, windowB.handle());
+    }
+    check(attached, "contexts in two windows, one of them moved from the other");
+    const plat::Pumped pump1(first), pump2(onMessageThread), pump3(elsewhere);
+    check(waitUntil([&]() { return r1.rendered > 2 && r2.rendered > 2 && r3.rendered > 2; }, 3000),
+          "...all drawing");
+    // Refused on that thread, and the context is still one to shut down.
+    first.executeOnGLThread([](OpenGLContext& c) { c.detach(); }, true);
+    // Attached last, so closed first; and its renderer deletes another then.
+    OpenGLContext last;
+    last.setRenderThreadEnabled(false);
+    last.setRenderer(&deletes);
+    deletes.what = &doomed;
+    CountingRenderer idle;
+    doomed->setRenderer(&idle);
+    check(doomed->attachTo(three, windowA.handle()) && last.attachTo(three, windowA.handle()),
+          "...and two more, one of which deletes the other as it closes");
+    {
+      const plat::Pool pool;
+      windowA.close();
+    }
+    check(r1.closedInTime() && r2.closedInTime(),
+          "a window that closes shuts its contexts down while their surfaces still exist");
+    check(deletes.closed == 1 && !doomed && idle.closed == idle.created,
+          "a context deleted by another's closing call is closed once");
+    const int drawn = r3.rendered;
+    check(elsewhere.isAttached() && r3.closed == 0 && waitUntil([&]() { return r3.rendered > drawn + 2; }, 2000),
+          "the other window's goes on drawing");
+    // From inside a frame, on the message thread, by a context that outlives it.
+    elsewhere.detach();
+    onMessageThread.detach();
+    AskingRenderer r4(onMessageThread);
+    const bool again = r4.attach(other, windowB.handle());
+    r4.duringFrame = [&]() { windowB.close(); };
+    {
+      const plat::Pool pool;
+      waitUntil([&]() { return r4.closed > 0; }, 2000);
+    }
+    check(again && r4.closedInTime() && r4.rendered == 1 && !windowB.isOpen(),
+          "a renderer that closes the window in a frame gets its closing call there, and no more frames");
+    pump(30);
+    first.detach();
+    onMessageThread.detach();
+    check(r1.closed == 1 && r4.closed == 1, "detaching afterwards closes nothing twice");
   }
 
   // ── OpenGLAppComponent ──
@@ -878,38 +1307,37 @@ static int glTests() {
     if (cycles < 100) cycles = 100;
     std::printf("  .... %d attach/detach cycles (every fourth: the host destroys the window first)\n",
                 cycles);
-    Counts atWarm;
+    plat::Counts atWarm;
     std::vector<double> samples;
     int failures = 0, unclosed = 0;
     const int warm = 20;
     for (int cycle = 0; cycle < cycles; ++cycle) {
       CountingRenderer rl;
       OpenGLContext c;
+      const plat::Pumped pumpIt(c);
       c.setRenderer(&rl);
       const bool hostCloses = cycle % 4 == 3;
-      HWND host = hostCloses ? CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW, 0, 0, 220, 170,
-                                               nullptr, nullptr, GetModuleHandleW(nullptr), nullptr)
-                             : parent;
+      void* const host = hostCloses ? plat::makeHost() : parent;
       if (!c.attachTo(view, host)) {
         ++failures;
       } else {
         const uint64_t want = 1;
         if (!waitUntil([&]() { return c.frameCount() >= want; }, 2000)) ++failures;
-        if (hostCloses) DestroyWindow(host);
+        if (hostCloses) plat::destroyHost(host);
         c.detach();
       }
       if (rl.created != 1 || rl.closed != 1 || rl.outOfOrder != 0) ++unclosed;
       pump(2);
-      if (cycle + 1 == warm) atWarm = processCounts();
+      if (cycle + 1 == warm) atWarm = plat::processCounts();
       if (cycle + 1 >= warm && (cycle + 1) % 10 == 0)
-        samples.push_back((double) processCounts().bytes / 1024.0);
+        samples.push_back((double) plat::processCounts().bytes / 1024.0);
     }
     if (std::getenv("SONORE_GL_SOAK_VERBOSE")) {
       for (size_t i = 0; i < samples.size(); ++i) std::printf("%.0f ", samples[i] - samples[0]);
       std::printf("\n");
     }
     pump(100);
-    const Counts end = processCounts();
+    const plat::Counts end = plat::processCounts();
     const int measured = cycles - warm;
     std::printf("       after warm-up: GDI %+ld, USER %+ld, handles %+ld, private %+.1f KB over %d cycles\n",
                 (long) end.gdi - (long) atWarm.gdi, (long) end.user - (long) atWarm.user,
@@ -949,15 +1377,87 @@ static int glTests() {
 }
 #endif
 
+#if defined(SONORE_TEST_GL_MODULE_A)
+// ── Two plugins with a surface each, in one host ────────────────────────────
+
+struct GlModule {
+  explicit GlModule(const char* path) : lib(dlopen(path, RTLD_NOW | RTLD_LOCAL)) {
+    if (!lib) return;
+    openSurface = (bool (*)(void*)) dlsym(lib, "gl_module_open");
+    closeSurface = (void (*)()) dlsym(lib, "gl_module_close");
+  }
+  void* lib = nullptr;
+  bool (*openSurface)(void*) = nullptr;
+  void (*closeSurface)() = nullptr;
+};
+
+static int g_hostHeard = 0;
+
+/** An error on a connection of the host's: how often its handler was told. */
+static int hostError() {
+  g_hostHeard = 0;
+  ::XWindowAttributes a;
+  XGetWindowAttributes(plat::display(), 0x7654321, &a);
+  XSync(plat::display(), False);
+  return g_hostHeard;
+}
+
+static void twoModuleTests() {
+  std::printf("\n── Two OpenGL plugins in one host ──\n");
+  if (!plat::display()) {
+    std::printf("  SKIPPED -- no X display\n");
+    return;
+  }
+  GlModule a(SONORE_TEST_GL_MODULE_A), b(SONORE_TEST_GL_MODULE_B);
+  check(a.openSurface && b.openSurface, "both modules load");
+  if (!a.openSurface || !b.openSurface) return;
+  void* const windowA = plat::makeHost();
+  void* const windowB = plat::makeHost();
+  const ::XErrorHandler hosts = [](::Display*, ::XErrorEvent*) { return ++g_hostHeard; };
+  const ::XErrorHandler before = XSetErrorHandler(hosts);
+  if (!a.openSurface(windowA)) {
+    std::printf("  SKIPPED -- no OpenGL surface could be created\n");
+  } else {
+    check(b.openSurface(windowB) && hostError() == 1, "with both open, the host's error handler hears the host's errors");
+    b.closeSurface();
+    a.closeSurface();
+    check(XSetErrorHandler(hosts) == hosts, "closed the last first, they leave its handler as it was");
+    a.openSurface(windowA);
+    b.openSurface(windowB);
+    a.closeSurface();
+    check(hostError() == 1, "and with the first of them closed");
+    for (int i = 0; i < 3; ++i) {
+      a.openSurface(windowA);
+      b.closeSurface();
+      b.openSurface(windowB);
+      a.closeSurface();
+    }
+    a.openSurface(windowA);
+    check(hostError() == 1, "and after each was opened again over the other");
+    a.closeSurface();
+    dlclose(a.lib);
+    check(hostError() == 1, "and with the first one's plugin removed");
+    b.closeSurface();
+    dlclose(b.lib);
+    check(hostError() == 1, "and with both");
+  }
+  XSetErrorHandler(before);
+  plat::destroyHost(windowA);
+  plat::destroyHost(windowB);
+}
+#endif
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── OpenGL and the 3D maths ─────────────────────────────────────────\n");
   mathsTests();
-#if defined(_WIN32)
+#if defined(TEST_HAS_WINDOWS)
   glTests();
+#if defined(SONORE_TEST_GL_MODULE_A)
+  twoModuleTests();
+#endif
 #else
-  std::printf("\n── OpenGL ──\n  SKIPPED -- the GL half runs on Windows in this harness; the macOS and X11 "
-              "surfaces are compiled, not run\n");
+  std::printf("\n── OpenGL ──\n  SKIPPED -- built without a window system\n");
 #endif
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   std::printf(g_failures == 0 ? "OPENGL TESTS PASSED\n" : "OPENGL TESTS FAILED\n");

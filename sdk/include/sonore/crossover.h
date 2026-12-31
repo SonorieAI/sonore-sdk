@@ -66,10 +66,11 @@ public:
    *  again at its frequency, clamped afresh to 0.45 of the new rate. The
    *  filters' state is kept; no allocation. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int k = 0; k < kCrossovers; ++k) {
       split_[k].setSampleRate(sr_);
       for (int j = 0; j < kCrossovers; ++j) comp_[k][j].setSampleRate(sr_);  // SvfSection
+      compHz_[k] = -1.0f; // the allpasses designed again at the new rate
     }
     for (int k = 0; k < kCrossovers; ++k) setCrossover(k, hz_[k]);
   }
@@ -81,14 +82,15 @@ public:
   void setCrossover(int k, float hz) {
     if (k < 0 || k >= kCrossovers) return;
     hz_[k] = hz;
-    const float f = clampf(hz, 20.0f, sr_ * 0.45f);
-    split_[k].setCrossover(f);
-    for (int j = 0; j < kCrossovers; ++j) comp_[k][j].allpass(f, 0.70710678);
+    split_[k].setCrossover(clampf(hz, 20.0f, sr_ * 0.45f));
+    follow(k);
   }
-  /** Clear every filter's state; the crossovers are kept. No allocation. */
+  /** Clear every filter's state; the crossovers are kept, and one still
+   *  gliding lands. No allocation. */
   void reset() {
     for (int k = 0; k < kCrossovers; ++k) {
       split_[k].reset();
+      follow(k);
       for (int j = 0; j < kCrossovers; ++j) comp_[k][j].reset();
     }
   }
@@ -99,6 +101,7 @@ public:
     for (int k = 0; k < kCrossovers; ++k) {
       float low, high;
       split_[k].process(rest, low, high);
+      follow(k); // a split gliding moves its allpasses with it
       bands[k] = low;
       rest = high;
       // Every band already split off gets this crossover's phase shift too.
@@ -114,6 +117,17 @@ private:
   // LinkwitzRiley.
   SvfSection comp_[kCrossovers][kCrossovers];
   float hz_[kCrossovers]{};
+  float compHz_[kCrossovers]{}; ///< what crossover k's allpasses are designed at
+
+  /** Crossover k's allpasses at the frequency its split is designed at, so
+   *  the bands still sum flat while a crossover glides (LinkwitzRiley). A
+   *  comparison when nothing moved. */
+  inline void follow(int k) {
+    const float f = split_[k].crossover();
+    if (f == compHz_[k]) return;
+    compHz_[k] = f;
+    for (int j = 0; j < kCrossovers; ++j) comp_[k][j].allpass(f, 0.70710678);
+  }
   float sr_ = 48000.0f;
 };
 

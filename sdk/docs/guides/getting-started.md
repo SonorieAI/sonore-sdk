@@ -19,6 +19,11 @@ git clone https://github.com/SonorieAI/sonore-sdk
 cd sonore-sdk
 ```
 
+On Windows the first configure downloads Microsoft's WebView2 SDK, which web page
+editors are built with, from nuget.org. `-DSONORE_WEBVIEW2_DIR=<folder>` keeps it
+in a folder of yours, where later builds find it without a connection, and
+`-DSONORE_GUI=OFF` leaves web pages and the download out.
+
 ## 1. Generate a project
 
 ```
@@ -32,13 +37,14 @@ writes into a folder that already has anything in it.
 | Option | What it does |
 | --- | --- |
 | `-DTYPE=instrument` | starts an eight-voice synth instead of a filter |
-| `-DID=com.mycompany.myplugin` | sets the plugin's id (see below) |
+| `-DID="com.mycompany.myplugin"` | sets the plugin's id (see below); in quotes, as PowerShell cuts a bare one at its first dot |
 | `-DAU_SUBTYPE=`, `-DAU_MANUFACTURER=` | set the Audio Unit's four-character codes, which the AAX uses too |
 
 **Choose the id now.** The generator prints the plugin's id, here
 `com.mycompany.myfilter`. It is how every host and every saved session
 recognises the plugin, so changing it later orphans every session that used it.
-If the derived id is not the one to keep, generate again with `-DID=`.
+If the derived id is not the one to keep, generate again with
+`-DID="..."`.
 
 The Audio Unit's codes are derived too: the manufacturer code from the vendor,
 shared by all your plugins, and the subtype from the id, so each plugin has its
@@ -277,5 +283,5 @@ later. Every plugin Sonorie generates is built on Sonore.
   face of its own.
 - [Testing your plugin](testing.md): the validators a host vendor runs first.
 - [Platforms and formats](platforms-and-formats.md): what runs where.
-- [Writing plugins with a coding agent](../../README.md#writing-plugins-with-a-coding-agent),
+- [Writing plugins with a coding agent](https://github.com/SonorieAI/sonore-sdk/blob/main/README.md#writing-plugins-with-a-coding-agent),
   in the README: `llms.txt`, and what each MCP tool answers.

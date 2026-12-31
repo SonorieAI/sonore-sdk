@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <new>
 #include <thread>
 #include <vector>
@@ -208,12 +209,6 @@ void testAgainstReference() {
 void testZeroLatency() {
   std::printf("zero latency\n");
   Convolution conv;
-  // No crossfade: the first impulse would otherwise fade in from the
-  // passthrough prepare() installs, which is right for a load during
-  // playback and not what this test measures.
-  ConvolutionOptions o;
-  o.crossfadeSeconds = 0.0f;
-  conv.setOptions(o);
   ProcessSpec spec;
   spec.sampleRate = 48000.0;
   spec.maximumBlockSize = 64;
@@ -237,6 +232,55 @@ void testZeroLatency() {
         "an impulse in, one sample at a time: h[0] and h[1] come out on time");
   check(std::fabs(y[2999] - 0.125f) < 1e-6f && std::fabs(y[1500]) < 1e-6f,
         "and the last tap, 2999 samples later, exactly there");
+}
+
+/** An impulse loaded before anything has played is there from the first
+ *  sample, with the default crossfade. It faded in from the passthrough
+ *  prepare() installs: 50 ms of the dry signal at the start of every render. */
+void testFirstSound() {
+  std::printf("the first sound\n");
+  const auto plays = [](Convolution& conv, float want, int blocks) {
+    float worst = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+      std::vector<float> x(64, 0.5f);
+      float* ch[1] = {x.data()};
+      AudioBlock<float> block(ch, 1, 64);
+      conv.process(block);
+      for (float v : x) worst = std::fmax(worst, std::fabs(v - want));
+    }
+    return worst;
+  };
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.maximumBlockSize = 64;
+  spec.numChannels = 1;
+  // Turned over, and turned over at half the level: nothing dry can hide.
+  const ImpulseResponse inverted = asImpulse(std::vector<float>(1, -1.0f)), half = asImpulse(std::vector<float>(1, -0.5f));
+  Convolution conv;
+  conv.prepare(spec);
+  conv.loadImpulseResponse(inverted);
+  const float loaded = plays(conv, -0.5f, 100);
+  Convolution waited;
+  waited.prepare(spec);
+  waited.loadImpulseResponseAsync(inverted);
+  waited.waitForAsyncLoads();
+  const float async = plays(waited, -0.5f, 100);
+  // While it plays, a load fades; a reset() in the middle of the fade ends it,
+  // and one before the load was taken lands it.
+  conv.loadImpulseResponse(half);
+  const float fading = plays(conv, -0.25f, 10);
+  conv.reset();
+  const float over = plays(conv, -0.25f, 100);
+  conv.loadImpulseResponse(inverted);
+  conv.reset();
+  const float waiting = plays(conv, -0.5f, 100);
+  char what[220];
+  std::snprintf(what, sizeof what, "an impulse loaded before the first block is there from its first sample (%.2g off, in the "
+                "background %.2g)", loaded, async);
+  check(loaded < 1e-6f && async < 1e-6f, what);
+  std::snprintf(what, sizeof what, "and after a reset() only the last one loaded is heard (%.2g and %.2g off), where one loaded "
+                "while it plays fades in (%.2g)", over, waiting, fading);
+  check(over < 1e-6f && waiting < 1e-6f && fading > 0.2f, what);
 }
 
 void testChannels() {
@@ -370,6 +414,24 @@ void testSpreadWork() {
                 "its %zu partitions arrive at most %zu at a boundary, not all at once", engine.stagePartitions(last),
                 peak);
   check(peak <= 2, what);
+
+  // Two stereo reverbs started together. All the transforms of all the block
+  // sizes used to be done at the end of the longest block, both channels'
+  // and both reverbs' at once: 261120 points there, and 512 at others.
+  ConvolutionEngine one(ir, 2, o), two(ir, 2, o);
+  size_t most = 0;
+  for (size_t i = 0; i < 4 * 8192; i += 64) {
+    size_t points = 0;
+    for (ConvolutionEngine* e : {&one, &two}) {
+      for (size_t c = 0; c < 2; ++c) e->process(c, x.data() + i, x.data() + i, 64);
+      points += e->pointsTransformedAtBoundary();
+    }
+    most = (std::max)(most, points);
+  }
+  std::snprintf(what, sizeof what,
+                "and never more than one 16384-point transform at a boundary: %zu points at most, for four channels",
+                most);
+  check(most >= 16384 && most < 16384 * 3 / 2, what);
 }
 
 // Where threads exist: WebAssembly without pthreads has no second thread to
@@ -518,20 +580,148 @@ void testRateChange() {
   check(at48 == 48000 && at96 >= 95990 && at96 <= 96010, what);
 }
 
+/** Which impulse answers: the output at `lag` to a click, once any crossfade
+ *  is over. */
+float answerAt(Convolution& conv, size_t lag) {
+  std::vector<float> settle(9600, 0.0f), x(4096, 0.0f);
+  run(conv, settle);
+  x[0] = 1.0f;
+  run(conv, x);
+  return x[lag];
+}
+
+#if defined(SONORE_CONVOLUTION_THREADS)
+/** One impulse still building in the background when the user picks another,
+ *  or none. */
+void testLastAskedWins() {
+  std::printf("the last impulse asked for\n");
+  std::vector<float> slow(48000 * 20, 0.0f), quick(16, 0.0f);
+  slow[100] = 1.0f;
+  quick[5] = 1.0f;
+  int stayed = 0, cleared = 0, rebuilt = 0;
+  const int rounds = 12;
+  for (int round = 0; round < rounds; ++round) {
+    ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.numChannels = 1;
+    Convolution conv;
+    conv.prepare(spec);
+    conv.loadImpulseResponseAsync(asImpulse(slow));
+    if (round % 3) std::this_thread::sleep_for(std::chrono::milliseconds(round)); // started, or not
+    conv.loadImpulseResponse(asImpulse(quick));
+    conv.waitForAsyncLoads();
+    stayed += conv.tailSamples() == quick.size() && answerAt(conv, 5) > 0.9f;
+    conv.prepare(spec);
+    rebuilt += answerAt(conv, 5) > 0.9f;
+    conv.loadImpulseResponseAsync(asImpulse(slow));
+    if (round % 3) std::this_thread::sleep_for(std::chrono::milliseconds(round));
+    conv.clearImpulseResponse();
+    conv.waitForAsyncLoads();
+    cleared += conv.tailSamples() == 0 && answerAt(conv, 0) > 0.9f;
+  }
+  char what[160];
+  std::snprintf(what, sizeof what, "one loaded while another still builds stays (%d of %d), over a prepare() too (%d)",
+                stayed, rounds, rebuilt);
+  check(stayed == rounds && rebuilt == rounds, what);
+  std::snprintf(what, sizeof what, "and one cleared stays cleared (%d of %d)", cleared, rounds);
+  check(cleared == rounds, what);
+
+  // Two threads at once, one loading here and one in the background. Either
+  // may be the last to ask, but it is one of the two: the load made here threw
+  // away the background one asked for after it, and was then out of date
+  // itself. Told apart by length, odd in one round and even in the next.
+  Convolution conv;
+  ConvolutionOptions small;
+  small.headBlock = small.maxBlock = 16;
+  conv.setOptions(small);
+  ProcessSpec spec;
+  spec.sampleRate = 48000.0;
+  spec.numChannels = 1;
+  conv.prepare(spec);
+  ImpulseResponse here[2], behind[2];
+  for (size_t k = 0; k < 2; ++k) {
+    here[k] = asImpulse(std::vector<float>(16 + k, 1.0f));
+    behind[k] = asImpulse(std::vector<float>(14 + k, 1.0f));
+  }
+  std::atomic<int> go{0}, done{0};
+  std::thread loader([&] {
+    for (int k = 1; k <= 20000; ++k) {
+      while (go.load() < k) std::this_thread::yield();
+      if (go.load() > 20000) return;
+      conv.loadImpulseResponse(here[k & 1]);
+      done.store(k);
+    }
+  });
+  int neither = 0, k = 0;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  while (k < 20000 && std::chrono::steady_clock::now() < until) {
+    ++k;
+    ImpulseResponse next = behind[k & 1];
+    go.store(k);
+    for (int spin = 0; spin < k % 600; ++spin) (void) go.load();
+    conv.loadImpulseResponseAsync(std::move(next));
+    while (done.load() < k) std::this_thread::yield();
+    conv.waitForAsyncLoads();
+    neither += (int) (conv.tailSamples() & 1) != (k & 1);
+  }
+  go.store(20001);
+  loader.join();
+  std::snprintf(what, sizeof what, "one loaded and one asked for in the background at the same moment: one of the "
+                "two stays (%d of %d rounds kept the one before both)", neither, k);
+  check(neither == 0, what);
+}
+#endif
+
+/** A crossfade no clock can count, and an impulse that is not all numbers. */
+void testNonsense() {
+  std::printf("no numbers\n");
+  const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+  std::vector<float> first(16, 0.0f), second(16, 0.0f);
+  first[3] = 1.0f;
+  second[5] = 1.0f;
+  bool swapped = true;
+  for (float seconds : {-1.0f, nan, -inf}) {
+    Convolution conv;
+    ConvolutionOptions options;
+    options.crossfadeSeconds = seconds;
+    conv.setOptions(options);
+    ProcessSpec spec;
+    spec.sampleRate = 48000.0;
+    spec.numChannels = 1;
+    conv.prepare(spec);
+    conv.loadImpulseResponse(asImpulse(first));
+    answerAt(conv, 3);
+    conv.loadImpulseResponse(asImpulse(second));
+    swapped = swapped && answerAt(conv, 5) > 0.9f;
+  }
+  check(swapped, "a crossfade shorter than none, or of no number, is no crossfade");
+  std::vector<float> damaged = roomImpulse(4800, 5u);
+  damaged[700] = nan;
+  damaged[900] = -inf;
+  ImpulseResponse ir;
+  ir.loadFromSamples(damaged.data(), damaged.size(), 1, 48000.0, 48000.0);
+  bool finite = ir.energy() > 0.5 && ir.energy() < 2.0;
+  for (size_t i = 0; i < ir.length(); ++i) finite = finite && std::isfinite(ir.channel(0)[i]);
+  check(finite && ir.channel(0)[700] == 0.0f, "two damaged samples in an impulse are silent, and the rest is as it was");
+}
+
 } // namespace
 
 int main() {
   testAgainstReference();
   testZeroLatency();
+  testFirstSound();
   testChannels();
   testNoImpulse();
   testAllocationFree();
   testSpreadWork();
 #if defined(SONORE_CONVOLUTION_THREADS)
   testSwapUnderLoad();
+  testLastAskedWins();
 #endif
   testCrossfade();
   testRateChange();
+  testNonsense();
   std::printf("\n%d checks, %d failed\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

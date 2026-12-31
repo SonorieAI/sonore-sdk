@@ -544,10 +544,12 @@ public:
    *  arbitrary; zAxis is returned so it is at least a unit vector. */
   void toAngleAxis(Type* radians, Vector3D<Type>* axis) const {
     const Quaternion q = normalised();
-    const Type w = q.scalar > Type(1) ? Type(1) : (q.scalar < Type(-1) ? Type(-1) : q.scalar);
-    const Type s = (Type) std::sqrt(Type(1) - w * w);
-    if (radians) *radians = Type(2) * (Type) std::acos(w);
-    if (axis) *axis = s > Type(1.0e-6) ? q.vector / s : Vector3D<Type>::zAxis();
+    // From the vector, not from what the scalar leaves of one: that is a
+    // cosine, flat at the top, and in floats a small angle was percents out or
+    // nothing, with an axis as far from unit length.
+    const Type s = q.vector.length();
+    if (radians) *radians = Type(2) * (Type) std::atan2(s, q.scalar);
+    if (axis) *axis = s > Type(0) ? q.vector / s : Vector3D<Type>::zAxis();
   }
 
   /**

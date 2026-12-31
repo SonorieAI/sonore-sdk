@@ -73,11 +73,16 @@ function buildWasm(name, sourcePath, extraFlags = []) {
     // Nothing measured from the output can tell compression from a gain knob,
     // so the DSP reports it, and a DSP that does not reads 0.
     "_sonore_gain_reduction",
+    // What it says of its read-only parameters, by index.
+    "_sonore_readout",
+    // The studio's timeline.
+    "_sonore_set_transport",
   ];
   // The pooled entry points, only when the build asked for slots. Exporting
   // them unconditionally would fail to link every ordinary plugin.
   if (extraFlags.some((f) => String(f).includes("SONORE_MAX_INSTANCES")))
     exports.push("_sonore_latency_at", "_sonore_output_guard_trips_at", "_sonore_gain_reduction_at",
+                 "_sonore_readout_at",
                  "_sonore_new", "_sonore_delete", "_sonore_max_instances",
                  "_sonore_init_at", "_sonore_process_at", "_sonore_in_ptr_at",
                  "_sonore_out_ptr_at", "_sonore_params_ptr_at",
@@ -198,6 +203,20 @@ for (const [name, rel, kind] of [
   const defaults = [...source.matchAll(/\{"[\w]+",\s*"[^"]*",\s*"[^"]*",\s*([-\d.ef]+),\s*([-\d.ef]+),\s*([-\d.ef]+),/g)]
     .map((m) => parseFloat(m[3]));
   for (let i = 0; i < nParams; i++) mem[parPtr + i] = defaults[i] ?? 0;
+
+  // A timeline no song reaches: the bar such a position is in fits no number,
+  // and in WebAssembly the conversion can trap, which ends the instance.
+  let survived = true;
+  try {
+    for (const beats of [-1, NaN, Infinity, 1e300, 3e9]) {
+      ex.sonore_set_transport(120, beats, 1);
+      ex.sonore_process(frames);
+    }
+    ex.sonore_set_transport(120, 0, 1);
+  } catch {
+    survived = false;
+  }
+  check(survived, "a song position that is not one does not stop the module");
 
   if (isNoteEffect) {
     // Notes in, nothing out: an arpeggiator's product is MIDI, which the
@@ -372,6 +391,8 @@ for (const [name, rel, kind] of [
   check(one.sonore_gain_reduction() === 0, "a compressor fed silence reports no reduction");
   drive(one, undefined, hot, 40);
   near(one.sonore_gain_reduction(), 9.0, 0.5, "a 4:1 compressor 12 dB over reports 9 dB, positive");
+  check(one.sonore_readout(0) === one.sonore_gain_reduction(), "a read-only parameter says what the DSP says");
+  check(one.sonore_readout(1) === 0 && one.sonore_readout(-1) === 0, "a parameter that is not there reads 0");
 
   const pool = await instantiate(buildWasm("gr_fixture_pooled", fixture, ["-DSONORE_MAX_INSTANCES=2"]));
   const a = pool.sonore_new(), b = pool.sonore_new();
@@ -382,6 +403,30 @@ for (const [name, rel, kind] of [
   near(pool.sonore_gain_reduction_at(a), 9.0, 0.5, "the slot driven hot reads its own reduction");
   check(pool.sonore_gain_reduction_at(b) === 0, "...and the silent slot beside it reads none");
   check(pool.sonore_gain_reduction_at(7) === 0, "a handle that is not a slot reads 0, not garbage");
+  near(pool.sonore_readout_at(a, 0), 9.0, 0.5, "readings are each slot's own too");
+  check(pool.sonore_readout_at(b, 0) === 0 && pool.sonore_readout_at(7, 0) === 0, "...the silent one, and none");
+}
+
+// ── What the full context promises ──────────────────────────────────────────
+//
+// Null in WebAssembly is address nought, which is readable and usually zero, so
+// the test puts something there first.
+{
+  console.log("the full context");
+  const x = await instantiate(buildWasm("context", join(sdk, "tests", "wasm_context.cpp")));
+  x.sonore_init(48000);
+  new Uint8Array(x.memory.buffer).fill(0xff, 0, 64);
+  let heard = [];
+  try {
+    x.sonore_process(x.sonore_max_frames());
+    const at = x.sonore_out_ptr() / 4;
+    heard = [...new Float32Array(x.memory.buffer).slice(at, at + 4)];
+  } catch (e) {
+    heard = [e.message];
+  }
+  check(heard[0] === 0, `an output nobody has is there, with no channels (${heard[0]})`);
+  check(heard[1] === 0, `and so is the expression, with nothing in it (${heard[1]})`);
+  check(heard[2] === 0 && heard[3] === 1, `left is left and right is right (${heard[2]}, ${heard[3]})`);
 }
 
 console.log(`${checks} checks, ${failures} failure(s)`);

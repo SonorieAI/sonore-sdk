@@ -888,6 +888,17 @@ void testSpecial() {
     sonore::SpecialFunctions::ellipticIntegralK(std::sqrt(0.5), K, Kp);
     check(std::fabs(K - Kp) < 1e-15 && std::fabs(K - 1.8540746773013719) < 1e-15,
           "ellipticIntegralK(1/sqrt 2): K = K' = 1.85407..., the self-complementary modulus");
+    // K' of a small k, from 40-digit arithmetic. Through sqrt(1 - k^2) it was
+    // 2e-5 out at 1e-7 and infinite below 1e-8.
+    const struct { double k, value; } small[] = {
+        {1e-3, 8.29405146361544}, {1e-7, 17.50439001207825}, {1e-12, 29.017315477048438}};
+    bool exact = true;
+    for (const auto& s : small) {
+      sonore::SpecialFunctions::ellipticIntegralK(s.k, K, Kp);
+      exact = exact && std::fabs(Kp / s.value - 1.0) < 2e-15;
+    }
+    sonore::SpecialFunctions::ellipticIntegralK(0.0, K, Kp);
+    check(exact && std::isinf(Kp), "K'(k) keeps its digits as k goes to 0, where it is infinite");
     check(std::isinf(ellipticK(1.0)) && std::isnan(ellipticK(-0.1)) && std::isnan(ellipticK(1.5)),
           "K(1) is infinite; a modulus outside [0, 1] is NaN");
   }

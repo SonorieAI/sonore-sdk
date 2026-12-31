@@ -9,17 +9,16 @@
 // in the native UI, which could draw shapes and text and nothing that came out
 // of an image editor.
 //
-// ── PNG only, and 8 bits only ───────────────────────────────────────────────
+// ── What is read, and at what depth ─────────────────────────────────────────
 //
-// Not JPEG: a plugin's artwork is flat colour and hard edges, which is what PNG
-// is for and what JPEG is worst at, and a JPEG decoder is a DCT and a Huffman
-// decoder and a colour transform for a format nobody should be using here.
+// PNG is what a plugin's own artwork should be: flat colour and hard edges,
+// which JPEG is worst at. JPEG and GIF have decoders of their own (jpeg.h,
+// gif.h).
 //
 // 16-bit-per-channel PNGs are read and reduced to 8, because a Bitmap is 8 and
-// keeping the extra bits would mean carrying them nowhere. Interlaced (Adam7)
-// PNGs are REFUSED by name rather than decoded wrong -- they are rare, they are
-// a second pass over the whole image, and a decoder that silently produced a
-// quarter-resolution picture would be worse than one that says no.
+// keeping the extra bits would mean carrying them nowhere. Interlaced ones are
+// read like any other: an image editor writes them if a box was left ticked, and
+// nobody can tell by looking.
 //
 // ── Every length in the file is attacker-controlled ─────────────────────────
 //
@@ -44,7 +43,7 @@ namespace gfx {
  * A decoded image, or a reason it is not one.
  *
  * The reason is a string rather than an enum because it goes in front of a
- * person: "interlaced PNGs are not supported" tells somebody what to do, where
+ * person: "PNG has no image data" tells somebody what to do, where
  * kErrorUnsupported tells them to go and read a header.
  */
 struct PngImage {
@@ -130,10 +129,8 @@ public:
           result.error = "PNG is larger than this decoder will allocate";
           return result;
         }
-        if (interlace != 0) {
-          // Named rather than decoded wrong. A silently quarter-resolution
-          // picture is worse than a refusal somebody can act on.
-          result.error = "interlaced (Adam7) PNGs are not supported";
+        if (interlace > 1) {
+          result.error = "unknown PNG interlace method";
           return result;
         }
         if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) {
@@ -183,22 +180,30 @@ public:
 
     const int channels = channelsFor(colourType);
     const uint64_t bitsPerPixel = (uint64_t) channels * (uint64_t) depth;
-    const uint64_t bytesPerRow = ((uint64_t) width * bitsPerPixel + 7ull) / 8ull;
-    // One filter byte per row, which is the +1.
-    const uint64_t expected = (bytesPerRow + 1ull) * (uint64_t) height;
+    // An interlaced image is seven smaller ones after each other (Adam7), each
+    // with every so manyth pixel, and any other is one with all of them.
+    static const Pass kAll[] = {{0, 0, 1, 1}};
+    static const Pass kAdam7[] = {{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4},
+                                  {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}};
+    const Pass* const passes = interlace ? kAdam7 : kAll;
+    const int numPasses = interlace ? 7 : 1;
+    const auto rowOf = [&](uint32_t across) { return ((uint64_t) across * bitsPerPixel + 7ull) / 8ull; };
+    uint64_t expected = 0;
+    for (int i = 0; i < numPasses; ++i) {
+      const uint32_t across = passes[i].width(width);
+      // One filter byte per row, which is the +1. A pass with no pixels has no rows.
+      if (across > 0) expected += (rowOf(across) + 1ull) * (uint64_t) passes[i].height(height);
+    }
 
     std::vector<uint8_t> raw;
-    if (!Inflater::inflateZlib(compressed.data(), compressed.size(), raw, (size_t) expected)) {
+    // Some encoders compress more than the rows the header describes; what is
+    // past them is not part of the picture.
+    if (!Inflater::inflateZlibPrefix(compressed.data(), compressed.size(), raw, (size_t) expected)) {
       result.error = "PNG image data could not be decompressed";
       return result;
     }
     if (raw.size() < expected) {
       result.error = "PNG image data is shorter than its header describes";
-      return result;
-    }
-
-    if (!unfilter(raw, width, height, (size_t) bytesPerRow, (int) ((bitsPerPixel + 7) / 8))) {
-      result.error = "PNG uses an unknown row filter";
       return result;
     }
 
@@ -223,14 +228,21 @@ public:
     }
 
     result.bitmap.resize((int) width, (int) height);
-    if (!expand(raw, width, height, (size_t) bytesPerRow, depth, colourType, palette, paletteAlpha,
-                key, result.bitmap)) {
-      result.error = "PNG palette index is out of range";
-      // Sized and part-expanded by now; a failure's bitmap is empty, like
-      // every other.
-      result.bitmap = Bitmap();
-      return result;
+    uint8_t* rows = raw.data();
+    for (int i = 0; i < numPasses && result.error.empty(); ++i) {
+      const uint32_t across = passes[i].width(width), down = passes[i].height(height);
+      if (across == 0 || down == 0) continue;
+      const size_t bytesPerRow = (size_t) rowOf(across);
+      if (!unfilter(rows, down, bytesPerRow, (int) ((bitsPerPixel + 7) / 8)))
+        result.error = "PNG uses an unknown row filter";
+      else if (!expand(rows, across, down, bytesPerRow, depth, colourType, palette, paletteAlpha,
+                       key, passes[i], result.bitmap))
+        result.error = "PNG palette index is out of range";
+      rows += (bytesPerRow + 1) * (size_t) down;
     }
+    // Sized and part-expanded by now; a failure's bitmap is empty, like every
+    // other.
+    if (!result.error.empty()) result.bitmap = Bitmap();
     return result;
   }
 
@@ -244,6 +256,13 @@ private:
   struct ColourKey {
     bool present = false;
     uint32_t r = 0, g = 0, b = 0;
+  };
+
+  /** Which pixels a pass has: from here, and every so many. */
+  struct Pass {
+    uint32_t x, y, dx, dy;
+    uint32_t width(uint32_t of) const { return of > x ? (of - x + dx - 1) / dx : 0; }
+    uint32_t height(uint32_t of) const { return of > y ? (of - y + dy - 1) / dy : 0; }
   };
 
   static uint32_t readBE32(const uint8_t* p) {
@@ -270,16 +289,13 @@ private:
    * file stores the difference. It has to be undone top to bottom because every
    * row depends on the reconstructed row above -- not on the stored one.
    */
-  static bool unfilter(std::vector<uint8_t>& raw, uint32_t width, uint32_t height,
-                       size_t bytesPerRow, int bytesPerPixel) {
-    (void) width;
+  static bool unfilter(uint8_t* raw, uint32_t height, size_t bytesPerRow, int bytesPerPixel) {
     if (bytesPerPixel < 1) bytesPerPixel = 1;
     for (uint32_t y = 0; y < height; ++y) {
       const size_t rowStart = (size_t) y * (bytesPerRow + 1);
       const uint8_t filter = raw[rowStart];
-      uint8_t* row = raw.data() + rowStart + 1;
-      const uint8_t* above = y > 0 ? raw.data() + (size_t) (y - 1) * (bytesPerRow + 1) + 1
-                                   : nullptr;
+      uint8_t* row = raw + rowStart + 1;
+      const uint8_t* above = y > 0 ? raw + (size_t) (y - 1) * (bytesPerRow + 1) + 1 : nullptr;
 
       for (size_t i = 0; i < bytesPerRow; ++i) {
         const int a = i >= (size_t) bytesPerPixel ? row[i - (size_t) bytesPerPixel] : 0;
@@ -314,14 +330,15 @@ private:
   }
 
   /** Rows of whatever the file holds, into premultiplied RGBA. */
-  static bool expand(const std::vector<uint8_t>& raw, uint32_t width, uint32_t height,
+  static bool expand(const uint8_t* raw, uint32_t width, uint32_t height,
                      size_t bytesPerRow, int depth, int colourType,
                      const std::vector<uint8_t>& palette,
-                     const std::vector<uint8_t>& paletteAlpha, const ColourKey& key, Bitmap& out) {
+                     const std::vector<uint8_t>& paletteAlpha, const ColourKey& key,
+                     const Pass& pass, Bitmap& out) {
     const int channels = channelsFor(colourType);
 
     for (uint32_t y = 0; y < height; ++y) {
-      const uint8_t* row = raw.data() + (size_t) y * (bytesPerRow + 1) + 1;
+      const uint8_t* row = raw + (size_t) y * (bytesPerRow + 1) + 1;
       for (uint32_t x = 0; x < width; ++x) {
         uint8_t r = 0, g = 0, b = 0, a = 255;
 
@@ -401,7 +418,8 @@ private:
         // Premultiplied on the way in, because that is what a Bitmap holds and
         // what the rasteriser composites. A decoder that stored straight alpha
         // would draw a semi-transparent logo too bright.
-        out.setPixel((int) x, (int) y, PremulColour::from(Colour(r, g, b, a)));
+        out.setPixel((int) (pass.x + x * pass.dx), (int) (pass.y + y * pass.dy),
+                     PremulColour::from(Colour(r, g, b, a)));
       }
     }
     return true;

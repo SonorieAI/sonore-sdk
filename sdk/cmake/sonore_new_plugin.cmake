@@ -3,10 +3,13 @@
 # and its self-checks from one src/plugin.cpp.
 #
 #   cmake -DNAME="My Filter" [-DTYPE=effect|instrument] [-DVENDOR="My Company"]
-#         [-DID=com.mycompany.myfilter] [-DDIR=<new folder>] [-DTARGET=MyFilter]
-#         [-DAU_SUBTYPE=Myfi] [-DAU_MANUFACTURER=Myco] [-DURL=https://...]
-#         [-DDESCRIPTION="..."] [-DSDK=<sdk folder>|installed]
+#         [-DID="com.mycompany.myfilter"] [-DDIR="<new folder>"] [-DTARGET=MyFilter]
+#         [-DAU_SUBTYPE=Myfi] [-DAU_MANUFACTURER=Myco] [-DURL="https://..."]
+#         [-DDESCRIPTION="..."] [-DSDK="<sdk folder>"|installed]
 #         -P <sdk>/cmake/sonore_new_plugin.cmake
+#
+# The quotes matter in PowerShell, which cuts a bare -DID=com.mycompany.myfilter
+# in two at its first dot.
 #
 # Only CMake is needed, which anyone building the SDK already has. Run from a
 # source checkout, the project points at that checkout (add_subdirectory); run
@@ -18,6 +21,13 @@
 cmake_minimum_required(VERSION 3.21)
 
 function(_fail what)
+  # A message may come in several strings; only the first of them was said.
+  if(ARGC GREATER 1)
+    math(EXPR last "${ARGC} - 1")
+    foreach(i RANGE 1 ${last})
+      string(APPEND what "${ARGV${i}}")
+    endforeach()
+  endif()
   message(FATAL_ERROR "sonore_new_plugin: ${what}")
 endfunction()
 
@@ -75,6 +85,17 @@ endif()
 if(NOT _target MATCHES "^[A-Za-z][A-Za-z0-9_]*$")
   _fail("-DTARGET=\"${_target}\" is not a target name (a letter, then letters, digits, _)")
 endif()
+# CMake and its generators keep some names for themselves, in either case with
+# Visual Studio, and a project whose CLAP target took one did not configure.
+set(_reserved all all_build zero_check clean test run_tests install preinstall help
+              package package_source edit_cache rebuild_cache)
+string(TOLOWER "${_target}" _targetLower)
+if(_targetLower IN_LIST _reserved)
+  if(DEFINED TARGET AND NOT "${TARGET}" STREQUAL "")
+    _fail("-DTARGET=\"${_target}\" is a name CMake keeps for itself; pass another, like ${_target}Plugin")
+  endif()
+  set(_target "${_target}Plugin")
+endif()
 set(TARGET "${_target}") # what the templates call it
 
 # The identity: reverse-DNS, unique per product, permanent once shipped.
@@ -89,7 +110,8 @@ if(NOT DEFINED ID OR ID STREQUAL "")
   set(_idDerived TRUE)
 endif()
 if(NOT ID MATCHES "^[A-Za-z0-9][A-Za-z0-9_-]*([.][A-Za-z0-9_-]+)+$")
-  _fail("-DID=\"${ID}\" is not a reverse-DNS id like com.mycompany.myplugin")
+  _fail("-DID=\"${ID}\" is not a reverse-DNS id like com.mycompany.myplugin (PowerShell cuts one at "
+        "its first dot unless it is in quotes: -DID=\"com.mycompany.myplugin\")")
 endif()
 
 # The Audio Unit's manufacturer code, from the first four letters and digits
@@ -255,6 +277,10 @@ else()
   message(STATUS "  SDK: installed (find_package)")
 endif()
 message(STATUS "Next:")
-message(STATUS "  cmake -S \"${DIR}\" -B \"${DIR}/build\"")
+if(SDK_SOURCE OR NOT DEFINED _prefix)
+  message(STATUS "  cmake -S \"${DIR}\" -B \"${DIR}/build\"")
+else()
+  message(STATUS "  cmake -S \"${DIR}\" -B \"${DIR}/build\" -DCMAKE_PREFIX_PATH=\"${_prefix}\"")
+endif()
 message(STATUS "  cmake --build \"${DIR}/build\" --config Release")
 message(STATUS "  ctest --test-dir \"${DIR}/build\" -C Release")

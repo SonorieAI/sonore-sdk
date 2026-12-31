@@ -25,10 +25,11 @@
 // processor, but it is the EDITOR's model: the editor connects it to the host
 // while it is open, and the widgets, undo and the menus go through it.
 //
-// Where the editor appears: CLAP, VST3 and AU, inside the host's window. The
-// standalone build (SonoreShowcaseApp) still shows the webview's generated
-// panel -- standalone.h keeps the webview for its device pickers -- and an LV2
-// UI is the webview too. tests/showcase_test.cpp runs all of this headless.
+// Where the editor appears: CLAP, VST3, AU and AAX, inside the host's window,
+// and the standalone build, under its audio settings bar. An LV2 interface
+// cannot reach the DSP, so it shows generic controls instead: the webview's
+// panel on Windows, the native one on Linux, and the host's own on macOS.
+// tests/showcase_test.cpp runs all of this headless.
 #define SONORE_NUM_PARAMS 6
 
 #include <sonore/dsp.h>
@@ -249,6 +250,11 @@ struct SonoreDsp {
       primed = true;
     }
 
+    // What the curve gives for silence, taken off before the filters: a typed
+    // one can rest anywhere, and the blockers let that through as a thump on
+    // the first samples after every prepare().
+    const float rest = curve.lookup(0.0f);
+
     float peak = 0.0f;
     for (size_t i = 0; i < n; ++i) {
       const float drive = driveSm.next(driveTarget);
@@ -260,7 +266,7 @@ struct SonoreDsp {
       // The curve runs at four times the rate: a sharp corner in it makes
       // harmonics far above Nyquist, and at the base rate they fold back down
       // as inharmonic hash.
-      auto shaper = [&curve, drive](float x) { return curve.lookup(x * drive); };
+      auto shaper = [&curve, drive, rest](float x) { return curve.lookup(x * drive) - rest; };
       float wetL = osL.process(dryL, shaper);
       float wetR = osR.process(dryR, shaper);
       wetL = dcL.process(toneL.process(wetL));

@@ -191,9 +191,20 @@ struct ParamInfo {
    * never automatable regardless of the flag above, because there is nothing
    * to record.
    *
-   * Not every format has this. Where it does not, the flag degrades to an
-   * ordinary parameter rather than disappearing -- the value still reaches
-   * the host, it is just not protected from being written back.
+   * The DSP says what it is, by declaring
+   *
+   *     float readout(int index) const;
+   *
+   * which is asked for every read-only parameter after each block, on the
+   * audio thread, in the parameter's own units. Hosts and the plugin's own
+   * editor then show it as it moves, nothing a host, a page or a preset sends
+   * can change it, and a session or a preset does not keep it: it is a
+   * reading, not a setting, and process() is always handed its default. In LV2
+   * it is an OUTPUT control port, that format's word for the same thing.
+   *
+   * Without readout() the flag is only the label: the parameter stays at
+   * whatever it was last given, and LV2, which has no such label, shows an
+   * ordinary control.
    */
   bool readOnly = false;
 
@@ -278,6 +289,9 @@ inline float skewForCentre(float minValue, float maxValue, float centre) {
 inline double toNormalisedValue(const ParamInfo& p, double plain) {
   const double span = (double) p.maxValue - (double) p.minValue;
   if (span <= 0.0) return 0.0;
+  // A NaN passes both clamps below, and went to the host as one. Where the
+  // default is instead, which is what toPlainValue and clampToRange make of it.
+  if (!(plain == plain)) plain = (double) p.defaultValue;
   double n = (plain - (double) p.minValue) / span;
   if (n < 0.0) n = 0.0;
   if (n > 1.0) n = 1.0;
@@ -449,10 +463,14 @@ inline GroupTable collectGroups(const ParamInfo* params, int numParams) {
  * choice and the opposite one is defensible.
  */
 struct EditorConstraints {
+  static constexpr uint32_t kDefaultMinWidth = 320, kDefaultMinHeight = 200;
   /** Inclusive, in LOGICAL pixels -- the size before any HiDPI scale, which is
-   *  what a layout is written in and what every format's size call means. */
-  uint32_t minWidth = 320;
-  uint32_t minHeight = 200;  ///< inclusive, logical pixels; raised to kEditorSizeFloor if below it
+   *  what a layout is written in and what every format's size call means.
+   *
+   *  An editor designed smaller than this DEFAULT has the size it was designed
+   *  at for its minimum. One declared here holds. */
+  uint32_t minWidth = kDefaultMinWidth;
+  uint32_t minHeight = kDefaultMinHeight; ///< inclusive, logical pixels; raised to kEditorSizeFloor if below it
   uint32_t maxWidth = 8192;  ///< inclusive, logical pixels; lowered to kEditorSizeCeiling if above it
   uint32_t maxHeight = 8192; ///< inclusive, logical pixels; lowered to kEditorSizeCeiling if above it
 
@@ -484,6 +502,19 @@ struct EditorConstraints {
 constexpr uint32_t kEditorSizeFloor = 64;
 constexpr uint32_t kEditorSizeCeiling = 8192; ///< the largest width or height, in logical pixels
 
+/** The minimum of an editor designed at `natural`, 0 where that is not known:
+ *  a default gives way to it and a declared one does not. */
+constexpr uint32_t editorMinimum(uint32_t minimum, uint32_t standard, uint32_t natural) {
+  return minimum == standard && natural >= kEditorSizeFloor && natural < minimum ? natural : minimum;
+}
+
+#if defined(_MSC_VER)
+// Given limits it knows, the optimiser warns that the ratio divided by may be 0,
+// on the far side of the test that says it is not. It warns wherever this is
+// inlined, and only a pragma around the function is heard.
+#pragma warning(push)
+#pragma warning(disable : 4723)
+#endif
 /**
  * Bring a size inside what the plugin declared. The ONE place that decides.
  *
@@ -501,6 +532,10 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
   // than obeyed.
   uint32_t minW = limits.minWidth < kEditorSizeFloor ? kEditorSizeFloor : limits.minWidth;
   uint32_t minH = limits.minHeight < kEditorSizeFloor ? kEditorSizeFloor : limits.minHeight;
+  // A strip 160 pixels high opened as one, and was 200 once its session was
+  // opened again or its host asked about a size.
+  minW = editorMinimum(minW, EditorConstraints::kDefaultMinWidth, naturalWidth);
+  minH = editorMinimum(minH, EditorConstraints::kDefaultMinHeight, naturalHeight);
   uint32_t maxW = limits.maxWidth > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxWidth;
   uint32_t maxH = limits.maxHeight > kEditorSizeCeiling ? kEditorSizeCeiling : limits.maxHeight;
   // A descriptor with its maximum below its minimum describes no size at all.
@@ -533,6 +568,9 @@ inline void applyEditorConstraints(const EditorConstraints& limits, uint32_t nat
     *height = h;
   }
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 struct Preset; // presets.h
 
@@ -549,17 +587,20 @@ struct AuxBusInfo {
 /** Identity + capabilities. `isInstrument` flips the note input and drops the
  *  audio input bus, as a generated instrument project must. */
 struct PluginDescriptor {
+  // id, name and vendor start empty, which descriptorProblem() refuses. They
+  // were Sonorie's own, and a plugin that forgot one passed every check and
+  // shipped under the ids of everybody else who had.
   /** Reverse-URI, unique per product, never empty. It is CLAP's plugin id as
    *  written, the seed VST3's class ids are derived from, the end of the LV2
    *  URI (`urn:sonorie:` + id) and the key preset files carry, so changing it
    *  after release orphans every saved session and preset. */
-  const char* id = "com.sonorie.plugin";
+  const char* id = "";
   /** The product name hosts list; never empty. With `vendor` it also names
    *  the preset folders. */
-  const char* name = "Sonorie Plugin";
+  const char* name = "";
   /** The maker's name, never empty: shown by hosts, the author of the factory
    *  presets, and the outer preset folder. */
-  const char* vendor = "Sonorie";
+  const char* vendor = "";
   /** Dotted "major.minor.patch", never empty. Hosts are given the text as is;
    *  LV2 gets minor and micro versions computed from the three numbers. */
   const char* version = "1.0.0";
@@ -637,17 +678,18 @@ struct PluginDescriptor {
    *  smoothers make the step inaudible. For a gain or a mix that is enough.
    *
    *  N > 0: where a host's automation moves a parameter inside a block, the
-   *  CLAP and VST3 wrappers split the block there and run the DSP once per
-   *  piece, each with the values set in its first N frames. A change lands
+   *  CLAP, VST3 and AUv3 wrappers split the block there and run the DSP once
+   *  per piece, each with the values set in its first N frames. A change lands
    *  up to N frames early and never late, and splits are at least N frames
    *  apart, so a host that writes a point every sample costs one process()
-   *  call per N frames at most. What it is for: a filter sweep or a gate
-   *  drawn against the grid that has to hit the beat it was drawn on, at any
-   *  buffer size, and an offline bounce that sounds the same at 64 frames as
-   *  at 4096. 16 to 64 is the usual choice.
+   *  call per N frames at most, and so does a fade in VST3, a straight line
+   *  between two points, or in AUv3, a ramp. What it is for: a filter sweep
+   *  or a gate drawn against the grid that has to hit the beat it was drawn
+   *  on, at any buffer size, and an offline bounce that sounds the same at 64
+   *  frames as at 4096. 16 to 64 is the usual choice.
    *
    *  The DSP needs nothing for it: it is handed shorter blocks, as a host may
-   *  hand it at any time. AU, LV2 and AAX deliver parameters per block and
+   *  hand it at any time. AUv2, LV2 and AAX deliver parameters per block and
    *  ignore it. After guardOutput, so a positional descriptor written before
    *  it existed still compiles, with it off. */
   int automationGranularity = 0;
@@ -718,6 +760,11 @@ inline const char* paramInfoProblem(const ParamInfo& p) {
   if (p.valueNames && p.numValueNames != p.stepCount) return "names for some steps but not all";
   for (int i = 0; p.valueNames && i < p.numValueNames; ++i)
     if (!p.valueNames[i] || !p.valueNames[i][0]) return "an empty step name";
+  // 0 to 4 for four choices: they sit at 0, 1.33, 2.67 and 4, and a DSP that
+  // rounds the value to an index reads past its fourth.
+  if (p.valueNames && p.stepCount > 1 && !stepsAreIntegers(p) && std::floor(p.minValue) == p.minValue &&
+      p.maxValue - p.minValue == (float) p.stepCount)
+    return "one named step too few for its range: N choices from 0 end at N - 1";
   return nullptr;
 }
 
@@ -761,8 +808,34 @@ inline const char* descriptorProblem(const PluginDescriptor& d, int* badParam = 
   return nullptr;
 }
 
+/** How many of the first `room` bytes of `text`, which has `size`, to keep of
+ *  it: all of it when it fits, else no more than ends on a whole UTF-8
+ *  character. Names and units are the developer's and in any language, and a
+ *  host given half a character draws rubbish or refuses the text. Bytes that
+ *  are not UTF-8 are cut where the count says. */
+inline size_t utf8Cut(const char* text, size_t size, size_t room) {
+  if (size <= room) return size;
+  // The byte at `cut` is the first one dropped. A continuation byte there
+  // means the character it belongs to began before the cut.
+  const auto inside = [text](size_t at) { return ((unsigned char) text[at] & 0xC0u) == 0x80u; };
+  size_t cut = room;
+  for (int back = 0; back < 3 && cut > 0 && inside(cut); ++back) --cut;
+  return inside(cut) ? room : cut;
+}
+
+/** `text` into a field of `capacity` bytes, the terminator among them, cut as
+ *  utf8Cut() cuts. Returns how many bytes of it went in. */
+inline size_t copyUtf8(char* out, size_t capacity, const char* text) {
+  if (!out || capacity == 0) return 0;
+  const size_t n = text ? utf8Cut(text, std::strlen(text), capacity - 1) : 0;
+  if (n) std::memcpy(out, text, n);
+  out[n] = '\0';
+  return n;
+}
+
 /** Render a value the way a host should display it ("2.30 kHz", "-6.0 dB").
- *  Writes at most `capacity` bytes including the terminator. ASCII only:
+ *  Writes at most `capacity` bytes including the terminator, and never half a
+ *  character of a name or a unit. What it adds itself is ASCII only:
  *  sellers build with stock MSVC, which mangles UTF-8 literals without /utf-8. */
 inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t capacity) {
   if (!out || capacity == 0) return;
@@ -776,16 +849,20 @@ inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t 
   // in the same DAW said "0.0 dB". A millionth of the range is far below
   // anything a control can mean, and far above that rounding.
   if (std::fabs(v) <= (p.maxValue - p.minValue) * 1e-6f) v = 0.0f;
+  // After `written` bytes of number, in what room there is.
+  const auto addUnit = [&](int written) {
+    if (written > 0 && (size_t) written < capacity) copyUtf8(out + written, capacity - (size_t) written, p.unit);
+  };
   if (p.stepCount > 0) {
     if (const char* name = paramValueName(p, stepIndexOf(p, v))) {
-      std::snprintf(out, capacity, "%s", name);
+      copyUtf8(out, capacity, name);
       return;
     }
     // Whole-number steps print as the whole number, with the unit if there is
     // one; 0, 0.5, 1 falls through and prints like any other value.
     if (stepsAreIntegers(p)) {
       const int whole = (int) std::lround((double) v);
-      if (p.unit && p.unit[0]) std::snprintf(out, capacity, "%d %s", whole, p.unit);
+      if (p.unit && p.unit[0]) addUnit(std::snprintf(out, capacity, "%d ", whole));
       else std::snprintf(out, capacity, "%d", whole);
       return;
     }
@@ -816,8 +893,11 @@ inline void formatParamValue(const ParamInfo& p, float value, char* out, size_t 
   char conversion[8];
   std::snprintf(conversion, sizeof(conversion), "%%.%df", decimals);
   numtext::format(number, sizeof(number), (double) v, conversion);
+  // What rounds to nothing has no sign: "-0.000 dB" is not a value.
+  if (number[0] == '-' && std::strspn(number + 1, "0.") == std::strlen(number + 1))
+    std::memmove(number, number + 1, std::strlen(number));
   if (p.unit && p.unit[0])
-    std::snprintf(out, capacity, "%s %s", number, p.unit);
+    addUnit(std::snprintf(out, capacity, "%s ", number));
   else
     std::snprintf(out, capacity, "%s", number);
 }

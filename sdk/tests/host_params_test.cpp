@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
   std::printf("── CLAP parameter reports, by id: %s ──\n", argv[1]);
 
   const auto found = sonore::host::describeFile(argv[1]);
-  check(found.size() == 5, "the five fixture plugins are described");
+  check(found.size() == 7, "the seven fixture plugins are described");
 
   const double smallNs = perEventNs(found, "com.sonorie.test.params.small", 250);
   const double largeNs = perEventNs(found, "com.sonorie.test.params.large", 4000);
@@ -96,6 +96,26 @@ int main(int argc, char** argv) {
                 "250 (%.1f ns vs %.1f ns, %.1fx)", largeNs, smallNs,
                 smallNs > 0.0 ? largeNs / smallNs : 0.0);
   check(smallNs > 0.0 && largeNs < 4.0 * smallNs, line);
+
+  // What a plugin reported before a state was loaded is not news after it: an
+  // application that reads the values it loaded and then the reports had the
+  // old ones.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.small") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    if (plugin) plugin->prepare(48000.0, 128, 2);
+    std::vector<float> l(128, 0.0f), r(128, 0.0f);
+    float* ch[2] = {l.data(), r.data()};
+    sonore::AudioBlock<float> io(ch, 2, 128);
+    if (plugin) plugin->process(io, nullptr);
+    std::vector<uint8_t> state;
+    std::vector<sonore::host::ParamEdit> edits;
+    const bool loaded = plugin && plugin->saveState(state) && plugin->loadState(state.data(), state.size());
+    if (plugin) plugin->drainParameterEdits(edits);
+    check(loaded && edits.empty(), "what was reported before a state is loaded is not reported after it");
+  }
 
   // A name, a module and a value's text are arrays the plugin fills, and a
   // plugin that copies a string as long as the array -- strncpy does --
@@ -177,6 +197,105 @@ int main(int argc, char** argv) {
                     "names a place past them (%zu of %zu did)", plugin->numParameters(), outside,
                     edits.size());
       check(loaded && plugin->numParameters() == 10 && outside == 0, line);
+      check(plugin->takeParameterInfoChanged() && !plugin->takeParameterInfoChanged(),
+            "...and the caller is told, once, that the list was read again");
+    }
+  }
+
+  // The list changed inside deactivate(), where CLAP has a plugin do it. What
+  // the caller had set and no block had taken goes by place too: to the same
+  // parameter in its new one, and not at all for one that is gone.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.sheds") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->numParameters() == 250 && plugin->prepare(48000.0, 64, 2);
+    if (ready) {
+      plugin->setParameterValue(3, 0.5);
+      plugin->setParameterValue(200, 0.5);
+      plugin->release();
+    }
+    std::snprintf(line, sizeof(line), "a list changed inside deactivate() is read again (%d parameters)",
+                  ready ? plugin->numParameters() : -1);
+    check(ready && plugin->numParameters() == 10 && plugin->parameter(6).name == "Param 3", line);
+    check(ready && !plugin->takeRestartRequest(), "...and what it says of its latency there asks for no restart");
+    if (ready && plugin->prepare(48000.0, 64, 2)) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->process(io, nullptr);
+      int others = 0;
+      for (int i = 0; i < plugin->numParameters(); ++i) others += i != 6 && plugin->parameterValue(i) != 0.0;
+      std::snprintf(line, sizeof(line), "...and what was set before it reaches the same parameter in its "
+                    "new place (%.2f, %d others moved)", plugin->parameterValue(6), others);
+      check(plugin->parameterValue(6) == 0.5 && others == 0, line);
+    }
+  }
+
+  // The plugin moves a value of its own and has them all read again, in the same
+  // moment as the caller sets another. The plugin has not heard that one yet, and
+  // the value from before it was handed out as an edit: the caller's knob went
+  // back, and nothing ever put it right.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.sheds") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->prepare(48000.0, 64, 2);
+    std::vector<sonore::host::ParamEdit> edits;
+    if (ready) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->setParameterValue(0, 0.25);
+      plugin->setParameterValue(2, 1.0); // its button
+      plugin->process(io, nullptr);
+      plugin->setParameterValue(0, 0.6);
+      plugin->drainParameterEdits(edits);
+      plugin->process(io, nullptr);
+      plugin->drainParameterEdits(edits);
+    }
+    double own = -1.0;
+    int stale = 0;
+    for (const auto& e : edits) {
+      if (e.index == 1) own = e.value;
+      if (e.index == 0 && e.value != 0.6) ++stale;
+    }
+    std::snprintf(line, sizeof(line), "values read again at the plugin's word have its own (%.2f), and not the "
+                  "old one of a parameter just set (%d did)", own, stale);
+    check(ready && own == 0.9 && stale == 0 && plugin->parameterValue(0) == 0.6, line);
+  }
+
+  // New names for the same parameters, while the plugin runs: rescan(INFO).
+  // Only VALUES and ALL were heard, and the list kept the names it loaded with.
+  {
+    const sonore::host::PluginDescription* d = nullptr;
+    for (const auto& candidate : found)
+      if (candidate.id == "com.sonorie.test.params.renames") d = &candidate;
+    auto plugin = d ? sonore::host::loadPlugin(*d) : nullptr;
+    const bool ready = plugin && plugin->prepare(48000.0, 64, 2) && !plugin->takeParameterInfoChanged();
+    check(ready && plugin->numParameters() == 3 && plugin->parameter(0).name == "Param 0",
+          "the plugin that renames its parameters loads, with nothing new to say");
+    const auto flagged = [&plugin] {
+      const auto &a = plugin->parameter(0), &b = plugin->parameter(1), &c = plugin->parameter(2);
+      return a.automatable && !a.hidden && !b.automatable && !b.hidden && !b.readOnly && c.automatable && c.hidden;
+    };
+    check(ready && flagged(), "...one of them not to be automated, one not to be shown");
+    if (ready) {
+      std::vector<float> l(64, 0.0f), r(64, 0.0f);
+      float* ch[2] = {l.data(), r.data()};
+      sonore::AudioBlock<float> io(ch, 2, 64);
+      plugin->process(io, nullptr);
+      const bool told = plugin->takeParameterInfoChanged();
+      const bool again = plugin->takeParameterInfoChanged();
+      std::snprintf(line, sizeof(line), "renamed while it runs, they have their new names and group "
+                    "(\"%s\" in \"%s\"), and the caller is told once",
+                    plugin->parameter(2).name.c_str(), plugin->parameter(2).module.c_str());
+      check(told && !again && plugin->numParameters() == 3 && plugin->parameter(2).name == "Cutoff 2" &&
+                plugin->parameter(2).module == "Filter", line);
+      check(!plugin->parameter(2).hidden && !plugin->parameter(1).automatable, "...the hidden one is to be shown now");
+      check(!plugin->takeRestartRequest(), "...with no restart asked for: it applies at once");
     }
   }
 

@@ -40,11 +40,14 @@
 // of itself, directly or through others, fails to evaluate with the chain
 // named. Two components each positioned against the other is subtler: each
 // move notifies the other, and the pair would chase each other forever. A
-// positioner re-entered while it is still applying -- which is exactly that
-// chase -- checks whether its answer has CHANGED: if not, the layout has
-// converged and nothing is wrong (A's x from B and B's y from A is a valid
-// layout); if so, it stops, and every positioner in the loop reports
-// hasCycle().
+// positioner re-entered while it is still applying checks whether its answer
+// has CHANGED: if not, nothing is wrong and nothing is left to do. If so, it
+// may still be a valid layout -- A's x from B and B's y from A, where one
+// resize of the parent moves both edges of B at once -- so it applies again
+// once the move it is in has returned. Only when that does not settle, in
+// eight rounds for one component or 256 over all of them, does it stop:
+// every positioner in the loop reports hasCycle() and stays where it is until
+// something else sets it off.
 //
 // ── The evaluator ───────────────────────────────────────────────────────────
 //
@@ -65,6 +68,7 @@
 #include <string>
 #include <vector>
 
+#include "../number_text.h"
 #include "component.h"
 #include "path.h"
 
@@ -136,7 +140,15 @@ public:
     return why.empty() ? v : 0.0;
   }
 
-  std::string toString() const { return print(root_); }
+  /** Text that parses back to the same tree: parentheses only where it needs
+   *  them -- one round every operation spent three of the parser's levels
+   *  each, and a sum of 22 terms was refused when it was read back -- and the
+   *  spaces left out where they would make it too long to read. */
+  std::string toString() const {
+    std::string out = print(root_, " ").text;
+    if (out.size() > kMaxLength) out = print(root_, "").text;
+    return out;
+  }
 
 private:
   struct Node {
@@ -396,29 +408,52 @@ private:
 
   static std::string printNumber(double v) {
     char text[64];
-    std::snprintf(text, sizeof(text), "%.10g", v);
     // %g in a host's locale may write a comma; the grammar wants a point.
-    for (char* p = text; *p; ++p)
-      if (*p == ',') *p = '.';
+    numtext::format(text, sizeof(text), v, "%.10g");
     return text;
   }
 
-  static std::string print(const Node& n) {
+  /** A node as text, and how tightly it binds: 1 for + and -, 2 for * and /,
+   *  3 for a sign, 4 for what needs no parentheses anywhere. */
+  struct Printed {
+    std::string text;
+    int precedence;
+  };
+
+  static Printed print(const Node& n, const char* space) {
+    const auto inside = [&](const Node& kid, int least) {
+      Printed p = print(kid, space);
+      return p.precedence < least ? "(" + p.text + ")" : std::move(p.text);
+    };
+    // Read from the left, so the right side keeps its parentheses at equal
+    // precedence: "a - (b - c)" is not "a - b - c".
+    const auto binary = [&](const char* op, int precedence) {
+      std::string out = inside(n.kids[0], precedence);
+      out.append(space).append(op).append(space).append(inside(n.kids[1], precedence + 1));
+      return Printed{std::move(out), precedence};
+    };
     switch (n.kind) {
-      case Node::Number: return printNumber(n.value);
-      case Node::Symbol: return n.object.empty() ? n.member : n.object + "." + n.member;
-      case Node::Negate: return "-(" + print(n.kids[0]) + ")";
-      case Node::Add: return "(" + print(n.kids[0]) + " + " + print(n.kids[1]) + ")";
-      case Node::Subtract: return "(" + print(n.kids[0]) + " - " + print(n.kids[1]) + ")";
-      case Node::Multiply: return "(" + print(n.kids[0]) + " * " + print(n.kids[1]) + ")";
-      case Node::Divide: return "(" + print(n.kids[0]) + " / " + print(n.kids[1]) + ")";
+      case Node::Number: {
+        std::string text = printNumber(n.value);
+        const int precedence = text[0] == '-' ? 3 : 4;
+        return {std::move(text), precedence};
+      }
+      case Node::Symbol: return {n.object.empty() ? n.member : n.object + "." + n.member, 4};
+      case Node::Negate: return {"-" + inside(n.kids[0], 3), 3};
+      case Node::Add: return binary("+", 1);
+      case Node::Subtract: return binary("-", 1);
+      case Node::Multiply: return binary("*", 2);
+      case Node::Divide: return binary("/", 2);
       case Node::Call: {
         std::string out = n.member + "(";
-        for (size_t i = 0; i < n.kids.size(); ++i) out += (i ? ", " : "") + print(n.kids[i]);
-        return out + ")";
+        for (size_t i = 0; i < n.kids.size(); ++i) {
+          if (i) out.append(",").append(space);
+          out += print(n.kids[i], space).text;
+        }
+        return {out + ")", 4};
       }
     }
-    return {};
+    return {std::string(), 4};
   }
 
   Node root_;
@@ -511,8 +546,15 @@ public:
 private:
   friend class MarkerList;
   /** With a chain of markers already being evaluated, for cycle detection. */
-  double resolveWithin(const RelativeScope& scope, std::vector<std::string>& evaluating,
-                       std::string* error) const;
+  struct Chain {
+    std::vector<std::string> evaluating;
+    /** Markers already worked out for this answer. Without them a marker
+     *  used twice is evaluated twice, and a row of markers that each use the
+     *  one before twice -- b = a + a, c = b + b -- doubles at every step:
+     *  forty of them never finished. */
+    std::vector<std::pair<std::string, double>> known;
+  };
+  double resolveWithin(const RelativeScope& scope, Chain& chain, std::string* error) const;
 
   // error_ FIRST: the parsing constructor writes it from expr_'s
   // initialiser, and a member is constructed in declaration order -- the
@@ -567,7 +609,8 @@ public:
   /** Tells every listener markerListBeingDeleted. */
   ~MarkerList() {
     const std::vector<Listener*> told = listeners_;
-    for (Listener* l : told) l->markerListBeingDeleted(this);
+    for (Listener* l : told) // one may have taken another with it
+      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end()) l->markerListBeingDeleted(this);
   }
 
   /** How many markers there are. */
@@ -625,23 +668,27 @@ public:
 private:
   void changed() {
     const std::vector<Listener*> told = listeners_;
-    for (Listener* l : told)
-      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end())
-        l->markersChanged(this);
+    const std::weak_ptr<char> life = alive_;
+    for (Listener* l : told) {
+      if (std::find(listeners_.begin(), listeners_.end(), l) != listeners_.end()) l->markersChanged(this);
+      if (life.expired()) return; // the list with it
+    }
   }
+
+  std::shared_ptr<char> alive_ = std::make_shared<char>('\0');
 
   std::vector<Marker> markers_;
   std::vector<Listener*> listeners_;
 };
 
 inline double RelativeCoordinate::resolve(const RelativeScope& scope, std::string* error) const {
-  std::vector<std::string> evaluating;
-  return resolveWithin(scope, evaluating, error);
+  Chain chain;
+  return resolveWithin(scope, chain, error);
 }
 
 inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
-                                                std::vector<std::string>& evaluating,
-                                                std::string* error) const {
+                                                Chain& links, std::string* error) const {
+  std::vector<std::string>& evaluating = links.evaluating;
   if (!error_.empty()) {
     if (error) *error = error_;
     return 0.0;
@@ -668,6 +715,11 @@ inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
         if (!list) continue;
         const MarkerList::Marker* m = list->getMarker(member);
         if (!m) continue;
+        for (const auto& k : links.known)
+          if (k.first == member) {
+            *value = k.second;
+            return true;
+          }
         if (std::find(evaluating.begin(), evaluating.end(), member) != evaluating.end()) {
           std::string chain;
           for (const std::string& n : evaluating) chain += n + " -> ";
@@ -679,8 +731,9 @@ inline double RelativeCoordinate::resolveWithin(const RelativeScope& scope,
           return false;
         }
         evaluating.push_back(member);
-        *value = m->position.resolveWithin(scope, evaluating, why);
+        *value = m->position.resolveWithin(scope, links, why);
         evaluating.pop_back();
+        if (why->empty()) links.known.push_back({member, *value});
         return why->empty();
       }
       *why = "unknown marker '" + member + "'";
@@ -834,8 +887,8 @@ public:
 
   /**
    * Keep `component` where this rectangle says, from now on: evaluated now,
-   * and again whenever the parent, a sibling it names, or a marker in
-   * `markers` changes. Replaces any positioner the component had. The
+   * and again whenever the parent, a sibling it or one of its markers names,
+   * or a marker in `markers` changes. Replaces any positioner the component had. The
    * positioner is owned by the SDK and goes when the component does.
    */
   RelativeCoordinatePositionerBase& applyToComponent(Component& component,
@@ -1012,6 +1065,9 @@ public:
   /** Stops listening to its marker lists. Run by removeFrom, by a later
    *  applyToComponent on the same component, or when the component goes. */
   ~RelativeCoordinatePositionerBase() override {
+    // Its component's resized() may remove or replace it, inside its apply().
+    for (Turn& t : positioning())
+      if (t.who == this) t.who = nullptr;
     for (const MarkerList* m : markers_)
       if (m) const_cast<MarkerList*>(m)->removeListener(this);
   }
@@ -1022,37 +1078,57 @@ public:
   /** Evaluate and move the component, with the cycle check described at the
    *  top of this file. */
   void apply() {
-    std::vector<RelativeCoordinatePositionerBase*>& stack = positioning();
-    auto self = std::find(stack.begin(), stack.end(), this);
+    std::vector<Turn>& stack = positioning();
+    auto self = std::find_if(stack.begin(), stack.end(), [this](const Turn& t) { return t.who == this; });
     if (self != stack.end()) {
       std::string why;
       const Rect again = computeBounds(&why);
       const Rect now = component_->bounds();
       if (why.empty() && again.x == now.x && again.y == now.y && again.w == now.w && again.h == now.h)
         return; // converged: re-entered with nothing left to change
+      if (self->rounds < kMaxRounds && roundsLeft() > 0) {
+        self->again = true; // the apply() below goes round once more
+        return;
+      }
       for (auto it = self; it != stack.end(); ++it) {
-        (*it)->cycle_ = true;
-        (*it)->error_ = "circular dependency between positioned components";
+        if (!it->who) continue;
+        it->who->cycle_ = true;
+        it->who->cyclePass_ = pass();
+        it->who->error_ = "circular dependency between positioned components";
       }
       return;
     }
+    if (stack.empty()) {
+      ++pass();
+      roundsLeft() = kMaxRoundsInAll;
+    } else if (cyclePass_ == pass()) {
+      return; // in a loop that did not settle: going on would only chase it
+    }
     cycle_ = false;
     error_.clear();
-    std::string why;
-    const Rect bounds = computeBounds(&why);
-    if (!why.empty()) {
-      error_ = why;
+    const size_t at = stack.size();
+    stack.push_back(Turn{this});
+    for (;;) {
+      std::string why;
+      const Rect bounds = computeBounds(&why);
+      // Listening to what it depends on BEFORE moving: the move may set off
+      // the very positioner that depends back on this one, and if this one is
+      // not yet listening the loop goes round once, unseen, and stops with
+      // the two components disagreeing about where they are.
       updateDependencies();
-      return;
+      if (!why.empty()) {
+        error_ = why;
+        break;
+      }
+      stack[at].again = false;
+      component_->setBounds(bounds);
+      // `this` is gone if the move removed or replaced this positioner, so
+      // the stack is asked first.
+      if (!stack[at].who || !stack[at].again) break;
+      ++stack[at].rounds;
+      --roundsLeft();
     }
-    // Listening to what it depends on BEFORE moving: the move may set off
-    // the very positioner that depends back on this one, and if this one is
-    // not yet listening the loop goes round once, unseen, and stops with
-    // the two components disagreeing about where they are.
-    updateDependencies();
-    stack.push_back(this);
-    component_->setBounds(bounds);
-    stack.erase(std::remove(stack.begin(), stack.end(), this), stack.end());
+    stack.resize(at);
   }
 
   /** Whether the last apply stopped because positioned components kept moving
@@ -1112,9 +1188,29 @@ protected:
   }
 
 private:
-  static std::vector<RelativeCoordinatePositionerBase*>& positioning() {
-    static std::vector<RelativeCoordinatePositionerBase*> stack;
+  /** One apply() in progress. Kept here and not in the positioner, which may
+   *  be destroyed by the move it makes. */
+  struct Turn {
+    RelativeCoordinatePositionerBase* who = nullptr;
+    int rounds = 0;
+    bool again = false; // its answer changed while it was moving
+    explicit Turn(RelativeCoordinatePositionerBase* p = nullptr) : who(p) {}
+  };
+  static constexpr int kMaxRounds = 8;        // for one positioner
+  static constexpr int kMaxRoundsInAll = 256; // rounds nest, so also for the whole pass
+
+  static std::vector<Turn>& positioning() {
+    static std::vector<Turn> stack;
     return stack;
+  }
+  static int& roundsLeft() {
+    static int left = 0;
+    return left;
+  }
+  /** Counts the outermost apply()s: what one moves in turn is the same pass. */
+  static unsigned long long& pass() {
+    static unsigned long long n = 0;
+    return n;
   }
 
   void updateDependencies() {
@@ -1122,8 +1218,24 @@ private:
     std::vector<Component*> wanted;
     Component* parent = component_->parent();
     if (parent) wanted.push_back(parent);
-    for (const auto& sym : usedSymbols()) {
-      if (sym.first.empty() || sym.first == "parent" || sym.first == "this" || !parent) continue;
+    std::vector<std::pair<std::string, std::string>> names = usedSymbols();
+    std::vector<std::string> followed; // markers, each once: they may loop
+    for (size_t i = 0; i < names.size(); ++i) {
+      const std::pair<std::string, std::string> sym = names[i]; // a copy: `names` grows
+      if (sym.first.empty()) {
+        // A marker: what its own expression names moves this component too.
+        if (std::find(followed.begin(), followed.end(), sym.second) != followed.end()) continue;
+        followed.push_back(sym.second);
+        for (const MarkerList* list : markers_) {
+          const MarkerList::Marker* marker = list ? list->getMarker(sym.second) : nullptr;
+          if (!marker) continue;
+          const auto more = marker->position.symbols();
+          names.insert(names.end(), more.begin(), more.end());
+          break; // the first list that has it, as resolving takes it
+        }
+        continue;
+      }
+      if (sym.first == "parent" || sym.first == "this" || !parent) continue;
       if (Component* other = parent->findChildWithID(sym.first))
         if (std::find(wanted.begin(), wanted.end(), other) == wanted.end()) wanted.push_back(other);
     }
@@ -1165,6 +1277,7 @@ private:
   std::vector<const MarkerList*> markers_;
   std::string error_;
   bool cycle_ = false;
+  unsigned long long cyclePass_ = 0; // the pass cycle_ was set in
   int applies_ = 0;
 
   friend class RelativeRectangle;

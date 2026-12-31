@@ -143,6 +143,74 @@ int main(int argc, char** argv) {
   std::snprintf(line, sizeof(line), "an impulse only ever changed at a block boundary, never "
                 "under a running block (%ld jumps inside one)", midBlockJumps.load());
   check(midBlockJumps.load() == 0, line);
+
+  // ── Two rooms adopted between two loads ──
+  // As when the audio thread takes one while the main thread is making the
+  // next. There was a slot for one, and the other was never freed.
+  {
+    std::unique_ptr<SonoreDsp> dsp(new SonoreDsp());
+    dsp->prepare(spec);
+    std::vector<float> l(256, 0.0f), r(256, 0.0f);
+    float* ch[2] = {l.data(), r.data()};
+    for (int i = 0; i < 2; ++i) {
+      dsp->pending.store(new SonoreDsp::Room());
+      sonore::AudioBlock<float> block(ch, 2, 256);
+      dsp->process(block, params);
+    }
+    int waiting = 0;
+    for (SonoreDsp::Room* old = dsp->retired.load(); old; old = old->next) ++waiting;
+    check(waiting == 2, "two rooms retired before the main thread comes by are both there to free");
+  }
+
+  // ── A file this machine does not have ──
+  // The room plays, and the session keeps the file's name: it was saved as
+  // the room, and a session opened once where the file is not had lost it.
+  {
+    std::unique_ptr<SonoreDsp> away(new SonoreDsp());
+    away->prepare(spec);
+    sonore::StateBag bag, out, again;
+    bag.setString("impulsePath", "/not/here/hall.wav");
+    away->loadState(bag);
+    away->saveState(out);
+    check(out.getBool("impulseMissing", false) && out.isFile(0),
+          "a session whose impulse is missing says so, and marks it as a file for the host");
+    check(away->pending.load() == nullptr, "...and the room that plays already is left ringing");
+    {
+      // From another user's machine, and the file is in this one's home.
+#if defined(_WIN32)
+      const auto setHome = [](const std::string& to) { _putenv_s("USERPROFILE", to.c_str()); };
+#else
+      const auto setHome = [](const std::string& to) { setenv("HOME", to.c_str(), 1); };
+#endif
+      const std::string before = sonore::homeDirectory();
+      const std::string here = sonore::joinPath(dir, "sonore-reverb-stress-moved.wav");
+      const std::vector<float> ir(480, 0.1f);
+      check(sonore::writeWav(here.c_str(), ir.data(), ir.size(), 1, 48000), "an impulse is written");
+      setHome(dir);
+      std::unique_ptr<SonoreDsp> moved(new SonoreDsp());
+      moved->prepare(spec);
+      sonore::StateBag theirs, now;
+      theirs.setString("impulsePath", "/Users/ann/Rooms/sonore-reverb-stress-moved.wav");
+      moved->loadState(theirs);
+      moved->saveState(now);
+      const bool published = moved->pending.load() != nullptr;
+      setHome(before);
+      check(now.getString("impulsePath") == here && published && !now.getBool("impulseMissing", false),
+            "an impulse from another machine is found in this one's home");
+      std::remove(here.c_str());
+    }
+    check(out.getString("impulsePath") == "/not/here/hall.wav",
+          "a session whose file is missing still says which it was");
+    sonore::ProcessSpec other = spec;
+    other.sampleRate = 44100.0;
+    away->prepare(other);
+    away->saveState(again);
+    check(again.getString("impulsePath") == "/not/here/hall.wav", "...at another sample rate as well");
+    sonore::StateBag room, cleared;
+    away->loadState(room); // a session of the room itself
+    away->saveState(cleared);
+    check(cleared.getString("impulsePath").empty(), "...and a session of the room is the room");
+  }
   if (failures == 0) std::printf("SONORE REVERB HANDOVER TEST PASSED\n");
   return failures == 0 ? 0 : 1;
 }

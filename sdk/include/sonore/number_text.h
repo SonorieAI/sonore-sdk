@@ -12,22 +12,41 @@
 // which rounds correctly, then turn the locale's decimal point into '.'; and
 // parse by turning '.' into the locale's decimal point first. The library
 // does the arithmetic -- exactly, which a hand-written digit loop does not --
-// and only the one character that varies is translated.
+// and only the point is translated. It is a string and not a byte: in Pashto
+// (ps_AF) it is U+066B, two bytes of UTF-8.
 #pragma once
 
 #include <clocale>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 
 namespace sonore {
 namespace numtext {
 
-/** The decimal point the C library is using right now. */
-inline char localeDecimalPoint() {
+/** The decimal point the C library is using right now, all of it. Good until
+ *  the locale changes. */
+inline const char* localeDecimalPointText() {
   const std::lconv* lc = std::localeconv();
-  return (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
+  return (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point : ".";
+}
+
+/** Its first byte, which is all of it in nearly every locale. */
+inline char localeDecimalPoint() { return localeDecimalPointText()[0]; }
+
+/** Turn the locale's decimal point in what the C library just printed into
+ *  '.', in place. */
+inline void useFullStop(char* text) {
+  const char* const point = localeDecimalPointText();
+  const size_t length = std::strlen(point);
+  if (length == 1 && point[0] == '.') return;
+  for (char* p = std::strstr(text, point); p; p = std::strstr(p + 1, point)) {
+    *p = '.';
+    if (length > 1) std::memmove(p + 1, p + length, std::strlen(p + length) + 1);
+  }
 }
 
 /** Format with `format` (a single floating conversion, "%.17g" by default --
@@ -35,10 +54,7 @@ inline char localeDecimalPoint() {
 inline void format(char* out, size_t capacity, double value, const char* format = "%.17g") {
   if (!out || capacity == 0) return;
   std::snprintf(out, capacity, format, value);
-  const char point = localeDecimalPoint();
-  if (point == '.') return;
-  for (char* p = out; *p; ++p)
-    if (*p == point) *p = '.';
+  useFullStop(out);
 }
 
 /** Parse a number written with '.' from the start of `text` (at most
@@ -58,25 +74,57 @@ inline size_t parse(const char* text, size_t length, double* out) {
       break;
   }
   if (n == 0) return 0;
-  const char point = localeDecimalPoint();
+  const char* const point = localeDecimalPointText();
+  const size_t more = std::strlen(point) - 1; // what each '.' grows by
+  size_t need = n;
+  if (more > 0)
+    for (size_t i = 0; i < n; ++i)
+      if (text[i] == '.') need += more;
   char stackBuf[64];  // not `small`: rpcndr.h, via windows.h, makes that a macro for `char`
   std::string large;
   char* buffer = stackBuf;
-  if (n >= sizeof(stackBuf)) {
-    large.assign(text, n);
+  if (need >= sizeof(stackBuf)) {
+    large.resize(need);
     buffer = &large[0];
-  } else {
-    for (size_t i = 0; i < n; ++i) stackBuf[i] = text[i];
-    stackBuf[n] = '\0';
   }
-  if (point != '.')
-    for (size_t i = 0; i < n; ++i)
-      if (buffer[i] == '.') buffer[i] = point;
+  char* to = buffer;
+  for (size_t i = 0; i < n; ++i) {
+    if (text[i] != '.') *to++ = text[i];
+    else
+      for (const char* p = point; *p; ++p) *to++ = *p;
+  }
+  *to = '\0';
   char* end = nullptr;
   const double value = std::strtod(buffer, &end);
   if (end == buffer) return 0;
   *out = value;
-  return (size_t) (end - buffer);
+  // Counted in the caller's text, where the point is one character.
+  size_t used = (size_t) (end - buffer);
+  if (more > 0)
+    for (size_t i = 0; i < used; ++i)
+      if (text[i] == '.') used -= more;
+  return used;
+}
+
+/** Whether all of `text` is what printf writes for a value that is not a
+ *  number -- "inf", "-inf", "nan", in any case, "nan(ind)" on Windows -- and
+ *  which. Apart from parse(), because JSON, SVG and a typed parameter value
+ *  have no such numbers and refuse them. */
+inline bool parseNotFinite(const std::string& text, double* out) {
+  std::string word = text;
+  for (char& c : word)
+    if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+  const bool negative = !word.empty() && word[0] == '-';
+  if (negative || (!word.empty() && word[0] == '+')) word.erase(0, 1);
+  if (word == "inf" || word == "infinity") {
+    *out = negative ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+    return true;
+  }
+  if (word == "nan" || (word.compare(0, 4, "nan(") == 0 && word.back() == ')')) {
+    *out = std::numeric_limits<double>::quiet_NaN();
+    return true;
+  }
+  return false;
 }
 
 /** The number `text` starts with, as parse() reads it, or `fallback` when it

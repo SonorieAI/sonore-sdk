@@ -222,7 +222,7 @@ inline std::vector<DriverInfo> listDrivers() {
     if (RegOpenKeyExW(root, name, 0, KEY_READ | KEY_WOW64_64KEY, &entry) != ERROR_SUCCESS)
       continue;
     char clsid[64] = {0};
-    DWORD size = (DWORD) sizeof(clsid), type = 0;
+    DWORD size = (DWORD) sizeof(clsid) - 1, type = 0; // the registry promises no NUL
     const bool haveClsid =
         RegQueryValueExA(entry, "CLSID", nullptr, &type, (LPBYTE) clsid, &size) == ERROR_SUCCESS &&
         type == REG_SZ && clsid[0];
@@ -268,7 +268,8 @@ public:
   /** The rate the driver runs at, in Hz, as open() read it back; 48000
    *  before open(). */
   double sampleRate() const { return sampleRate_; }
-  /** Always 2: the driver's first two outputs (and inputs, when asked for). */
+  /** Always 2: the driver's first two outputs, and its first two inputs when
+   *  asked for, or its only one on both sides. */
   uint32_t channels() const { return 2; }
   /** Frames per callback: the driver's preferred buffer size; 0 before
    *  open(). */
@@ -327,36 +328,12 @@ public:
     resetRequested_.store(false, std::memory_order_relaxed);
     render_ = std::move(render);
     wantInput_ = withInput;
+    haveInput_ = false; // until this driver has said so
+    inputChannels_ = 0;
 
-    const auto drivers = listDrivers();
-    const DriverInfo* chosen = nullptr;
-    for (const auto& d : drivers)
-      if (d.name == wanted) chosen = &d;
-    if (!chosen) {
-      error_ = "no ASIO driver called \"" + wanted + "\" is installed";
-      return false;
-    }
-
-    // Balanced only when it succeeded. A thread already in the other
-    // apartment model answers RPC_E_CHANGED_MODE, and uninitialising after
-    // that took away an initialisation that belonged to whoever made the
-    // thread -- the host's, or the webview's.
-    comInitialised_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-
-    CLSID clsid{};
-    wchar_t wide[64] = {};
-    MultiByteToWideChar(CP_ACP, 0, chosen->clsid.c_str(), -1, wide, 64);
-    if (CLSIDFromString(wide, &clsid) != NOERROR) {
-      error_ = "the driver's registry entry has an unreadable CLSID";
-      return false;
-    }
-    // The IID is the CLSID. ASIO is not real COM and answers QueryInterface
-    // for nothing else.
-    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
-                                (void**) &driver_)) ||
-        !driver_) {
-      error_ = "the driver would not load; its hardware may not be connected";
-      return false;
+    if (!(standIn_ ? (driver_ = standIn_(wanted)) != nullptr : load(wanted))) {
+      if (error_.empty()) error_ = "the driver would not load; its hardware may not be connected";
+      return fail();
     }
 
     // init() takes a window handle on drivers that put up a dialog. The
@@ -378,8 +355,12 @@ public:
     // Input is asked for and not demanded. An interface with no inputs is a
     // perfectly good output device, and refusing to open it because a caller
     // said `withInput` would take away the thing that does work.
-    haveInput_ = wantInput_ && inputs >= 2;
-    inputChannels_ = haveInput_ ? 2 : 0;
+    //
+    // ONE input is an input: a guitar interface has one socket. It was taken
+    // for none, and the effect played silence through the very hardware it was
+    // bought for. It goes to both sides, as a mono microphone does elsewhere.
+    haveInput_ = wantInput_ && inputs >= 1;
+    inputChannels_ = haveInput_ ? (inputs >= 2 ? 2u : 1u) : 0u;
 
     long minSize = 0, maxSize = 0, preferred = 0, granularity = 0;
     if (driver_->getBufferSize(&minSize, &maxSize, &preferred, &granularity) != kAsioOk ||
@@ -487,7 +468,6 @@ public:
     if (driver_->createBuffers(buffers_, (long) (inputChannels_ + 2), bufferFrames_,
                                &callbacks_) != kAsioOk) {
       error_ = "the driver would not give us buffers";
-      instance_ = nullptr;
       return fail();
     }
     buffersMade_ = true;
@@ -561,14 +541,47 @@ public:
   }
 
 private:
-  friend struct AsioOutputTest; // sdk_tests drives the callbacks with a fake driver
+  friend struct AsioOutputTest; // sdk_tests and asio_app_test play the driver
 
+  /** Everything given back, error_ kept. A driver that would not start was
+   *  released with its buffers still made and this object still the one its
+   *  callbacks reach, so no other AsioOutput could open until this one was
+   *  stopped. */
   bool fail() {
-    if (driver_) {
-      driver_->Release();
-      driver_ = nullptr;
-    }
+    stop();
     return false;
+  }
+
+  /** The installed driver called `wanted`, into driver_. False, and why in
+   *  error_, when there is none or it will not load. */
+  bool load(const std::string& wanted) {
+    const auto drivers = listDrivers();
+    const DriverInfo* chosen = nullptr;
+    for (const auto& d : drivers)
+      if (d.name == wanted) chosen = &d;
+    if (!chosen) {
+      error_ = "no ASIO driver called \"" + wanted + "\" is installed";
+      return false;
+    }
+
+    // Balanced only when it succeeded. A thread already in the other
+    // apartment model answers RPC_E_CHANGED_MODE, and uninitialising after
+    // that took away an initialisation that belonged to whoever made the
+    // thread -- the host's, or the webview's.
+    comInitialised_ = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+
+    CLSID clsid{};
+    wchar_t wide[64] = {};
+    MultiByteToWideChar(CP_ACP, 0, chosen->clsid.c_str(), -1, wide, 64);
+    if (CLSIDFromString(wide, &clsid) != NOERROR) {
+      error_ = "the driver's registry entry has an unreadable CLSID";
+      return false;
+    }
+    // The IID is the CLSID. ASIO is not real COM and answers QueryInterface
+    // for nothing else.
+    return SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, clsid,
+                                      (void**) &driver_)) &&
+           driver_ != nullptr;
   }
 
   /** [audio-thread] The driver wants the next block. */
@@ -578,6 +591,8 @@ private:
     const uint32_t frames = (uint32_t) self->bufferFrames_;
     for (uint32_t ch = 0; ch < self->inputChannels_; ++ch)
       self->readChannel(self->buffers_[ch].buffers[index], (int) ch, frames);
+    if (self->inputChannels_ == 1) // the one there is, on both sides
+      for (uint32_t i = 0; i < frames; ++i) self->inputScratch_[2 * i + 1] = self->inputScratch_[2 * i];
     self->render_(self->haveInput_ ? self->inputScratch_.data() : nullptr, self->scratch_.data(),
                   frames, 2);
     for (int ch = 0; ch < 2; ++ch)
@@ -617,9 +632,11 @@ private:
 
   /** The rate moved under us -- someone changed it in the driver's own panel.
    *  The DSP was prepared at the old one, so this is a reset like any other:
-   *  recording the number alone left every filter in the wrong place. */
+   *  recording the number alone left every filter in the wrong place. The
+   *  rate it already runs at is no change, though a driver may say it as it
+   *  starts: rebuilt for that, it starts, and says it again. */
   static void onSampleRateChanged(AsioSampleRate rate) {
-    if (!instance_ || !(rate > 0.0)) return;
+    if (!instance_ || !(rate > 0.0) || rate == instance_->sampleRate_) return;
     instance_->sampleRate_ = rate;
     instance_->resetRequested_.store(true, std::memory_order_release);
   }
@@ -654,6 +671,8 @@ private:
    *  from a bare function. One driver at a time is the price, and it is a
    *  price the API sets rather than this class. */
   static inline AsioOutput* instance_ = nullptr;
+  /** A test's driver, by name, in place of the installed ones; null outside one. */
+  static inline IAsio* (*standIn_)(const std::string& wanted) = nullptr;
 };
 
 } // namespace asio

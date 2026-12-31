@@ -2,7 +2,8 @@
 
 The Sonore SDK is Apache-2.0 (see `LICENSE`). Its own code (everything under
 `sdk/include/sonore`, `sdk/examples` and `sdk/tests`) is original work, but
-for the text shaping below that follows HarfBuzz.
+for the text shaping below that follows HarfBuzz, and the Unicode and
+Microsoft data below that its text headers and tests carry.
 
 This file lists everything that is **not** ours: code vendored into the tree,
 code fetched at build time, and the format obligations that no software
@@ -29,8 +30,9 @@ types, scripts, combining classes, canonical decompositions and compositions,
 line breaking classes -- see `scripts/unicode/`), and
 `sdk/tests/data/bidi/BidiCharacterTest-15.0.0-sample.txt` and
 `sdk/tests/data/linebreak/LineBreakTest-15.0.0-sample.txt`, samples of
-Unicode's bidi and line breaking conformance files. The licence asks that its notice travel with copies of
-the data, which this paragraph and the files' own headers do.
+Unicode's bidi and line breaking conformance files. The licence asks that its
+notice travel with copies of the data or be in their documentation; it is in
+full under "Licence texts" below.
 
 HarfBuzz, © 2010–2023 Google, Inc., Behdad Esfahbod, Red Hat, Inc. and the
 others its `COPYING` names, under the "Old MIT" licence: the shapers in
@@ -45,32 +47,105 @@ notice and two paragraphs appear in all copies; they are at the head of
 Microsoft's `IndicShapingInvalidCluster.txt`,
 `IndicSyllabicCategory-Additional.txt` and
 `IndicPositionalCategory-Additional.txt`, © Microsoft Corporation, under the
-MIT licence (`scripts/unicode/ms-use/COPYING`): the sequences of a vowel
+MIT licence, in full under "Licence texts" below: the sequences of a vowel
 letter and a sign that look like another letter, and the Universal Shaping
 Engine's corrections to the UCD's categories, generated into
 `text_shaper.h` as `kInvalidClusters` and `kUseRanges`.
 
-Full licence texts live beside the code: `clap/LICENSE`, `lv2/COPYING`,
+The licence texts of the vendored code live beside it: `clap/LICENSE`, `lv2/COPYING`,
 `vst3/LICENSE.txt`, and inline at the foot of `minimp3.h` / `stb_vorbis.c`.
 An installed SDK (`cmake --install`) carries `minimp3.h` and `stb_vorbis.c`
 in `include/sonore/third_party/`, licences inline as above.
 
-The vendored `stb_vorbis.c` carries TWO local changes, each marked `SONORE
-LOCAL FIX` in the source, both in the error path a corrupt header takes:
-`vorbis_deinit` guards its comment-list loop against the list being null
-(the allocation of the list failed), and `start_decoder` zeroes the list
-after allocating it (the allocation of an ENTRY failed, and the cleanup was
-freeing the uninitialised entries after it). Everything else is upstream
-v1.22 byte for byte. Both were found by `tests/fuzz_parsers.cpp`.
+The vendored `stb_vorbis.c` carries local changes, each marked `SONORE LOCAL
+FIX` in the source. All but one are about damaged files, which read or wrote
+memory that was not theirs, asked for more of it than there is, or never gave
+it back: such a file is refused now, and what it had is freed. The other is a cast that overflowed for a codebook of dozens of
+dimensions, and gave it the wrong table on x86. What any other good file decodes
+to is untouched, and so is everything that is not marked, which is upstream
+v1.22.
 
 `minimp3` and `stb_vorbis` are compiled inside an **anonymous namespace**, so
 each translation unit gets an internal-linkage copy: a header-only SDK that
 emitted external symbols from vendored C would collide the moment a plugin was
-built from two files. For that, both files carry one more local change, marked
+built from two files. For that, both files carry a local change, marked
 `SONORE LOCAL CHANGE`: their `extern "C"` blocks are skipped when
 `SONORE_CODEC_CPP_LINKAGE` is defined, which `audiofile_codecs.h` does, because
 C language linkage made MSVC give the functions external linkage even inside
-the anonymous namespace.
+the anonymous namespace. `minimp3` has two constants under the same mark, written as
+its own `VSET` so that MSVC for ARM64 compiles them; they are the same numbers.
+
+### Licence texts
+
+For the Unicode data:
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```
+
+For Microsoft's lists:
+
+```text
+MIT License
+
+Copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE
+```
 
 ## Fetched at build time, never vendored
 
@@ -83,13 +158,13 @@ architecture. Linking is static, so a shipped `.clap` needs no DLL beside it.
 
 ## Deliberately absent: do not commit these
 
-Three SDKs this framework can *talk to* are not redistributable. The build
-system skips each of them loudly and names where to obtain it; nothing here
-will silently fail.
+Three SDKs that belong to others and are not redistributable. Only the AAX
+one is ever asked for: without it the build skips the AAX plugin, and says so.
 
-- **Steinberg ASIO SDK**: required by `sonore_enable_asio()`. Not
-  redistributable; obtain it from Steinberg under their licence.
-  `sdk/third_party/asio/` is git-ignored for this reason.
+- **Steinberg ASIO SDK**: not needed. The Windows standalone declares the
+  driver interface itself (`sonore/audio_asio.h`), so no Steinberg code is
+  compiled, linked or shipped. `sdk/third_party/asio/` is git-ignored so that
+  a copy put there is never committed.
 - **Avid AAX SDK**: Avid's, under the AAX SDK licence or the GPLv3, given to
   registered developers at developer.avid.com/aax. Never vendored here:
   `sonore_add_aax()` builds against the copy `SONORE_AAX_SDK_ROOT` names and

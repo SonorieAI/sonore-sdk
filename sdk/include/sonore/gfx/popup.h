@@ -27,6 +27,7 @@
 
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "font.h"
@@ -215,27 +216,96 @@ public:
   /** The row under the pointer, or -1. */
   int highlighted() const { return highlighted_; }
 
+  /** How tall the strip at an end is when there is more that way. */
+  static constexpr float kMoreHeight = 18.0f;
+
+  /** How much of the menu is not on the screen: nothing, for one that fits it. */
+  float overflow() const {
+    const float over = menu_.preferredHeight() - localBounds().h;
+    return over > 0.0f ? over : 0.0f;
+  }
+  /** How far down it is scrolled, from 0 to overflow(). */
+  float scrollPosition() const { return scroll_; }
+  /** Scroll there, or as near as there is. */
+  void setScrollPosition(float y) {
+    const float most = overflow();
+    y = !(y > 0.0f) ? 0.0f : (y > most ? most : y);
+    if (y == scroll_) return;
+    scroll_ = y;
+    repaint();
+  }
+
+  /** Opened on the item that is chosen now, when there are too many to show. */
+  void resized() override {
+    float y = scroll_;
+    for (int i = 0; i < menu_.numItems(); ++i)
+      if (menu_.itemAt(i).ticked) {
+        y = menu_.topOf(i) + menu_.heightOf(i) * 0.5f - localBounds().h * 0.5f;
+        break;
+      }
+    setScrollPosition(y);
+  }
+
   void paint(Graphics& g) override {
     LookAndFeel& lf = lookAndFeel();
     const Rect area = localBounds();
     lf.drawPopupBackground(g, area);
 
-    float y = PopupMenu::kPaddingY;
-    for (int i = 0; i < menu_.numItems(); ++i) {
-      const PopupItem& item = menu_.itemAt(i);
-      const float h = menu_.heightOf(i);
-      const Rect row(0.0f, y, area.w, h);
-      if (item.isSeparator) lf.drawPopupSeparator(g, row);
-      else lf.drawPopupItem(g, row, item, font(), i == highlighted_);
-      y += h;
+    const float top = moreAbove() ? kMoreHeight : 0.0f;
+    const float bottom = area.h - (moreBelow() ? kMoreHeight : 0.0f);
+    {
+      Graphics::ScopedState scope(g);
+      g.clipTo(Rect(0.0f, top, area.w, bottom - top));
+      float y = PopupMenu::kPaddingY - scroll_;
+      for (int i = 0; i < menu_.numItems(); ++i) {
+        const PopupItem& item = menu_.itemAt(i);
+        const float h = menu_.heightOf(i);
+        const Rect row(0.0f, y, area.w, h);
+        y += h;
+        if (row.bottom() <= top || row.y >= bottom) continue;
+        if (item.isSeparator) lf.drawPopupSeparator(g, row);
+        else lf.drawPopupItem(g, row, item, font(), i == highlighted_);
+      }
     }
+    g.setColour(lf.dimText());
+    if (moreAbove()) drawMore(g, top * 0.5f, -1.0f);
+    if (moreBelow()) drawMore(g, bottom + kMoreHeight * 0.5f, 1.0f);
   }
 
   void mouseMove(const MouseEvent& e) override {
-    const int over = menu_.indexAt(e.position, localBounds().w);
+    const int over = indexUnder(e.position);
     if (over == highlighted_) return;
     highlighted_ = over;
     repaint();
+  }
+
+  bool mouseWheel(const MouseEvent& e, float delta) override {
+    setScrollPosition(scroll_ - delta * PopupMenu::kItemHeight * 3.0f);
+    mouseMove(e); // another item is under it now
+    return true;
+  }
+
+  /**
+   * The arrows, Return and Escape, for somebody without a mouse or with their
+   * hands on the keys. A menu has every key while it is open, wanted or not: one
+   * that it let through would move the knob underneath.
+   */
+  bool keyPressed(const KeyPress& key) override {
+    if (dismissed_) return false;
+    const int n = menu_.numItems();
+    if (key.is(KeyPress::Escape) || key.is(KeyPress::Tab)) dismissWith(0);
+    else if (key.is(KeyPress::Return) || key.character == (uint32_t) ' ') {
+      if (highlighted_ >= 0) dismissWith(menu_.itemAt(highlighted_).id);
+    } else if (key.is(KeyPress::Home)) highlightFrom(0, 1);
+    else if (key.is(KeyPress::End)) highlightFrom(n - 1, -1);
+    else if (key.is(KeyPress::Down) || key.is(KeyPress::Up)) {
+      const int by = key.is(KeyPress::Down) ? 1 : -1;
+      int from = highlighted_;
+      for (int i = 0; from < 0 && i < n; ++i)
+        if (menu_.itemAt(i).ticked) from = i;
+      highlightFrom(from < 0 ? (by > 0 ? 0 : n - 1) : from + by, by);
+    }
+    return true; // and nothing of this may be touched any more
   }
 
   void mouseExit(const MouseEvent&) override {
@@ -252,7 +322,14 @@ public:
    * waited for a second release would need the user to click twice.
    */
   void mouseDown(const MouseEvent& e) override {
-    const int over = menu_.indexAt(e.position, localBounds().w);
+    // Unless it is on the strip that says there is more, which goes there. Not
+    // every wheel reaches a menu, and not everybody has one.
+    if (const int more = stripUnder(e.position)) {
+      setScrollPosition(scroll_ + (float) more * (localBounds().h - kMoreHeight * 2.0f));
+      mouseMove(e);
+      return;
+    }
+    const int over = indexUnder(e.position);
     dismissWith(over >= 0 ? menu_.itemAt(over).id : 0);
   }
 
@@ -261,14 +338,62 @@ public:
   void dismissWith(int id) {
     if (dismissed_) return;
     dismissed_ = true;
-    if (onDismiss) onDismiss(id);
+    // Taken out first. Whoever hears may open the next menu, which destroys this
+    // one, and a function must not be destroyed while it runs.
+    const std::function<void(int)> tell = std::move(onDismiss);
+    onDismiss = nullptr;
+    if (tell) tell(id);
   }
 
   /** Whether onDismiss has been called -- a press, or dismissWith. */
   bool isDismissed() const { return dismissed_; }
 
 private:
+  /** The first that can be chosen from `i` on, `by` one at a time, and in sight.
+   *  Past the end it stays where it was. */
+  void highlightFrom(int i, int by) {
+    for (; i >= 0 && i < menu_.numItems(); i += by) {
+      const PopupItem& item = menu_.itemAt(i);
+      if (item.isSeparator || item.isHeader || !item.enabled) continue;
+      highlighted_ = i;
+      const float top = menu_.topOf(i), bottom = top + menu_.heightOf(i);
+      if (top - kMoreHeight < scroll_) setScrollPosition(top - kMoreHeight);
+      else if (bottom + kMoreHeight > scroll_ + localBounds().h)
+        setScrollPosition(bottom + kMoreHeight - localBounds().h);
+      repaint();
+      return;
+    }
+  }
+
+  // Half a unit of what is left over is rounding, and not an item.
+  bool moreAbove() const { return scroll_ > 0.5f; }
+  bool moreBelow() const { return scroll_ < overflow() - 0.5f; }
+
+  /** -1 on the strip at the top, 1 on the one at the bottom, or 0. */
+  int stripUnder(Point p) const {
+    if (!localBounds().contains(p)) return 0;
+    if (moreAbove() && p.y < kMoreHeight) return -1;
+    if (moreBelow() && p.y >= localBounds().h - kMoreHeight) return 1;
+    return 0;
+  }
+
+  int indexUnder(Point p) const {
+    if (!localBounds().contains(p) || stripUnder(p)) return -1;
+    return menu_.indexAt({p.x, p.y + scroll_}, localBounds().w);
+  }
+
+  void drawMore(Graphics& g, float y, float down) {
+    const float x = localBounds().w * 0.5f;
+    Path arrow;
+    arrow.moveTo(x - 4.0f, y - 2.0f * down);
+    arrow.lineTo(x + 4.0f, y - 2.0f * down);
+    arrow.lineTo(x, y + 3.0f * down);
+    arrow.close();
+    g.fillPath(arrow);
+  }
+
   const PopupMenu& menu_;
+  float scroll_ = 0.0f;
   int highlighted_ = -1;
   bool dismissed_ = false;
 };

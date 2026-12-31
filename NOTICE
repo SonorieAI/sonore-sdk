@@ -8,7 +8,9 @@ the License in the LICENSE file at the root of this repository, or at
     http://www.apache.org/licenses/LICENSE-2.0
 
 The framework's own source (everything under sdk/include/sonore, sdk/examples
-and sdk/tests) is original work. Its DSP is implemented from published
+and sdk/tests) is original work, except that the text shaping in
+gfx/text_shaper.h follows HarfBuzz, and that the text headers and their tests
+carry data of Unicode, Inc. and Microsoft: see THIRD_PARTY_NOTICES.md. Its DSP is implemented from published
 mathematics (RBJ, Zavalishin, Jot, Dattorro, Yeh, BS.1770 and the papers each
 header cites) rather than adapted from any other framework's source.
 

@@ -8,6 +8,10 @@
 // SONORE_MAX_FRAMES, 2 channels, params in a flat array, MIDI through a
 // [frameOffset, status, data1, data2] × 64 inlet.
 //
+// A module linked with --no-entry runs its C++ constructors -- the DSP's own
+// among them -- in an exported _initialize(), not when it is instantiated. The
+// host calls that once, if it is there, before sonore_init().
+//
 // Keeping the export names (`sonore_*`) identical to the previous ABI is
 // deliberate: cached wasm, stored revision sources and the compiler service
 // contract all key off them, and there is no user-visible gain in renaming.
@@ -16,6 +20,7 @@
 #error "Define SONORE_NUM_PARAMS (and struct SonoreDsp) before the ABI glue."
 #endif
 
+#include <new>
 #include <type_traits>
 #include "audio.h"
 #include "output_guard.h"
@@ -85,10 +90,10 @@ static sonore::MidiBuffer sonore_midi_events;
 // detection exists to avoid.
 //
 //   effect:      process(AudioBlock&, const float*)
-//   instrument:  process(AudioBlock&, const float*, MidiBuffer&)
+//   notes:       process(AudioBlock&, const float*, MidiBuffer&)
 //   rich:        process(ProcessContext&, const float*)   -- aux/sidechain/MPE
 /** The preview's copy of clapwrap::TakesMidi: true when SonoreDsp declares
- *  the instrument signature, `process(AudioBlock<float>&, const float*,
+ *  the MIDI-taking signature, `process(AudioBlock<float>&, const float*,
  *  MidiBuffer&)`. A copy rather than the wrapper's own because this glue is
  *  built without clap_wrapper.h; the two must detect the same shapes. */
 template <typename T, typename = void>
@@ -137,6 +142,35 @@ struct SonoreKeyStore {
 template <bool Want>
 float SonoreKeyStore<Want>::buf[SONORE_MAX_FRAMES * SONORE_CHANNELS];
 
+/** What a context DSP is handed besides its audio and its MIDI. On a template
+ *  for the reason SonoreKeyStore is: nobody else carries it.
+ *
+ *  Empty blocks and an empty buffer, never null. ProcessContext promises a
+ *  plugin that its second output is always there, and it may loop over the
+ *  expression. Here both were null, and a null in WebAssembly is not a crash
+ *  but whatever is at address nought: zeroes, most days. */
+template <bool Want>
+struct SonoreContextStore {
+  static sonore::AudioBlock<float> aux[32]; // as many as a descriptor can declare
+  /** Made the first time it is asked for. An empty one is not all zeroes, and
+   *  as a static object it is two and a half kilobytes of every download. */
+  static const sonore::NoteExpressionBuffer* expression() {
+    if (!made) made = new (raw) sonore::NoteExpressionBuffer();
+    return made;
+  }
+
+private:
+  alignas(sonore::NoteExpressionBuffer) static unsigned char raw[sizeof(sonore::NoteExpressionBuffer)];
+  static const sonore::NoteExpressionBuffer* made;
+};
+template <bool Want>
+sonore::AudioBlock<float> SonoreContextStore<Want>::aux[32];
+template <bool Want>
+alignas(sonore::NoteExpressionBuffer) unsigned char
+    SonoreContextStore<Want>::raw[sizeof(sonore::NoteExpressionBuffer)];
+template <bool Want>
+const sonore::NoteExpressionBuffer* SonoreContextStore<Want>::made = nullptr;
+
 /** The preview's copy of clapwrap::TakesContext: true when SonoreDsp declares
  *  `process(ProcessContext&, const float*)`. Checked first, as the wrappers
  *  do. The preview fills the context's main block, MIDI and key, and leaves
@@ -148,6 +182,39 @@ template <typename T>
 struct SonoreTakesContext<T, std::void_t<decltype(std::declval<T&>().process(
                                  std::declval<sonore::ProcessContext&>(),
                                  static_cast<const float*>(nullptr)))>> : std::true_type {};
+
+/** The preview's copy of clapwrap::TakesDouble, for the check below: nothing
+ *  here runs in 64 bits. */
+template <typename T, typename = void>
+struct SonoreTakesDouble : std::false_type {};
+/** The match for SonoreTakesDouble: T declares the double-block process(). */
+template <typename T>
+struct SonoreTakesDouble<T, std::void_t<decltype(std::declval<T&>().process(
+                                std::declval<sonore::AudioBlock<double>&>(),
+                                static_cast<const float*>(nullptr)))>> : std::true_type {};
+/** The preview's copy of clapwrap::TakesDoubleCtx, for the same check. */
+template <typename T, typename = void>
+struct SonoreTakesDoubleCtx : std::false_type {};
+/** The match for SonoreTakesDoubleCtx: T declares the double-context process(). */
+template <typename T>
+struct SonoreTakesDoubleCtx<T, std::void_t<decltype(std::declval<T&>().process(
+                                   std::declval<sonore::ProcessContextT<double>&>(),
+                                   static_cast<const float*>(nullptr)))>> : std::true_type {};
+
+// What the plugin will refuse, the preview refuses (clap_wrapper.h): two forms
+// of process() of which only one would be called.
+static_assert(!SonoreTakesMidi<SonoreDsp>::value || !SonoreTakesSidechain<SonoreDsp>::value ||
+                  SonoreTakesContext<SonoreDsp>::value,
+              "SonoreDsp declares process() with a MidiBuffer& and process() with a sidechain, and "
+              "only one of them would be called. For both inputs at once declare `void "
+              "process(sonore::ProcessContext&, const float* params)`: it is handed the two");
+static_assert(!SonoreTakesDouble<SonoreDsp>::value || SonoreTakesDoubleCtx<SonoreDsp>::value ||
+                  !(SonoreTakesMidi<SonoreDsp>::value || SonoreTakesSidechain<SonoreDsp>::value ||
+                    SonoreTakesContext<SonoreDsp>::value),
+              "SonoreDsp::process(AudioBlock<double>&, const float*) is handed no MIDI, no sidechain "
+              "and no aux outputs, which the float form reads, so a 64-bit host would run the plugin "
+              "without them. Declare `void process(sonore::ProcessContextT<double>&, const float* "
+              "params)` instead");
 
 // MIDI the DSP emits (context path); the preview has no MIDI-out sink, so it is
 // cleared each block and discarded. Kept in static storage so the reference the
@@ -231,6 +298,32 @@ static float sonore_gain_reduction_of(const T& dsp) {
   }
 }
 
+/** Whether the DSP reports its read-only parameters: the native wrappers'
+ *  HasReadout (see ParamInfo::readOnly), here because this file does not
+ *  include them. */
+template <typename T, typename = void>
+struct SonoreHasReadout : std::false_type {};
+/** The match for SonoreHasReadout: T declares `readout(int) const`. */
+template <typename T>
+struct SonoreHasReadout<T, std::void_t<decltype(std::declval<const T&>().readout(0))>>
+    : std::true_type {};
+
+/** The DSP's own number for parameter `index`. This file does not see the
+ *  parameter table, so which are read-only, and their ranges, are the page's
+ *  to know; a NaN or an infinity is not a reading and reads 0. */
+template <typename T>
+static float sonore_readout_of(const T& dsp, int index) {
+  if constexpr (SonoreHasReadout<T>::value) {
+    if (index < 0 || index >= SONORE_NUM_PARAMS) return 0.0f;
+    const float value = (float) dsp.readout(index);
+    return (value > -3.0e38f && value < 3.0e38f) ? value : 0.0f;
+  } else {
+    (void) dsp;
+    (void) index;
+    return 0.0f;
+  }
+}
+
 // Turn a host's inlet into sonore_midi_events. Shared by the instrument and
 // the context paths; consuming it (count -> 0) means a stale block can't replay.
 // The inlet is a parameter, not the module's: in a pooled module each handle
@@ -279,9 +372,8 @@ static void sonore_run_dsp(T& dsp, sonore::AudioBlock<float>& block, const float
   // to compile on a call it never makes.
   if constexpr (SonoreWantsTransport<T>::value) dsp.setTransport(sonore_transport);
   if constexpr (SonoreTakesContext<T>::value) {
-    // The rich signature (aux buses, sidechain, MPE). The preview routes none of
-    // those, so main + MIDI are filled and everything else is empty/default: no
-    // aux (numAux 0), a zero-width sidechain, an empty MIDI-out, no expression.
+    // The rich signature (aux buses, sidechain, MPE). The preview has the main
+    // bus, the notes and the key; the rest is there and empty.
     sonore_decode_midi(midiInlet, midiPending, n);
     sonore_midi_out_events.clear();
     // THE KEY, from the host's own inlet. It was a zero-width block with a
@@ -291,8 +383,12 @@ static void sonore_run_dsp(T& dsp, sonore::AudioBlock<float>& block, const float
     float* keyChans[SONORE_CHANNELS];
     for (int c = 0; c < SONORE_CHANNELS; ++c) keyChans[c] = key + c * SONORE_MAX_FRAMES;
     sonore::AudioBlock<float> sidechain(keyChans, (size_t) SONORE_CHANNELS, (size_t) n);
-    sonore::ProcessContext ctx{block, nullptr, 0, sidechain,
-                               sonore_midi_events, sonore_midi_out_events};
+    static constexpr uint8_t roles[2] = {sonore::kChannelFL, sonore::kChannelFR};
+    static_assert(SONORE_CHANNELS <= 2, "name the channels past the second");
+    using Store = SonoreContextStore<true>;
+    sonore::ProcessContext ctx{block, Store::aux, 0, sidechain,
+                               sonore_midi_events, sonore_midi_out_events,
+                               roles, Store::expression()};
     dsp.process(ctx, params);
   } else if constexpr (SonoreTakesMidi<T>::value) {
     sonore_decode_midi(midiInlet, midiPending, n);
@@ -315,13 +411,30 @@ static void sonore_run_dsp(T& dsp, sonore::AudioBlock<float>& block, const float
   }
 }
 
+/** What prepare() is handed as ProcessSpec::params: the values the host has
+ *  written, or null while it has written none. A module starts with a buffer
+ *  of noughts, which are no plugin's settings, and a host may well prepare it
+ *  before it writes the real ones: only sonore_process() used to read them.
+ *  (A set that really is all noughts reads as none too, and arrives with the
+ *  first block.) */
+static inline const float* sonore_written_params(const float* params) {
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i)
+    if (params[i] != 0.0f) return params;
+  return nullptr;
+}
+
 extern "C" {
 
+/** Prepare the DSP for `sampleRate`. A host that has the parameter values
+ *  writes them at sonore_params_ptr() FIRST: prepare() is handed them, and a
+ *  latency that follows a control is then right in sonore_latency() at once
+ *  instead of after the first block. */
 void sonore_init(float sampleRate) {
   sonore::ProcessSpec spec;
   spec.sampleRate = (double) sampleRate;
   spec.maximumBlockSize = (uint32_t) SONORE_MAX_FRAMES;
   spec.numChannels = (uint32_t) SONORE_CHANNELS;
+  spec.params = sonore_written_params(sonore_param_buf);
   sonore_midi_n = 0;
   sonore_dsp_instance.prepare(spec);
 }
@@ -391,7 +504,9 @@ void sonore_set_transport(double bpm, double positionBeats, int playing) {
   t.hasTempo = bpm > 1.0 && bpm < 1000.0;
   t.tempo = t.hasTempo ? bpm : 120.0;
   t.isPlaying = playing != 0;
-  t.hasBeats = positionBeats >= 0.0;
+  // A position no song reaches is none: the bar it is in does not fit its
+  // number, and in WebAssembly that conversion does not wrap, it traps.
+  t.hasBeats = positionBeats >= 0.0 && positionBeats < 1e9;
   t.positionBeats = t.hasBeats ? positionBeats : 0.0;
   t.hasSeconds = t.hasBeats && t.hasTempo;
   t.positionSeconds = t.hasSeconds ? positionBeats * 60.0 / t.tempo : 0.0;
@@ -402,7 +517,7 @@ void sonore_set_transport(double bpm, double positionBeats, int playing) {
   // copy here is how the two would come to disagree.
   const double perBar = t.beatsPerBar();
   const double bar = t.hasBeats && perBar > 0.0 ? positionBeats / perBar : 0.0;
-  t.barNumber = (int32_t) bar;
+  t.barNumber = bar < 2.0e9 ? (int32_t) bar : 0; // a signature of 1/1000000 gets there
   t.barStartBeats = (double) t.barNumber * perBar;
 }
 
@@ -451,6 +566,11 @@ int sonore_latency() { return sonore_latency_of(sonore_dsp_instance); }
  *  reporting a fault. Exported unconditionally, like the latency, so a host
  *  can always link it. */
 float sonore_gain_reduction() { return sonore_gain_reduction_of(sonore_dsp_instance); }
+
+/** What the DSP reports for read-only parameter `index`, in its own units, as
+ *  of the last processed block. 0 for a DSP that declares no readout(), and
+ *  exported unconditionally, like the gain reduction. */
+float sonore_readout(int index) { return sonore_readout_of(sonore_dsp_instance, index); }
 
 /** 1 = this build consumes MIDI (an instrument/midi-aware effect). A context
  *  DSP reads MIDI through ctx.midi, so it counts too -- without a descriptor
@@ -566,6 +686,12 @@ int sonore_new() {
     // over, or one plugin's broken filter is reported against the next.
     sonore_guard_at(h).trips.store(0, std::memory_order_relaxed);
     sonore_guard_at(h).reported.store(false, std::memory_order_relaxed);
+    // And its settings are nobody's yet, not the last plugin's.
+    for (int i = 0; i < SONORE_NUM_PARAMS; ++i) sonore_params_at(h)[i] = 0.0f;
+    // Nor is its key: a host with nothing routed there writes none, and the
+    // last plugin's block would duck this one for good.
+    if constexpr (sonore_pool_wants_key)
+      for (int i = 0; i < SONORE_MAX_FRAMES * SONORE_CHANNELS; ++i) sonore_key_at(h)[i] = 0.0f;
     return h;
   }
   return -1;
@@ -580,12 +706,15 @@ void sonore_delete(int h) {
 
 int sonore_max_instances() { return SONORE_MAX_INSTANCES; }
 
+/** sonore_init() for one pooled instance: its parameters are read here too,
+ *  from sonore_params_ptr_at(h). */
 void sonore_init_at(int h, float sampleRate) {
   if (!sonore_handle_ok(h)) return;
   sonore::ProcessSpec spec;
   spec.sampleRate = (double) sampleRate;
   spec.maximumBlockSize = (uint32_t) SONORE_MAX_FRAMES;
   spec.numChannels = (uint32_t) SONORE_CHANNELS;
+  spec.params = sonore_written_params(sonore_params_at(h));
   if (h == 0) sonore_midi_n = 0;
   else sonore_midi_n_extra[h - 1] = 0;
   sonore_dsp_at(h).prepare(spec);
@@ -638,6 +767,12 @@ int sonore_latency_at(int h) {
 float sonore_gain_reduction_at(int h) {
   if (!sonore_handle_ok(h)) return 0.0f;
   return sonore_gain_reduction_of(sonore_dsp_at(h));
+}
+
+/** One pooled instance's reading for parameter `index`. */
+float sonore_readout_at(int h, int index) {
+  if (!sonore_handle_ok(h)) return 0.0f;
+  return sonore_readout_of(sonore_dsp_at(h), index);
 }
 
 void sonore_midi_count_at(int h, int n) {

@@ -12,7 +12,7 @@
 // is at a computable byte offset, and it is a different problem entirely for
 // FLAC, MP3 and Ogg, where finding frame N means decoding to it.
 //
-// So this covers WAV and AIFF, and REFUSES the compressed formats by name
+// So this covers WAV, Wave64, AIFF and CAF, and REFUSES the compressed formats by name
 // rather than pretending. A caller that hands it an MP3 is told to use
 // readAudioFile, which handles that properly, instead of being handed a
 // reader that silently decodes the whole thing on the first read and defeats
@@ -58,8 +58,8 @@ public:
   AudioFileReader& operator=(const AudioFileReader&) = delete; ///< Not copyable: one file, one position.
 
   /** Open the file at `path`, UTF-8, closing any file open before, and read
-   *  its header: a PCM or float WAV, or an AIFF or uncompressed AIFF-C. The
-   *  samples stay on the disk. False, with error() saying why and the reader
+   *  its header: a PCM, float, A-law or mu-law WAV, or a Wave64, AIFF,
+   *  AIFF-C or CAF of the same. The samples stay on the disk. False, with error() saying why and the reader
    *  closed, for a file that cannot be opened, is compressed or is
    *  malformed. Not for the audio thread: it opens a file. */
   bool open(const char* path) {
@@ -86,16 +86,24 @@ public:
     seekTo(0);
 
     bool ok = false;
-    if (std::memcmp(magic, "RIFF", 4) == 0) {
+    if (std::memcmp(magic, "RIFF", 4) == 0 || wavdetail::isWide(magic)) {
       ok = parseWav();
     } else if (std::memcmp(magic, "FORM", 4) == 0) {
       ok = parseAiff();
+    } else if (std::memcmp(magic, "caff", 4) == 0) {
+      ok = parse([](uint64_t size, auto&& at, wavdetail::AudioLayout* found) {
+        return wavdetail::findCafAudio(size, at, found);
+      });
+    } else if (wavdetail::isWave64(magic, sizeof(magic))) {
+      ok = parse([](uint64_t size, auto&& at, wavdetail::AudioLayout* found) {
+        return wavdetail::findWave64Audio(size, at, found);
+      });
     } else {
       // Named, not guessed at. "Unsupported file" would send someone looking
       // for a corrupt header when the answer is that this reader is for
       // uncompressed audio and the other one is not.
       error_ =
-          "this reader streams WAV and AIFF only; a compressed file has to be decoded, so use "
+          "this reader streams WAV, Wave64, AIFF and CAF only; a compressed file has to be decoded, so use "
           "readAudioFile for it";
       close();
       return false;
@@ -142,7 +150,7 @@ public:
     const uint64_t available = frames_ - startFrame;
     if ((uint64_t) frames > available) frames = (size_t) available;
 
-    const size_t bytesPerFrame = (size_t) channels_ * (size_t) (bits_ / 8);
+    const size_t bytesPerFrame = (size_t) channels_ * wavdetail::bytesOf(kind_);
     if (!seekTo((int64_t) (dataOffset_ + startFrame * bytesPerFrame))) return 0;
 
     scratch_.resize(frames * bytesPerFrame);
@@ -153,42 +161,11 @@ public:
   }
 
 private:
-  enum class Sample { PcmU8, Pcm16, Pcm24, Pcm32, Float32 };
+  using Sample = wavdetail::Sample;
 
   void convert(const uint8_t* in, float* out, size_t count) const {
-    switch (kind_) {
-      case Sample::PcmU8: // WAV's 8-bit is unsigned, centred on 128
-        for (size_t i = 0; i < count; ++i) out[i] = ((float) in[i] - 128.0f) / 128.0f;
-        break;
-      case Sample::Pcm32: // little-endian: only WAV reaches here
-        for (size_t i = 0; i < count; ++i)
-          out[i] = (float) ((double) (int32_t) wavdetail::readU32(in + i * 4) / 2147483648.0);
-        break;
-      case Sample::Pcm16:
-        for (size_t i = 0; i < count; ++i) {
-          const uint16_t raw = bigEndian_ ? (uint16_t) ((in[i * 2] << 8) | in[i * 2 + 1])
-                                          : (uint16_t) (in[i * 2] | (in[i * 2 + 1] << 8));
-          out[i] = (float) (int16_t) raw / 32768.0f;
-        }
-        break;
-      case Sample::Pcm24:
-        for (size_t i = 0; i < count; ++i) {
-          const uint8_t* p = in + i * 3;
-          // Built in the top three bytes and shifted down, which sign-extends
-          // for free. Assembling into the bottom and masking does not.
-          int32_t v = bigEndian_ ? (int32_t) ((uint32_t) p[2] << 8 | (uint32_t) p[1] << 16 |
-                                              (uint32_t) p[0] << 24)
-                                 : (int32_t) ((uint32_t) p[0] << 8 | (uint32_t) p[1] << 16 |
-                                              (uint32_t) p[2] << 24);
-          v >>= 8;
-          out[i] = (float) v / 8388608.0f;
-        }
-        break;
-      case Sample::Float32:
-      default:
-        std::memcpy(out, in, count * sizeof(float));
-        break;
-    }
+    if (aiff_.kind == Sample::None) wavdetail::toFloats(kind_, in, out, count);
+    else wavdetail::toFloats(aiff_, in, out, count);
   }
 
   /** Every offset is 64 bits. fseek and ftell take a `long`, which is 32
@@ -232,22 +209,41 @@ private:
       return false;
     }
 
-    uint16_t format = 0;
+    uint16_t format = 0, frameBytes = 0;
     int64_t pos = 12;
-    uint32_t dataSize = 0;
+    uint64_t dataSize = 0, wideSize = ~0ull;
+    uint64_t riffSize = wavdetail::readU32(header + 4);
+    const bool wide = wavdetail::isWide(header);
     bool haveFmt = false, haveData = false;
     while (pos + 8 <= size) {
       uint8_t chunk[8];
       if (!readAt(pos, chunk, 8)) break;
-      const uint32_t chunkSize = wavdetail::readU32(chunk + 4);
+      uint64_t chunkSize = wavdetail::readU32(chunk + 4);
       const int64_t body = pos + 8;
+      if (wide && std::memcmp(chunk, "ds64", 4) == 0) {
+        uint8_t sizes[16];
+        if (!readAt(body, sizes, 16)) break;
+        wideSize = wavdetail::readU32(sizes + 8) | (uint64_t) wavdetail::readU32(sizes + 12) << 32;
+        if (riffSize == 0xffffffffu)
+          riffSize = wavdetail::readU32(sizes) | (uint64_t) wavdetail::readU32(sizes + 4) << 32;
+      }
+      // In a plain WAV that is a program that streamed it and could not come
+      // back to fill the length in, and the file may be longer than it says.
+      if (std::memcmp(chunk, "data", 4) == 0 && chunkSize == 0xffffffffu)
+        chunkSize = wide ? wideSize : ~0ull;
+      // Left at 0 by a recorder that never stopped: the rest of the file, and
+      // not chunks to walk through.
+      if (chunkSize == 0 && std::memcmp(chunk, "data", 4) == 0 &&
+          wavdetail::neverFinished(riffSize, (uint64_t) body))
+        chunkSize = ~0ull;
       if (std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16) {
         uint8_t fmt[40] = {0};
-        const size_t want = chunkSize < sizeof(fmt) ? chunkSize : sizeof(fmt);
+        const size_t want = chunkSize < sizeof(fmt) ? (size_t) chunkSize : sizeof(fmt);
         if (!readAt(body, fmt, want)) break;
         format = wavdetail::readU16(fmt);
         channels_ = wavdetail::readU16(fmt + 2);
         sampleRate_ = wavdetail::readU32(fmt + 4);
+        frameBytes = wavdetail::readU16(fmt + 12);
         bits_ = wavdetail::readU16(fmt + 14);
         // WAVE_FORMAT_EXTENSIBLE wraps the real tag in a GUID whose first two
         // bytes carry it, which is the same unwrapping the whole-file reader
@@ -259,6 +255,9 @@ private:
         dataSize = chunkSize;
         haveData = true;
       }
+      // Nothing after the two is needed, and silence after them was walked
+      // through eight bytes at a time, as empty chunks.
+      if (haveFmt && dataSize > 0) break;
       pos = nextChunk(body, chunkSize, size);
       if (pos < 0) break;
     }
@@ -277,21 +276,21 @@ private:
     // is there: refusing outright would reject every file a recorder was
     // still writing when it lost power, and those are worth recovering.
     const uint64_t onDisk = (uint64_t) size - dataOffset_;
-    if ((uint64_t) dataSize > onDisk) dataSize = (uint32_t) onDisk;
-    // PCM (1) or IEEE float (3), and nothing else. A compressed tag -- WMA
+    if (dataSize > onDisk) dataSize = onDisk;
+    // PCM (1), IEEE float (3) or G.711 (6 and 7), and nothing else. A compressed tag -- WMA
     // (0x0161), AC-3 (0x0092), ADPCM -- was read as PCM of whatever depth
     // its header gave, and played as full-scale noise. The whole-file reader
     // has always refused them.
-    if (format != 1 && format != 3) {
+    if (format != 1 && format != 3 && format != 6 && format != 7) {
       char buffer[96];
       std::snprintf(buffer, sizeof(buffer), "WAVE format 0x%04X is compressed, not PCM or float",
                     (unsigned) format);
       error_ = buffer;
       return false;
     }
-    bigEndian_ = false;
-    if (!classify(format == 3, true)) return false;
-    frames_ = (uint64_t) dataSize / ((uint64_t) channels_ * (bits_ / 8));
+    aiff_ = {};
+    if (!classify(wavdetail::sampleOf(format, bits_, channels_, frameBytes), format == 3)) return false;
+    frames_ = dataSize / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
     return true;
   }
 
@@ -310,19 +309,25 @@ private:
     }
 
     int64_t pos = 12;
-    uint64_t declaredFrames = 0;
-    bool haveComm = false, haveSsnd = false, littleEndian = false;
-    char compression[5] = {0};
+    uint64_t declaredFrames = 0, soundEnd = 0;
+    const uint32_t formSize = (uint32_t) header[4] << 24 | (uint32_t) header[5] << 16 |
+                              (uint32_t) header[6] << 8 | header[7];
+    bool haveComm = false, haveSsnd = false, named = false;
+    char encoding[5] = {0};
     while (pos + 8 <= size) {
       uint8_t chunk[8];
       if (!readAt(pos, chunk, 8)) break;
       // AIFF is big-endian throughout, including its chunk sizes.
-      const uint32_t chunkSize = (uint32_t) ((chunk[4] << 24) | (chunk[5] << 16) |
-                                             (chunk[6] << 8) | chunk[7]);
+      uint64_t chunkSize = (uint32_t) chunk[4] << 24 | (uint32_t) chunk[5] << 16 |
+                           (uint32_t) chunk[6] << 8 | chunk[7];
       const int64_t body = pos + 8;
+      if (std::memcmp(chunk, "SSND", 4) == 0 &&
+          (chunkSize == 0xffffffffu ||
+           (chunkSize <= 8 && wavdetail::neverFinished(formSize, (uint64_t) body + 8))))
+        chunkSize = ~0ull; // never filled in, as in a WAV
       if (std::memcmp(chunk, "COMM", 4) == 0 && chunkSize >= 18) {
         uint8_t comm[32] = {0};
-        const size_t want = chunkSize < sizeof(comm) ? chunkSize : sizeof(comm);
+        const size_t want = chunkSize < sizeof(comm) ? (size_t) chunkSize : sizeof(comm);
         if (!readAt(body, comm, want)) break;
         channels_ = (uint16_t) ((comm[0] << 8) | comm[1]);
         declaredFrames = (uint64_t) ((uint32_t) comm[2] << 24 | (uint32_t) comm[3] << 16 |
@@ -332,14 +337,10 @@ private:
         // AIFF-C names its encoding; "sowt" is PCM with the bytes the other
         // way round, which is what Mac tools write and what a big-endian-only
         // reader turns into noise. "NONE" and "twos" are PCM as plain AIFF
-        // has it. Anything else -- u-law, IMA ADPCM, float -- was read as PCM
-        // and played as noise too; it is refused below.
-        if (aifc && chunkSize >= 22) {
-          littleEndian = std::memcmp(comm + 18, "sowt", 4) == 0;
-          const bool pcm = littleEndian || std::memcmp(comm + 18, "NONE", 4) == 0 ||
-                           std::memcmp(comm + 18, "twos", 4) == 0;
-          if (!pcm) std::memcpy(compression, comm + 18, 4);
-        }
+        // has it, "fl32" and "fl64" are float, "alaw" and "ulaw" G.711.
+        // Anything else -- IMA ADPCM -- was read as PCM and played as noise too; refused below.
+        named = aifc && chunkSize >= 22;
+        if (named) std::memcpy(encoding, comm + 18, 4);
         haveComm = true;
       } else if (std::memcmp(chunk, "SSND", 4) == 0 && chunkSize >= 8) {
         uint8_t ssnd[8];
@@ -347,8 +348,10 @@ private:
         const uint32_t offset = (uint32_t) ((ssnd[0] << 24) | (ssnd[1] << 16) | (ssnd[2] << 8) |
                                             ssnd[3]);
         dataOffset_ = (uint64_t) body + 8 + offset;
+        soundEnd = chunkSize == ~0ull ? chunkSize : (uint64_t) body + chunkSize;
         haveSsnd = true;
       }
+      if (haveComm && soundEnd > dataOffset_) break; // as in a WAV
       pos = nextChunk(body, chunkSize, size);
       if (pos < 0) break;
     }
@@ -356,10 +359,11 @@ private:
       error_ = "the AIFF file has no COMM or SSND chunk";
       return false;
     }
-    if (compression[0]) {
-      for (char& c : compression)
-        if (c && (c < 0x20 || c > 0x7e)) c = '?';
-      error_ = std::string("AIFF-C compression '") + compression + "' is not PCM";
+    aiff_ = wavdetail::aiffSamplesOf(bits_, named ? (const uint8_t*) encoding : nullptr);
+    if (named && !aiff_.known) {
+      for (size_t i = 0; i < 4; ++i)
+        if (encoding[i] < 0x20 || encoding[i] > 0x7e) encoding[i] = '?';
+      error_ = std::string("AIFF-C compression '") + encoding + "' is not PCM";
       return false;
     }
     if (!channelsPlausible()) return false;
@@ -374,11 +378,35 @@ private:
       error_ = "the AIFF sample rate is not a usable number";
       return false;
     }
-    bigEndian_ = !littleEndian;
-    if (!classify(false, false)) return false;
-    const uint64_t onDisk = (uint64_t) size - dataOffset_;
-    const uint64_t fits = onDisk / ((uint64_t) channels_ * (bits_ / 8));
-    frames_ = declaredFrames < fits ? declaredFrames : fits;
+    if (!classify(aiff_.kind, false)) return false;
+    // What the sound chunk holds, and not the text and tags after it. A count
+    // of 0 with sound there is a take that was never finished, and is read
+    // for as long as it is, as the whole-file reader does.
+    if (soundEnd > (uint64_t) size) soundEnd = (uint64_t) size;
+    const uint64_t onDisk = soundEnd > dataOffset_ ? soundEnd - dataOffset_ : 0;
+    const uint64_t fits = onDisk / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
+    frames_ = declaredFrames > 0 && declaredFrames < fits ? declaredFrames : fits;
+    return true;
+  }
+
+  /** With `find`, one of the walks the whole-file readers take. */
+  template <typename Find> bool parse(Find&& find) {
+    const int64_t size = fileSize();
+    wavdetail::AudioLayout layout;
+    const auto at = [this](uint64_t from, void* into, size_t bytes) {
+      return readAt((int64_t) from, into, bytes);
+    };
+    if (!find(size > 0 ? (uint64_t) size : 0, at, &layout)) {
+      error_ = layout.error;
+      return false;
+    }
+    channels_ = layout.channels;
+    sampleRate_ = layout.rate;
+    bits_ = layout.bits;
+    dataOffset_ = layout.audio;
+    aiff_ = layout.samples;
+    if (!channelsPlausible() || !classify(aiff_.kind, false)) return false;
+    frames_ = layout.bytes / ((uint64_t) channels_ * wavdetail::bytesOf(kind_));
     return true;
   }
 
@@ -403,9 +431,10 @@ private:
    * unread, the data or SSND chunk among them, and a file the whole-file
    * readers play was refused here as having no audio.
    */
-  static int64_t nextChunk(int64_t body, uint32_t chunkSize, int64_t size) {
+  static int64_t nextChunk(int64_t body, uint64_t chunkSize, int64_t size) {
     // 64-bit throughout: this is the sum that used to overflow.
-    const uint64_t padded = (uint64_t) chunkSize + (uint64_t) (chunkSize & 1u);
+    if (chunkSize > (uint64_t) size) return -1; // an RF64's length can be any 64 bits
+    const uint64_t padded = chunkSize + (chunkSize & 1u);
     const uint64_t next = (uint64_t) body + padded;
     if (next > (uint64_t) size) return -1; // claims more than the file holds
     return (int64_t) next;
@@ -426,35 +455,14 @@ private:
     return false;
   }
 
-  /** `wav` admits the two depths readWav reads and readAiff does not:
-   *  unsigned 8-bit and 32-bit integer PCM, which turn up in sample libraries
-   *  from old drum machines and Pro Tools bounces. This reader refused them,
-   *  so a WAV that readAudioFile plays would not stream, play through
-   *  AudioFormatReaderSource or draw from its file. */
-  bool classify(bool isFloat, bool wav) {
-    if (isFloat && bits_ == 32) {
-      kind_ = Sample::Float32;
-      return true;
-    }
-    if (!isFloat && wav && bits_ == 8) {
-      kind_ = Sample::PcmU8;
-      return true;
-    }
-    if (!isFloat && wav && bits_ == 32) {
-      kind_ = Sample::Pcm32;
-      return true;
-    }
-    if (!isFloat && bits_ == 16) {
-      kind_ = Sample::Pcm16;
-      return true;
-    }
-    if (!isFloat && bits_ == 24) {
-      kind_ = Sample::Pcm24;
-      return true;
-    }
+  /** The same kinds of sample the whole-file readers take: what readAudioFile
+   *  plays, this streams. */
+  bool classify(Sample kind, bool isFloat) {
+    kind_ = kind;
+    if (kind != Sample::None) return true;
     char buffer[96];
     std::snprintf(buffer, sizeof(buffer), "%u-bit %s is not a format this reader converts",
-                  (unsigned) bits_, isFloat ? "float" : "PCM");
+                  (unsigned) bits_, isFloat ? "float" : "audio of this kind");
     error_ = buffer;
     return false;
   }
@@ -480,7 +488,7 @@ private:
   uint32_t sampleRate_ = 0;
   uint16_t channels_ = 0, bits_ = 0;
   Sample kind_ = Sample::Float32;
-  bool bigEndian_ = false;
+  wavdetail::AiffSamples aiff_; // none for a WAV; a Wave64's and a CAF's too
   std::string error_;
 };
 

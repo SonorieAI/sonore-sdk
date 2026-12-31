@@ -115,9 +115,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<sonore::host::HostedPlugin> probe = sonore::host::loadPlugin(found[0]);
     for (int i = 0; probe && probe->isValid() && i < probe->numParameters(); ++i) {
       const sonore::host::HostedParam& p = probe->parameter(i);
-      std::printf("param\t%d\t%s\t%.9g\t%.9g\t%.9g\t%d\t%s\n", i, p.name.c_str(), p.minValue,
+      std::printf("param\t%d\t%s\t%.9g\t%.9g\t%.9g\t%d\t%s\t%d\n", i, p.name.c_str(), p.minValue,
                   p.maxValue, p.defaultValue, p.stepped ? 1 : 0,
-                  probe->parameterText(i, p.defaultValue).c_str());
+                  probe->parameterText(i, p.defaultValue).c_str(), p.readOnly ? 1 : 0);
     }
     for (int k = 0; probe && probe->isValid() && k < probe->numPresets(); ++k) {
       std::printf("preset\t%d\t%s\n", k, probe->presetName(k).c_str());

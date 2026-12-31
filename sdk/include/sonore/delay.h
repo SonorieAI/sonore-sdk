@@ -12,13 +12,16 @@
 // when the TIME changes while audio is running:
 //
 //   CROSSFADE   the old delay keeps reading while a second read head opens at
-//               the new time, and the two are faded over ~50 ms with
-//               equal-power gains. No pitch shift, no click. What a digital
-//               delay does, and the default. A change that arrives while a
-//               fade is still running is QUEUED and starts when the fade
-//               lands: restarting a fade from a blend of two delay times would
-//               jump the old head, which is the click this mode exists to
-//               avoid, and a dragged knob arrives as dozens of changes.
+//               the new time, and the two are faded over ~50 ms with gains
+//               that sum to one, because the blend is also what is fed back:
+//               equal-power gains add two heads a few samples apart up to
+//               1.41 times, and under a tempo ramp the repeats grew. No pitch
+//               shift, no click. What a digital delay does, and the default.
+//               A change that arrives while a fade is still running is QUEUED
+//               and starts when the fade lands: restarting a fade from a blend
+//               of two delay times would jump the old head, which is the click
+//               this mode exists to avoid, and a dragged knob arrives as
+//               dozens of changes.
 //   GLIDE       the read point slides from the old time to the new, so the
 //               audio in flight is pitched down or up while it slides -- the
 //               tape-echo "spin", which some people turn the knob for. The
@@ -40,6 +43,7 @@
 #ifndef SONORE_DSP_H_INCLUDED
 #error "delay.h is part of dsp.h and needs what it includes first: include <sonore/dsp.h> instead."
 #endif
+#include <algorithm>
 #include <cmath>
 #include "audio.h"
 
@@ -57,7 +61,7 @@ public:
   /** What a change of delay time does while audio runs (the file comment
    *  has the detail); chosen with setTimeChange(). */
   enum class TimeChange {
-    Crossfade, ///< a second head opens at the new time, 50 ms equal-power fade, no pitch change; the default
+    Crossfade, ///< a second head opens at the new time, 50 ms equal-gain fade, no pitch change; the default
     Glide      ///< the read point slides to the new time and the repeats bend in pitch on the way
   };
 
@@ -67,7 +71,8 @@ public:
    *  200 Hz up to 0.45 of the rate and its low cut 10..2000 Hz, modulation
    *  0..20 ms deep at 0.01..20 Hz, mix 0..1 from dry to wet. Ping-pong sends
    *  the input, summed to mono, into the left line and crosses every repeat
-   *  over to the other side. */
+   *  over to the other side; switched while audio runs, the lines' inputs
+   *  glide from the one routing to the other. */
   struct Parameters {
     float timeMs = 375.0f;      ///< left delay in ms, and the right's too while timeRightMs is 0
     float timeRightMs = 0.0f;   ///< right delay in ms; 0 or less follows timeMs
@@ -77,7 +82,7 @@ public:
     float modDepthMs = 0.0f;    ///< read-point wobble depth in ms, 0..20; 0 is off; a change glides
     float modRateHz = 0.5f;     ///< wobble rate in Hz, 0.01..20; one sine moves both channels
     float mix = 0.35f;          ///< 0 dry only, 1 wet only, equal-power between; a change glides
-    bool pingPong = false;      ///< mono input into the left line, every repeat crossing sides
+    bool pingPong = false;      ///< mono input into the left line, every repeat crossing sides; a change glides
   };
 
   /** Sets the rate, applies the last Parameters again for it (times are kept
@@ -85,7 +90,7 @@ public:
    *  lines are fixed arrays, so nothing is allocated. The channel count is
    *  not read: the machine is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) {
       damp_[c].setSampleRate(sr_);
       cut_[c].setSampleRate(sr_);
@@ -94,20 +99,25 @@ public:
     // 100 ms time constant, whatever the rate.
     glide_ = 1.0 - std::exp(-1.0 / (0.1 * (double) sr_));
     depthGlide_.setSampleRate(sr_, 20.0f);
+    feedbackGlide_.setSampleRate(sr_, 20.0f);
+    crossGlide_.setSampleRate(sr_, 20.0f);
     for (DryWetMixer& m : mixer_) m.setSampleRate(sr_);
-    lfoInc_ = 0.0f;
+    lfoInc_ = 0.0;
     setParameters(params_);
     reset();
   }
 
   /** Silence: clears both lines, the loop filters and the wobble's phase. A
    *  time change in progress lands at once (on the queued time if there is
-   *  one), the mix and the depth jump to their settings, and the next
-   *  setParameters() before process() lands without a fade or a glide. */
+   *  one), the mix, the depth, the feedback and the ping-pong switch jump to
+   *  their settings, and the next setParameters() before process() lands
+   *  without a fade or a glide. */
   void reset() {
     running_ = false;
     for (DryWetMixer& m : mixer_) m.snap();
     depthGlide_.snap();
+    feedbackGlide_.snap();
+    crossGlide_.snap();
     for (int c = 0; c < 2; ++c) {
       line_[c].reset();
       damp_[c].reset();
@@ -122,7 +132,7 @@ public:
       fadePos_[c] = 1.0f;
       hasPending_[c] = false;
     }
-    lfoPhase_ = 0.0f;
+    lfoPhase_ = 0.0;
   }
 
   /** Switched to Crossfade while a glide is still travelling, the head
@@ -133,6 +143,12 @@ public:
    *  only the new head, so the old one, still half the output, was dropped
    *  in one sample -- 50 times the largest natural step. */
   void setTimeChange(TimeChange mode) {
+    if (mode_ == TimeChange::Glide)
+      for (int c = 0; c < 2; ++c)
+        if (fadePos_[c] >= 1.0f && hasPending_[c]) {
+          target_[c] = pending_[c]; // where the glide was about to go
+          hasPending_[c] = false;
+        }
     if (mode == TimeChange::Crossfade && mode_ == TimeChange::Glide) {
       for (int c = 0; c < 2; ++c) {
         if ((float) current_[c] != target_[c]) {
@@ -146,9 +162,10 @@ public:
 
   /** Stores and clamps the settings (the ranges are on Parameters). Once
    *  process() has run, a new time crossfades or glides as setTimeChange()
-   *  says, and the mix and depth glide; before that, after prepare() or
-   *  reset(), everything lands at once. No allocation: safe to call every
-   *  block. */
+   *  says, and the mix, depth, feedback and ping-pong glide; before that, after
+   *  prepare() or reset(), everything lands at once. The change starts with the next
+   *  process(), so of two times set between blocks -- these, then syncTo()'s --
+   *  only the last is heard. No allocation: safe to call every block. */
   void setParameters(const Parameters& p) {
     params_ = p;
     const float maxMs = 1000.0f * (float) (MaxSamples - 8) / sr_;
@@ -158,6 +175,8 @@ public:
     setTime(1, r * 0.001f * sr_);
     // Above 0.98 the loop never stops; 1.0 would be an oscillator.
     feedback_ = clampf(p.feedback, 0.0f, 0.98f);
+    feedbackGlide_.set(feedback_); // a step of it is a step in every repeat
+    crossGlide_.set(p.pingPong ? 1.0f : 0.0f); // and so is one of the routing
     for (int c = 0; c < 2; ++c) {
       damp_[c].setCutoff(clampf(p.dampingHz, 200.0f, sr_ * 0.45f));
       cut_[c].setCutoff(clampf(p.lowCutHz, 10.0f, 2000.0f));
@@ -166,12 +185,17 @@ public:
     // Glides once audio runs (see Glide): a depth that jumps is a read point
     // that jumps, and 0 -> 2 ms stepped the output 79 times over.
     depthGlide_.set(modDepth_);
-    lfoInc_ = clampf(p.modRateHz, 0.01f, 20.0f) / sr_;
+    lfoInc_ = (double) clampf(p.modRateHz, 0.01f, 20.0f) / (double) sr_;
     for (DryWetMixer& m : mixer_) m.setMix(clampf(p.mix, 0.0f, 1.0f));
   }
 
+  /** The settings in force: what setParameters() was given, with the time the
+   *  last syncTo() found. */
+  const Parameters& parameters() const { return params_; }
+
   /** Set the time from the host's tempo: a dotted eighth at whatever the
-   *  song is running at. Reads the TransportInfo the wrapper hands the DSP. */
+   *  song is running at. Reads the TransportInfo the wrapper hands the DSP.
+   *  Call it after setParameters(), which sets the time too. */
   void syncTo(const TransportInfo& t, int denominator, NoteFlavour flavour = NoteFlavour::Straight,
               bool rightToo = true) {
     const double samples = noteLengthInSamples(t, (double) sr_, denominator, flavour);
@@ -197,10 +221,15 @@ public:
   /** How long the repeats last, for the host's tail report: the time it takes
    *  the feedback to fall to `floorDb` (a further 20 below -60 by default). */
   int tailSamples(float floorDb = -80.0f) const {
-    const float longest = target_[0] > target_[1] ? target_[0] : target_[1];
+    // The wobble reads up to its depth later than the time says.
+    float longest = 0.0f;
+    for (int c = 0; c < 2; ++c) longest = (std::max)(longest, (std::max)(target_[c], delaySamples(c)));
+    longest += modDepth_;
     if (feedback_ <= 0.0f) return (int) longest + 8;
     const float perRepeatDb = 20.0f * std::log10(feedback_); // negative
-    const float repeats = floorDb / perRepeatDb;
+    // And one more: the first comes out as loud as it went in, a whole delay
+    // later, before the feedback has had anything to do with it.
+    const float repeats = floorDb / perRepeatDb + 1.0f;
     return (int) (repeats * longest) + 8;
   }
 
@@ -209,25 +238,33 @@ public:
     running_ = true;
     const float dryL = left, dryR = right;
     lfoPhase_ += lfoInc_;
-    if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
+    if (lfoPhase_ >= 1.0) lfoPhase_ -= 1.0;
     const float depth = depthGlide_.next();
-    const float wobble = depth > 0.0f ? depth * fastmath::sinTurns(lfoPhase_) : 0.0f;
+    const float wobble = depth > 0.0f ? depth * fastmath::sinTurns((float) lfoPhase_) : 0.0f;
 
     const float outL = readHead(0, wobble);
     const float outR = readHead(1, wobble);
 
     // Loop filters: darker and cleaner on every pass.
-    const float fbL = cut_[0].hp(damp_[0].lp(outL)) * feedback_;
-    const float fbR = cut_[1].hp(damp_[1].lp(outR)) * feedback_;
+    const float feedback = feedbackGlide_.next();
+    const float fbL = cut_[0].hp(damp_[0].lp(outL)) * feedback;
+    const float fbR = cut_[1].hp(damp_[1].lp(outR)) * feedback;
 
-    if (params_.pingPong) {
+    const float cross = crossGlide_.next();
+    if (cross >= 1.0f) {
       // The input goes in on the left, and each repeat crosses over: what
       // came out of the left line goes into the right, and back again.
       line_[0].write(flushDenormal((dryL + dryR) * 0.5f + fbR));
       line_[1].write(flushDenormal(fbL));
-    } else {
+    } else if (cross <= 0.0f) {
       line_[0].write(flushDenormal(dryL + fbL));
       line_[1].write(flushDenormal(dryR + fbR));
+    } else {
+      // Switched while it plays: some of each. In one sample it was a step in
+      // both lines, heard a delay later and again in every repeat.
+      const float straight = 1.0f - cross;
+      line_[0].write(flushDenormal(straight * (dryL + fbL) + cross * ((dryL + dryR) * 0.5f + fbR)));
+      line_[1].write(flushDenormal(straight * (dryR + fbR) + cross * fbL));
     }
 
     left = mixer_[0].process(dryL, outL);
@@ -247,20 +284,12 @@ private:
       hasPending_[c] = false;
       return;
     }
-    if (mode_ == TimeChange::Glide && fadePos_[c] >= 1.0f) {
-      target_[c] = samples;
-      hasPending_[c] = false;
-      return;
-    }
-    if (fadePos_[c] < 1.0f) {
-      // Mid-fade: remember where to go next, and go there when this fade
-      // lands. The most recent request wins.
-      pending_[c] = samples;
-      hasPending_[c] = true;
-      return;
-    }
-    hasPending_[c] = false;
-    startFade(c, samples);
+    // Where to go next: readHead goes there, at once or when a running fade
+    // lands. The most recent request wins. Started from here, a DSP that sets
+    // its parameters and then syncTo()'s time in every block began a fade to
+    // the first and queued the second, and faded between the two for good.
+    pending_[c] = samples;
+    hasPending_[c] = true;
   }
   void startFade(int c, float samples) {
     if (samples == target_[c]) return;
@@ -270,8 +299,7 @@ private:
   }
 
   inline float readHead(int c, float wobble) {
-    // A time queued behind a fade that has landed: the next fade, or, in a
-    // delay switched to Glide while the fade ran, where the glide goes.
+    // A new time, and no fade running: the next fade, or where the glide goes.
     if (fadePos_[c] >= 1.0f && hasPending_[c]) {
       hasPending_[c] = false;
       if (mode_ == TimeChange::Glide) target_[c] = pending_[c];
@@ -296,12 +324,13 @@ private:
       current_[c] = target_[c];
       return line_[c].readCubic(target_[c] + wobble);
     }
-    // Two heads, equal-power. The old one keeps playing exactly what it was
-    // playing; the new one opens at the new time. Nothing is pitched.
+    // Two heads, their gains summing to one (see the file comment) and eased
+    // at both ends. The old one keeps playing exactly what it was playing; the
+    // new one opens at the new time. Nothing is pitched.
     fadePos_[c] += 1.0f / (float) (fadeSamples_ > 0 ? fadeSamples_ : 1);
     if (fadePos_[c] > 1.0f) fadePos_[c] = 1.0f;
     const float t = fadePos_[c];
-    const float gOld = std::cos(0.5f * kPi * t), gNew = std::sin(0.5f * kPi * t);
+    const float gNew = t * t * (3.0f - 2.0f * t), gOld = 1.0f - gNew;
     const float a = line_[c].readCubic(fadeFrom_[c] + wobble);
     const float b = line_[c].readCubic(target_[c] + wobble);
     current_[c] = target_[c];
@@ -318,8 +347,10 @@ private:
   DryWetMixer mixer_[2];
   Parameters params_{};
   TimeChange mode_ = TimeChange::Crossfade;
-  float sr_ = 48000.0f, feedback_ = 0.4f, modDepth_ = 0.0f, lfoInc_ = 0.0f, lfoPhase_ = 0.0f;
-  Glide depthGlide_;
+  float sr_ = 48000.0f, feedback_ = 0.4f, modDepth_ = 0.0f;
+  double lfoInc_ = 0.0, lfoPhase_ = 0.0; // in turns; a float drifts, as in Lfo
+  Glide depthGlide_, feedbackGlide_{0.4f, 0.4f};
+  Glide crossGlide_; // 0 straight, 1 ping-pong
   double glide_ = 1.0 / 4800.0;
   float target_[2] = {18000.0f, 18000.0f};
   double current_[2] = {18000.0, 18000.0};

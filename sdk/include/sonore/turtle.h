@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -112,6 +113,7 @@ struct Parser {
   const std::string& text;
   size_t pos = 0;
   std::string base;
+  bool baseIsUri = false; ///< The document's own, and no longer the directory it is in.
   Document* out = nullptr;
   int blankCounter = 0;
 
@@ -139,7 +141,7 @@ struct Parser {
     for (;;) {
       while (pos < text.size() && std::isspace((unsigned char) text[pos])) ++pos;
       if (pos < text.size() && text[pos] == '#') {
-        while (pos < text.size() && text[pos] != '\n') ++pos;
+        while (pos < text.size() && text[pos] != '\n' && text[pos] != '\r') ++pos;
         continue;
       }
       return;
@@ -150,9 +152,23 @@ struct Parser {
     const size_t n = std::strlen(word);
     if (text.compare(pos, n, word) != 0) return false;
     // A keyword has to end: "@prefixed" is not "@prefix".
-    const size_t after = pos + n;
+    size_t after = pos + n;
+    // So does "true." at the end of a statement, but "true.x:y" is a name.
+    if (after < text.size() && text[after] == '.') ++after;
     if (after < text.size() && isNameChar(text[after])) return false;
+    // "a:b" is a name in the prefix a, and not the verb a.
+    if (after < text.size() && text[after] == ':' && word[0] != '@') return false;
     return true;
+  }
+
+  /** PREFIX or BASE the way SPARQL writes them, which Turtle 1.1 allows in
+   *  any case and with no full stop after. A space has to follow: a prefix
+   *  may itself be called prefix. */
+  bool sparqlAhead(const char* word) const {
+    size_t i = 0;
+    for (; word[i]; ++i)
+      if (pos + i >= text.size() || (text[pos + i] & ~0x20) != word[i]) return false;
+    return pos + i < text.size() && std::isspace((unsigned char) text[pos + i]);
   }
 
   std::string freshBlank() { return "_:sonore" + std::to_string(++blankCounter); }
@@ -199,15 +215,37 @@ struct Parser {
     return true;
   }
 
-  /** Resolve a relative reference against the base, the way a bundle's own
-   *  file references are written: <plugin.ttl> beside the manifest. Only the
-   *  cases an LV2 bundle produces -- absolute URIs pass through, everything
-   *  else is appended to the base directory. */
-  std::string resolve(const std::string& ref) const {
-    if (ref.find("://") != std::string::npos) return ref;
-    if (!ref.empty() && ref.find(':') != std::string::npos && ref[0] != '.' && ref[0] != '/')
-      return ref; // urn:, mailto:, and anything else already absolute
+  /** Resolve a relative reference against the base: the directory the document
+   *  is in, for <plugin.ttl> beside the manifest, until the document names a
+   *  base of its own. That one is a URI, and only its last segment gives way. */
+  std::string resolve(std::string ref) const {
+    // A scheme: http:, urn:, mailto:. A colon further in is a part of the name.
+    const size_t end = ref.find_first_of(":/?#");
+    if (end != std::string::npos && end > 0 && ref[end] == ':') return ref;
     if (base.empty()) return ref;
+    if (baseIsUri) {
+      const std::string whole = base.substr(0, base.find('#'));
+      if (ref.empty() || ref[0] == '#') return whole + ref;
+      const std::string path = whole.substr(0, whole.find('?'));
+      if (ref[0] == '?') return path + ref;
+      const size_t scheme = path.find("://");
+      if (ref.compare(0, 2, "//") == 0) return path.substr(0, scheme == std::string::npos ? 0 : scheme + 1) + ref;
+      const size_t root = scheme == std::string::npos ? 0 : path.find('/', scheme + 3); // where the host's name ends
+      if (ref[0] == '/') return path.substr(0, root) + ref;
+      if (root == std::string::npos) return path + "/" + ref;
+      std::string folder = path.substr(0, path.rfind('/') + 1);
+      if (ref == "." || ref == "..") ref += '/';
+      for (;;) {
+        if (ref.compare(0, 2, "./") == 0) {
+          ref.erase(0, 2);
+        } else if (ref.compare(0, 3, "../") == 0) {
+          ref.erase(0, 3);
+          if (folder.size() > root + 1) folder.erase(folder.rfind('/', folder.size() - 2) + 1);
+        } else {
+          return folder + ref;
+        }
+      }
+    }
     if (ref.empty()) return base;
     std::string prefix = base;
     if (!prefix.empty() && prefix.back() != '/' && prefix.back() != '\\') prefix += '/';
@@ -248,9 +286,24 @@ struct Parser {
     prefix = text.substr(start, pos - start);
     ++pos; // ':'
     std::string local;
-    while (pos < text.size() && isNameChar(text[pos])) local += text[pos++];
+    // Only the first colon divides a name: ui::idle is ":idle" in ui. And a
+    // backslash lets in what would otherwise end it. All 72 of the Guitarix
+    // bundles write the first, and none of them could be hosted.
+    size_t afterEscape = 0;
+    while (pos < text.size()) {
+      if (text[pos] == '\\' && pos + 1 < text.size() && text[pos + 1] != '\0' &&
+          std::strchr("_~.-!$&'()*+,;=/?#@%", text[pos + 1])) {
+        local += text[pos + 1];
+        pos += 2;
+        afterEscape = local.size();
+      } else if (isNameChar(text[pos]) || text[pos] == ':') {
+        local += text[pos++];
+      } else {
+        break;
+      }
+    }
     // A trailing dot belongs to the statement, not the name.
-    while (!local.empty() && local.back() == '.') {
+    while (local.size() > afterEscape && local.back() == '.') {
       local.pop_back();
       --pos;
     }
@@ -424,6 +477,10 @@ struct Parser {
       pos += 2;
       std::string label;
       while (pos < text.size() && isNameChar(text[pos])) label += text[pos++];
+      while (!label.empty() && label.back() == '.') { // the statement's, as after a name
+        label.pop_back();
+        --pos;
+      }
       *value = "_:" + label;
       return true;
     }
@@ -492,8 +549,12 @@ struct Parser {
 
       skipSpace();
       if (peek() == ';') {
-        ++pos;
-        // "a ; b ; ." is legal: an empty predicate slot just ends the list.
+        // "a ; b ; ." is legal, and so is "a ;; b": with nothing between them,
+        // or after the last, they are one.
+        while (peek() == ';') {
+          ++pos;
+          skipSpace();
+        }
         continue;
       }
       return true;
@@ -501,8 +562,9 @@ struct Parser {
   }
 
   bool parseDirective() {
-    if (literalAhead("@prefix")) {
-      pos += 7;
+    const bool sparql = peek() != '@'; // Only Turtle's own ends with a full stop.
+    if (sparql ? sparqlAhead("PREFIX") : literalAhead("@prefix")) {
+      pos += sparql ? 6 : 7;
       skipSpace();
       std::string prefix;
       while (pos < text.size() && text[pos] != ':') prefix += text[pos++];
@@ -512,17 +574,22 @@ struct Parser {
       std::string uri;
       if (!parseUriRef(&uri)) return false;
       out->prefixes[prefix] = uri;
+      if (sparql) return true;
       skipSpace();
       if (peek() != '.') return false;
       ++pos;
       return true;
     }
-    if (literalAhead("@base")) {
-      pos += 5;
+    if (sparql ? sparqlAhead("BASE") : literalAhead("@base")) {
+      pos += sparql ? 4 : 5;
       skipSpace();
       std::string uri;
       if (!parseUriRef(&uri)) return false;
+      // Not for <>, which is the base there was: taken for a URI, the bundle's
+      // directory gave way as a last segment, and its files were beside it.
+      if (uri != base) baseIsUri = true;
       base = uri;
+      if (sparql) return true;
       skipSpace();
       if (peek() != '.') return false;
       ++pos;
@@ -532,18 +599,16 @@ struct Parser {
   }
 
   bool run() {
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) pos = 3; // the mark some editors begin a file with
     for (;;) {
       skipSpace();
       if (atEnd()) return true;
 
-      if (peek() == '@') {
+      if (peek() == '@' || sparqlAhead("PREFIX") || sparqlAhead("BASE")) {
         if (!parseDirective()) return false;
         continue;
       }
-      // SPARQL-style PREFIX/BASE, which some tools emit. Refused rather than
-      // silently ignored: a document whose prefixes were skipped parses into
-      // triples with the wrong URIs, which is worse than not parsing.
-      if (literalAhead("PREFIX") || literalAhead("BASE") || literalAhead("GRAPH")) return false;
+      if (literalAhead("GRAPH")) return false; // TriG, which this is not
 
       std::string subject, datatype;
       bool isLiteral = false;
@@ -561,7 +626,8 @@ struct Parser {
 } // namespace detail
 
 /** Parse a Turtle document. `baseUri` resolves relative references -- for a
- *  bundle, the directory the file lives in. */
+ *  bundle, the directory the file lives in, with or without its last slash --
+ *  until the document names a base of its own. */
 inline bool parse(const std::string& text, const std::string& baseUri, Document* out) {
   if (!out) return false;
   out->triples.clear();

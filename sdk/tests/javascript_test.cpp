@@ -35,6 +35,8 @@ static constexpr size_t kDebugRoom = 1;
 #include <thread>
 #include <vector>
 
+#include "colliding_names.h"
+
 #if defined(_WIN32)
 #include <psapi.h>
 #if defined(_MSC_VER)
@@ -169,6 +171,14 @@ static const Case kLanguage[] = {
     {R"~(Math.max(...[1, 5, 3], 2))~", R"~(5)~"},
     {R"~([..."ab", ...[1, [2]]])~", R"~(["a","b",1,[2]])~"},
     {R"~(function cnt() { return arguments.length; } cnt(1, 2, 3))~", R"~(3)~"},
+    // `arguments` in a default value, which is worked out before the body runs;
+    // a parameter of that name is the parameter.
+    {R"~(function len(n = arguments.length) { return n; } function first(a, b = arguments[0]) { return [b, arguments.length]; } [len(), len(undefined, 2), first(3)])~",
+     R"~([0,2,[3,1]])~"},
+    {R"~(function viaArrow(a, b = () => arguments[0]) { return b(); } var om = {m(a, b = arguments.length) { return b; }}; [viaArrow(1), om.m(5)])~",
+     R"~([1,1])~"},
+    {R"~(function own(a, arguments) { return arguments; } function rest(a, ...arguments) { return arguments; } function dflt(arguments = 7) { return arguments; } function v(a = arguments.length) { var arguments; return [a, arguments.length]; } [own(1, 2), rest(1, 2, 3), dflt(), v()])~",
+     R"~([2,[2,3],7,[0,0]])~"},
     {R"~(var obj = {v: 4, get() { return this.v; }}; [obj.get(), obj.get.call({v: 9})])~", R"~([4,9])~"},
     {R"~(function sum3(a, b, c) { return a + b + c; } [sum3.apply(null, [1, 2, 3]), sum3.bind(null, 10)(1, 2)])~", R"~([6,13])~"},
     {R"~(var named = function () {}; var arrow = () => 1; [named.name, arrow.name, (function (a, b) {}).length])~",
@@ -236,6 +246,13 @@ x')~"},
 q"\ABC')~"},
     {R"~(String.fromCharCode(72, 105) + "." + ["\u00e9\u00df".toUpperCase(), "\u03a9\u0416".toLowerCase()])~",
      R"~('Hi.ÉSS,ωж')~"},
+    // Every letter of modern Greek, Cyrillic and Romanian, and the sigma that ends a word.
+    {R"~(["\u03cd \u03cc \u03ac \u03ad \u03ae \u03af \u03ce \u03ca \u03cb \u0491 \u0219 \u021b".toUpperCase(), "\u038e \u038c \u0386 \u0388 \u0389 \u038a \u038f \u03aa \u03ab \u0490 \u0218 \u021a".toLowerCase()])~",
+     R"~(["Ύ Ό Ά Έ Ή Ί Ώ Ϊ Ϋ Ґ Ș Ț","ύ ό ά έ ή ί ώ ϊ ϋ ґ ș ț"])~"},
+    {R"~(var ch = 0, from = [0x218, 0x386, 0x3b1, 0x400], to = [0x21b, 0x3af, 0x3ce, 0x52f]; for (var u = 0; u < 4; u++) for (var c = from[u]; c <= to[u]; c++) ch = (ch * 31 + String.fromCharCode(c).toUpperCase().charCodeAt(0) * 7 + String.fromCharCode(c).toLowerCase().charCodeAt(0)) % 1000003; ch)~",
+     R"~(508452)~"},
+    {R"~(["\u0390\u03b0".toUpperCase().length, "\u039f\u0394\u039f\u03a3 \u03a3\u0391\u03a3. \u03a3, \u0391\u03a3'\u0391 a\u03a3".toLowerCase()])~",
+     R"~([6,"οδος σας. σ, ασ'α aς"])~"},
     {R"~(["b", "a", "C", "\u00e9", "B"].sort())~", R"~(["B","C","a","b","é"])~"},
     // Arrays.
     {R"~(var ar = [1, 2]; ar.push(3, 4); var popped = ar.pop(); [ar, popped, ar.length])~", R"~([[1,2,3],4,3])~"},
@@ -304,6 +321,15 @@ q"\ABC')~"},
     {R"~(JSON.stringify({toJSON() { return {t: 1}; }}) + JSON.stringify("\ud800"))~", R"~('{"t":1}"\ud800"')~"},
     {R"~(var parsed = JSON.parse('{"z": 1, "a": [1, 2, {"b": null}], "s": "\\u00e9\\n", "n": -1.5e2}'); [Object.keys(parsed), parsed.a[2].b, parsed.s.length, parsed.n])~",
      R"~([["z","a","s","n"],null,2,-150])~"},
+    {R"~(JSON.parse('{"a":[1,2,{"b":3}],"c":"x"}', function (k, v) { return typeof v === "number" ? v * 2 : v; }))~",
+     R"~({"a":[2,4,{"b":6}],"c":"x"})~"},
+    {R"~(var seenKeys = []; JSON.parse('{"a":[1,{"b":3}],"10":1}', function (k, v) { seenKeys.push(k); return v; }); seenKeys)~",
+     R"~(["10","0","b","1","a",""])~"},
+    {R"~(JSON.parse('{"a":1,"b":{"c":"d"},"e":2}', function (k, v) { return typeof v === "number" ? undefined : v; }))~",
+     R"~({"b":{"c":"d"}})~"},
+    {R"~(JSON.parse('[1,2,3]', function (k, v) { if (k === "0") this.length = 1; return v; }))~", R"~([1])~"},
+    {R"~(var fe = []; for (var it of [undefined, null, "ab", 5, ""]) { try { fe.push(Object.keys(Object.fromEntries(it)).length); } catch (e) { fe.push(e.name); } } fe)~",
+     R"~(["TypeError","TypeError","TypeError","TypeError",0])~"},
     {R"~(var jt = []; for (var bad of ["{a:1}", "[1,]", "01", "\"\\x\"", "", "[1] x"]) { try { JSON.parse(bad); jt.push("ok"); } catch (e) { jt.push(e.name); } } jt)~",
      R"~(["SyntaxError","SyntaxError","SyntaxError","SyntaxError","SyntaxError","SyntaxError"])~"},
     {R"~(var cyc = {}; cyc.me = cyc; var cy; try { JSON.stringify(cyc); } catch (e) { cy = e.name; } cy)~", R"~('TypeError')~"},
@@ -316,6 +342,32 @@ var asi = 1 /* inline */
 var asi2 = asi
 + 1
 asi2)~", R"~(2)~"},
+    // delete through an optional chain, which said true and deleted nothing.
+    {R"~(var od = {a: {b: 1, c: {d: 2}}, e: 3, f: [4]}; [delete od?.a?.b, delete od?.a.c.d, delete od?.['e'], delete (od?.f)?.[0], delete od?.none?.x[od.f = 5], od])~", R"~([true,true,true,true,true,{"a":{"c":{}},"f":[null]}])~"},
+    {R"~(var on = null, ocalls = 0, of = {g() { ocalls++; return {h: 1}; }}; [delete on?.x, delete on?.x.y.z, delete of?.g(), delete of.g?.().h, ocalls, of])~", R"~([true,true,true,true,2,{}])~"},
+    {R"~(var ot = []; for (var oe of ['delete on.x', 'delete on?.x.y', '({a: null}).a?.b', 'delete ({a: null})?.a.b']) { try { ot.push(eval('var on = null; ' + oe)); } catch (e) { ot.push(e.name); } } ot)~", R"~(["TypeError",true,null,"TypeError"])~"},
+    // A frozen object takes no new property, and an array is frozen too.
+    {R"~(var fo = Object.freeze({a: 1, n: {k: 1}}); fo.b = 2; fo['c'] = 3; fo.a = 4; fo.n.k = 5; [fo, delete fo.a, delete fo.zz])~", R"~([{"a":1,"n":{"k":5}},false,true])~"},
+    {R"~(var fa = Object.freeze([1, 2, 3]); fa[0] = 9; fa[7] = 9; fa.length = 0; fa.length = -1; fa.x = 1; [fa, delete fa[0], delete fa[9], fa.x === undefined, fa.length])~", R"~([[1,2,3],false,true,true,3])~"},
+    {R"~(var fr = Object.freeze([2, 1, 3]), ft = []; for (var fm of [a => a.push(4), a => a.pop(), a => a.shift(), a => a.unshift(0), a => a.splice(0, 1), a => a.sort(), a => a.reverse(), a => a.fill(0), a => Object.assign(a, [7]), a => a.fill(0, 2, 2)]) { try { fm(fr); ft.push(0); } catch (e) { ft.push(e.name); } } [fr, ft.filter(n => n === 'TypeError').length, ft[9]])~", R"~([[2,1,3],9,0])~"},
+    {R"~(function FF() {} Object.freeze(FF); FF.x = 1; FF.prototype = {y: 1}; [typeof FF.x, FF.prototype.y === undefined, new FF() instanceof FF])~", R"~(["undefined",true,true])~"},
+    {R"~(var fs = Object.freeze({a: 1}), fe2 = []; for (var src of [{b: 1}, {a: 1}, {}]) { try { Object.assign(fs, src); fe2.push('ok'); } catch (e) { fe2.push(e.name); } } [fs, fe2, Object.assign({}, fs, {a: 2}), Object.freeze([1]).concat(2)])~", R"~([{"a":1},["TypeError","TypeError","ok"],{"a":2},[1,2]])~"},
+    // Text that is not ASCII read by index, on both sides of every 128th unit
+    // and through the middle of a pair.
+    {R"~(var ui = "ab\u00e9,\ud83d\ude00c".repeat(90), uh = 7; for (var i = 0; i < ui.length; i++) uh = (uh * 31 + ui.charCodeAt(i) + ui[i].length + ui.at(-1 - i).charCodeAt(0)) | 0; [ui.length, uh])~", R"~([630,1793743143])~"},
+    {R"~(var up = "\u00e9" + "\ud83d\ude00".repeat(200); [up.charCodeAt(128), up.charCodeAt(256), up.codePointAt(255), up[128] + up[129] === "\ud83d\ude00".slice(1) + "\ud83d", up.slice(127, 131) === "\ud83d\ude00\ud83d\ude00", up.slice(128, 130).length, up.substring(400, 390).length, up.charAt(401)])~", R"~([56832,56832,128512,true,true,2,10,""])~"},
+    {R"~(var us = "x".repeat(3000) + "\u20ac;" + "y".repeat(3000) + ";\u20ac"; [us.indexOf(";"), us.indexOf(";", 3002), us.indexOf("\u20ac", 3001), us.lastIndexOf(";"), us.lastIndexOf(";", 6001), us.lastIndexOf("x"), us.lastIndexOf("\u20ac", 5), us.indexOf("y".repeat(2999), 3003), us.indexOf("z"), us.startsWith("\u20ac;y", 3000), us.endsWith(";\u20ac"), us.endsWith("\u20ac;", 3002), us.indexOf("", 9999)])~", R"~([3001,6002,6003,6002,3001,2999,-1,3003,-1,true,true,true,6004])~"},
+    // A function in a block is a var outside it too, once its declaration
+    // runs -- but not where a let, const or parameter of its name is in the
+    // way: it overwrote the let and the parameter, and threw at the const.
+    {R"~(let bf = 1; { function bf() {} } const bs = 2; if (true) { function bs() {} } [typeof bf, bs])~", R"~(["number",2])~"},
+    {R"~(function bp(a) { { function a() {} } return typeof a; } function bl() { { function q() {} } let q = 1; return q; } [bp(5), bl()])~", R"~(["number",1])~"},
+    {R"~(function bn() { let r = []; { let q = 1; { function q() {} } r.push(typeof q); } for (let q of [2]) { { function q() {} } r.push(typeof q); } switch (1) { case 1: let q = 3; { function q() {} } r.push(typeof q); } r.push(typeof q); return r; } bn())~", R"~(["number","number","number","undefined"])~"},
+    {R"~(function bc() { let r; try { throw 5; } catch (e) { { function e() {} } r = typeof e; } return [r, typeof e]; } bc())~", R"~(["number","function"])~"},
+    {R"~(function bh() { let r = [typeof w]; while (true) { function w() { return 8; } break; } r.push(w()); return r; } bh())~", R"~(["undefined",8])~"},
+    {R"~(var br = 1, bk = []; switch (2) { case 1: function br() {} } bk.push(typeof br); { br = 2; function br() {} } bk.push(typeof br); { function br() {} br = 3; } bk.push(typeof br); bk)~", R"~(["number","number","function"])~"},
+    {R"~(if (1) function bi() { return 5; } if (0) function bj() {} else function bj() { return 6; } [bi(), bj()])~", R"~([5,6])~"},
+    {R"~(const bg = 1; function bo() { { function bg() {} } return typeof bg; } [bo(), bg])~", R"~(["function",1])~"},
     {R"~(function noAsi() { return
   42; } noAsi())~", R"~(undefined)~"},
     {R"~(var cv = 1; if (cv) { "then"; } else { "else"; })~", R"~('then')~"},
@@ -471,10 +523,122 @@ static void natives() {
             js.callFunctionObject(JsVar(self), stored, {7}).toString() == "got 7 via callback",
         "a script's callback is called from C++ with a chosen this");
 
+  // The callback that lets go of itself, or of what it was called with, while
+  // it runs: the plugin's variables held the last references.
+  {
+    JavascriptEngine engine;
+    JsVar callback, owner;
+    std::vector<JsVar> given;
+    std::vector<std::string> said;
+    engine.registerNativeFunction("onTick", [&](const JsVar::NativeFunctionArgs& a) {
+      callback = a[0];
+      owner = JsVar();
+      given.clear();
+      given.shrink_to_fit();
+      return JsVar();
+    });
+    engine.registerNativeFunction("say", [&said](const JsVar::NativeFunctionArgs& a) {
+      said.push_back(a[0].toString());
+      return JsVar();
+    });
+    int good = 0;
+    // The text differs each time, and nothing else keeps its syntax tree.
+    for (int i = 0; i < 20; ++i) {
+      engine.execute("onTick(function (n) { onTick(null); var after = []; for (var i = 0; i < 50; i++) after.push('" +
+                     std::to_string(i) + "' + i); say(this.tag + n + arguments[1] + after[49]); return after.length; })");
+      const auto tagged = std::make_shared<DynamicObject>();
+      tagged->setProperty("tag", "one-shot ");
+      owner = JsVar(tagged);
+      given = {JsVar(i), "a text long enough to be on the heap by itself"};
+      JavascriptEngine::Result once;
+      const JsVar answer = engine.callFunctionObject(owner, callback, given, &once);
+      if (once.wasOk() && answer.toInt() == 50 && callback.isNull() && said.size() == (size_t) i + 1 &&
+          said.back() == "one-shot " + std::to_string(i) + "a text long enough to be on the heap by itself" +
+                             std::to_string(i) + "49")
+        ++good;
+    }
+    check(good == 20, "a callback may clear the variable that holds it, and its this and arguments, while it runs");
+    given = {"kept", "also a text long enough to be on the heap by itself"};
+    engine.execute("function named(a, b) { onTick(null); return a + b + arguments.length; }");
+    check(engine.callFunction("named", given).toString() ==
+              "keptalso a text long enough to be on the heap by itself2",
+          "and callFunction's arguments may go the same way");
+    auto object = std::make_shared<DynamicObject>();
+    object->setMethod("last", [&](const JsVar::NativeFunctionArgs& a) {
+      given.clear();
+      given.shrink_to_fit();
+      return a[1];
+    });
+    given = {1, "a third text long enough to be on the heap by itself"};
+    check(object->invokeMethod(JsVar(object), "last", given).toString() ==
+              "a third text long enough to be on the heap by itself",
+          "...and invokeMethod's");
+  }
+
   // Globals and lexical bindings persist across executes.
   js.execute("let persistent = 41;");
   check(js.evaluate("persistent + 1").toInt() == 42, "a top-level let persists to the next call");
   check(js.getRootObject()->getProperty("counter").toInt() == 3, "a global var lives on the root object");
+
+  // A script edited and run again in the same engine, its const now a function
+  // or a var: the old const hid the new one, and the run said it was fine.
+  {
+    JavascriptEngine engine;
+    engine.execute("const curve = x => x * 2; let level = 5, other = 1; const wet = 1;");
+    const bool ran = engine.execute("function curve(x) { return x * 100; } var level; var wet = 2;").wasOk();
+    check(ran && engine.callFunction("curve", {3}).toInt() == 300 && engine.evaluate("curve(3)").toInt() == 300 &&
+              engine.evaluate("[level, wet, other]").toJsonString() == "[5,2,1]",
+          "a const or let declared again as a function or a var is replaced by it");
+    check(engine.execute("const curve = x => x + 1;").wasOk() && engine.callFunction("curve", {3}).toInt() == 4,
+          "and back again");
+    engine.execute("if (true) { function curve() {} function other() {} }");
+    check(engine.callFunction("curve", {3}).toInt() == 4 && engine.evaluate("other").toInt() == 1,
+          "a function in a block does not replace an earlier program's let or const");
+    const char* evals = "let r = []; for (const code of ['var level2 = 2', 'function level2() {}', 'var fine = 3'])"
+                        " try { eval(code); r.push('ok'); } catch (e) { r.push(e.name + ': ' + e.message); }"
+                        " r.push(level2); r.join('; ')";
+    engine.execute("let level2 = 1;");
+    check(engine.evaluate(evals).toString() ==
+              "SyntaxError: Identifier 'level2' has already been declared; "
+              "SyntaxError: Identifier 'level2' has already been declared; ok; 1",
+          "eval declaring a let's name again is a SyntaxError, as in node");
+    check(engine.evaluate("let own = 0; eval('let once = 1; const own = 5; function peek() { return once + own; } once');"
+                          " eval('var once = 2; once') * 100 + peek() * 10 + own").toInt() == 260,
+          "eval's own let and const end with it, so another eval may use the name");
+    // Many at once: each name taken out alone would move all the others.
+    std::string lets, vars;
+    for (int i = 0; i < 60000; ++i) {
+      lets += "let m" + std::to_string(i) + "=" + std::to_string(i) + ";";
+      vars += "var m" + std::to_string(i) + ";";
+    }
+    engine.maximumExecutionTime = 600;
+    engine.maximumMemoryBytes = (size_t) 256 << 20;
+    engine.execute(lets);
+    check(engine.execute(vars).wasOk() && engine.evaluate("m0 + m59999").toInt() == 59999 &&
+              engine.getRootObject()->getProperty("m777").toInt() == 777,
+          "and so for sixty thousand names in one program");
+  }
+
+  // Object.freeze is for scripts: C++ may still change what one has frozen.
+  {
+    JavascriptEngine engine;
+    const JsVar scale = engine.evaluate("var scale = Object.freeze([0, 2, 4]); scale");
+    const JsVar set = engine.evaluate("var set = Object.freeze({a: 1}); set");
+    set.getDynamicObject()->setProperty("a", 2);
+    set.getDynamicObject()->setProperty("b", 3);
+    scale.getArray()->push_back(5);
+    set.getDynamicObject()->setMethod("m", [](const JsVar::NativeFunctionArgs&) { return JsVar(1); });
+    engine.execute("set.a = 9; set.b = 9; set.c = 9; set.m = 9; delete set.b; delete set.m; scale[0] = 9;");
+    check(engine.evaluate("[set, scale, set.m()]").toJsonString() == R"([{"a":2,"b":3},[0,2,4,5],1])",
+          "C++ changes a frozen object and a frozen array, a script does not");
+    engine.getRootObject()->setProperty("copy", scale.clone());
+    check(engine.execute("copy.push(1)").getErrorMessage() ==
+              "TypeError: Array.prototype.push called on a frozen array",
+          "clone() of a frozen array is frozen, as an object's is");
+    check(engine.evaluate("['b', 'a'].remove(1), Object.freeze(['b', 'a']).remove('c')").isUndefined() &&
+              engine.execute("Object.freeze(['b', 'a']).remove('a')").failed(),
+          "and remove says so when it has something to remove");
+  }
 
   // console.log, through the hook.
   std::vector<std::string> lines;
@@ -600,6 +764,73 @@ static void limits() {
     check(js.evaluate("1 + 1").toInt() == 2, "and the engine runs the next script normally");
   }
   {
+    // Declaring is no step of the script, so no limit sees it: every name was
+    // looked for among all those before it, and a megabyte of them ran for the
+    // better part of a minute under a limit of a second.
+    const auto many = [](const char* before, const char* each, const char* after, int n) {
+      std::string code = before;
+      for (int i = 0; i < n; ++i) {
+        std::string one = each;
+        for (size_t at; (at = one.find('#')) != std::string::npos;) one.replace(at, 1, std::to_string(i));
+        code += one;
+      }
+      return code + after;
+    };
+    const char* kinds[][3] = {{"", "let a#=#;", "a7+a149998"},
+                              {"function f(){", "var a#=#;", "return a7+a149998}f()"},
+                              {"{", "function a#(){return #}", "a7()+a149998()}"},
+                              {"function g(", "a#,", "z){return a7===undefined&&z===undefined?150005:0}g(1)"}};
+    int good = 0;
+    double longest = 0.0;
+    for (const auto& k : kinds) {
+      JavascriptEngine js;
+      js.maximumMemoryBytes = (size_t) 256 << 20;
+      js.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      JavascriptEngine::Result r;
+      const std::string code = many(k[0], k[1], k[2], 150000);
+      const auto t0 = std::chrono::steady_clock::now();
+      const JsVar sum = js.evaluate(code, &r);
+      longest = (std::max)(longest, secondsSince(t0));
+      if (r.wasOk() && sum.toInt() == 150005) ++good;
+      else std::printf("    %s%s -> %s\n", k[0], k[1], r.getDescription().c_str());
+    }
+    std::printf("  ---- 150,000 names in one scope: %.2f s at most ----\n", longest);
+    check(good == 4, "150,000 variables, functions or parameters in one scope are each found again");
+
+    // And names chosen to share a bucket of MSVC's std::hash, which ran for 45
+    // seconds against a limit of one: as variables, and as an object's keys.
+    std::string code, keys = "var o = {";
+    for (const std::string& name : collidingNames64()) {
+      code += "var " + name + ";";
+      keys += name + ":1,";
+    }
+    keys += "last:2};";
+    for (const std::string* script : {&code, &keys}) {
+      JavascriptEngine engine;
+      const auto began = std::chrono::steady_clock::now();
+      const JavascriptEngine::Result r = engine.execute(*script);
+      const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+      std::printf("  ---- 65,536 names with one hash: %.2f s ----\n", took);
+      check(r.wasOk() && took < 5.0, "names with one hash between them are kept apart as fast as any others");
+    }
+#if defined(_DEBUG)
+    const double limit = 25.0; // a hundred times slower to begin with
+#else
+    const double limit = 8.0;
+#endif
+    check(longest < limit, "...without comparing each with every other, which took 40 s and more");
+    JavascriptEngine js;
+    JavascriptEngine::Result r;
+    js.evaluate(many("{", "const a#=#;", "b=1;let b}", 40), &r);
+    check(r.failed() && r.getErrorMessage().find("before initialization") != std::string::npos,
+          "among many names one is still not there before its declaration");
+    js.evaluate(many("{", "const a#=#;", "a33=1}", 40), &r);
+    check(r.failed() && r.getErrorMessage().find("constant") != std::string::npos, "...and a constant is still one");
+    check(js.evaluate(many("var fs=[];for(let i=0,", "a#=#,", "z=0;i<3;i++)fs.push(function(){return i+a30});fs[0]()*100+fs[2]()", 40))
+                  .toInt() == 3032,
+          "...and every turn of a loop still has its own");
+  }
+  {
     JavascriptEngine js;
     JavascriptEngine::Result r;
     js.evaluate("function down(n) { return n == 0 ? 0 : 1 + down(n - 1); } down(200)", &r);
@@ -660,6 +891,37 @@ static void limits() {
       if (!rs.wasOk() || took >= 3) std::printf("    %s in %.2f s\n", v.toString().c_str(), took);
     }
 
+    // Reading text by index, or looking for the next comma, decoded all of it
+    // each time as soon as one character was not ASCII: a loop over 40,000
+    // took seconds, and over 100,000 met the time limit.
+    {
+      JavascriptEngine jsi;
+      jsi.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      jsi.execute("var ascii = 'abc,'.repeat(50000), accented = '\xC3\xA9" "bc,'.repeat(50000);"
+                  "function walk(s) { var n = 0, i; for (i = 0; i < s.length; i++) n += s[i] === ',' ? 1 : 0;"
+                  " for (i = 0; i < s.length; i++) n += s.charCodeAt(i) === 44 ? 1 : 0;"
+                  " for (i = s.length; i-- > 0;) n += s.charAt(i) === ',' ? 1 : 0;"
+                  " for (i = 0; i < s.length; i += 4) n += s.slice(i, i + 4).length;"
+                  " for (i = s.indexOf(','); i >= 0; i = s.indexOf(',', i + 1)) n++;"
+                  " for (i = s.lastIndexOf(','); i > 3; i = s.lastIndexOf(',', i - 1)) n++;"
+                  " return n; }");
+      const size_t before = jsi.getMemoryUsage();
+      JavascriptEngine::Result ri;
+      auto t0 = std::chrono::steady_clock::now();
+      const int plain = jsi.evaluate("walk(ascii)", &ri).toInt();
+      const double tookPlain = secondsSince(t0);
+      t0 = std::chrono::steady_clock::now();
+      const int odd = jsi.evaluate("walk(accented)", &ri).toInt();
+      const double took = secondsSince(t0);
+      const size_t kept = jsi.getMemoryUsage() - before;
+      check(plain == 449999 && odd == plain && took < tookPlain * 30 + 1,
+            "200,000 characters read by index take about as long with accents as without");
+      if (took >= tookPlain * 30 + 1) std::printf("    %.2f s against %.2f s\n", took, tookPlain);
+      check(kept > 0 && kept < 40000, "and what makes them so is small, and charged");
+      jsi.execute("accented = null;");
+      check(jsi.getMemoryUsage() < before, "...and given back with the text");
+    }
+
     // A replacement's $`, $' and $& each copy part of the subject, and the
     // piece was made in full before its length was looked at: "$`" x 1000
     // after a megabyte asked for 2 GB (3.3 GB at the peak) under a 64 MB
@@ -685,6 +947,54 @@ static void limits() {
       check(rr.failed() && rr.getErrorMessage() == "Execution timed-out" && took < 3,
             "and a million empty $& at each of a thousand matches end at the time limit");
       if (took >= 3) std::printf("    %s in %.2f s\n", rr.getDescription().c_str(), took);
+    }
+
+    // One step of a script that does a great deal without making anything:
+    // flat() of [x, x] nested 33 deep around an empty array is eight billion
+    // visits, and comparing thousands of long strings reads gigabytes. Each
+    // ran to its end whatever the limit, deaf to stop().
+    {
+      const char* setup =
+          "var x = []; for (var i = 0; i < 33; i++) x = [x, x];"
+          // Two strings that differ at the end, and many references to them.
+          "var p = 'a'.repeat(4000000), s = p + 'b', t = p + 'c', z = 'z', many = new Array(200000).fill(s);"
+          "var u = '\\u00e9' + p + 'b', v = '\\u00e9' + p + 'c', mixed = [];"
+          "for (var i = 0; i < 100000; i++) mixed.push(i % 2 ? u : v);"
+          "var o = {}; for (var i = 0; i < 100000; i++) o['k' + i] = undefined; var os = new Array(100000).fill(o);"
+          "var list = []; for (var i = 0; i < 300000; i++) list.push(i);"
+          "var into = Object.assign({}, o);";
+      const char* steps[] = {"x.flat(Infinity)", "[x].flatMap(function (y) { return y.flat(40); })", "many.indexOf(t)",
+                             "many.lastIndexOf(t)", "many.includes(t)", "many.contains(t)", "many.remove(t)",
+                             "mixed.sort()", "JSON.stringify(os)", "JSON.stringify(1, list)",
+                             // ...and steps of a script that each read or make megabytes.
+                             "Object.assign(into, ...os)", "for (;;) u.slice(1)", "for (;;) u.startsWith(u)",
+                             "for (var k in o) delete o[k]"};
+      JavascriptEngine jsw;
+      jsw.maximumExecutionTime = 600; // a sanitizer build is many times slower
+      jsw.maximumMemoryBytes = (size_t) 512 << 20;
+      const JavascriptEngine::Result made = jsw.execute(setup);
+      if (made.failed()) std::printf("    %s\n", made.getDescription().c_str());
+      jsw.maximumExecutionTime = 0.05;
+      int ended = 0;
+      for (const char* step : steps) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const JavascriptEngine::Result rw = jsw.execute(step);
+        const double took = secondsSince(t0);
+        if (rw.failed() && rw.getErrorMessage() == "Execution timed-out" && took < 3) ++ended;
+        else std::printf("    %s -> %s in %.2f s\n", step, rw.getDescription().c_str(), took);
+      }
+      check(made.wasOk() && ended == 14, "a built-in that works long and makes nothing ends at the time limit");
+      std::string many;
+      for (int i = 0; i < 20000; ++i) many += "case t:";
+      const auto t0 = std::chrono::steady_clock::now();
+      const JavascriptEngine::Result rw = jsw.execute("switch (s) {" + many + "}");
+      check(rw.failed() && rw.getErrorMessage() == "Execution timed-out" && secondsSince(t0) < 3,
+            "and so does a switch that compares thousands of long strings");
+      jsw.maximumExecutionTime = 600;
+      check(jsw.evaluate("[many.length, many[199999] === s, many.indexOf(s), [[1, [2]], [], [[3]]].flat(Infinity).join(),"
+                         " ['b', 'a', 'b', 'c'].sort().join(), mixed.length].join(' ')")
+                    .toString() == "200000 true 0 1,2,3 a,b,b,c 100000",
+            "...with the arrays as they were");
     }
 
     // for-in, and Object.keys, values, entries and spread, made every index
@@ -900,6 +1210,28 @@ static void limits() {
     check(after < ((size_t) 2 << 20), "and nothing of them is left after a collection");
   }
   {
+    // Full is not stuck. An object's storage doubles, and that step used to
+    // take the engine well past its limit, after which nothing ran: not even
+    // the assignment that lets the object go. Whether it did depended on
+    // where the doubling fell, so many limits and kinds of property are tried.
+    int stuck = 0, tried = 0, over = 0;
+    for (size_t mb = 2; mb <= 16; mb += 2) {
+      for (const char* body : {"o['key' + i] = i", "o[i + 'k'] = null", "o['a longer key than the others ' + i] = i",
+                               "o['k' + i] = {}", "o['k' + i] = [i]"}) {
+        JavascriptEngine js;
+        js.maximumMemoryBytes = mb << 20;
+        const JavascriptEngine::Result r = js.execute(std::string("var o = {}; for (var i = 0; ; i++) ") + body + ";");
+        const size_t held = js.getMemoryUsage();
+        ++tried;
+        if (!r.failed() || held > js.maximumMemoryBytes + js.maximumMemoryBytes / 16) ++over;
+        if (js.execute("o = null;").failed() || js.evaluate("2 + 2").toInt() != 4) ++stuck;
+      }
+    }
+    std::printf("       %d engines filled: %d went well past the limit, %d stuck\n", tried, over, stuck);
+    check(over == 0, "a growing object stops at maximumMemoryBytes");
+    check(stuck == 0, "and letting go of it still works in a full engine");
+  }
+  {
     // stop() from another thread.
     JavascriptEngine js;
     js.maximumExecutionTime = 60;
@@ -922,6 +1254,26 @@ static void limits() {
     check(r.failed() && r.getErrorMessage() == "Interrupted" && took < 5, "stop() from another thread interrupts a running script");
     check(js.evaluate("n > 0").toBool() && js.execute("1;").wasOk(), "and the engine is usable afterwards");
     js.stop(); // nothing running: nothing happens
+    {
+      // A script's own "close" button: the native function it calls destroys
+      // the engine, with the script still in the middle of its statement.
+      auto own = std::make_unique<JavascriptEngine>();
+      int after = 0;
+      own->registerNativeFunction("close", [&own](const JsVar::NativeFunctionArgs&) {
+        own.reset();
+        return JsVar(1);
+      });
+      own->registerNativeFunction("mark", [&after](const JsVar::NativeFunctionArgs&) {
+        ++after;
+        return JsVar();
+      });
+      const JavascriptEngine::Result ended = own->execute(
+          "var kept = { list: [1, 2, 3] }; kept.self = kept;"
+          "function run(x) { var y = [x, close(), kept.list.length]; for (;;) mark(); }"
+          "run('text');");
+      check(!own && ended.failed() && ended.getErrorMessage() == "Interrupted" && after <= 1,
+            "a native function may destroy the engine that is calling it");
+    }
     check(js.evaluate("2 + 2").toInt() == 4, "stop() with nothing running does not cancel the next script");
   }
 }

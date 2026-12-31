@@ -11,6 +11,29 @@ get_property(_multiConfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT _multiConfig AND NOT DEFINED CMAKE_BUILD_TYPE AND NOT DEFINED ENV{CMAKE_BUILD_TYPE})
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Debug, Release, RelWithDebInfo or MinSizeRel")
 endif()
+# A plugin that loads on other people's computers, not only on this one. Each
+# is a default: -D on the command line, or a toolchain file, wins.
+#
+# Windows: the C++ runtime inside the plugin. CMake's own default links the
+# Visual C++ Redistributable's DLLs, and where that is not installed no host
+# can load the plugin. A static library this project links has to be built the
+# same way (/MT), or the linker says RuntimeLibrary does not match.
+if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+# macOS: for Apple silicon and Intel, from macOS 11 on. The defaults are this
+# Mac's own processor and its own version of macOS, so a plugin built on a new
+# one loads nowhere older. Two processors are two compiles: while developing,
+# -DCMAKE_OSX_ARCHITECTURES=arm64 (or x86_64) takes half the time. Both have
+# to be there before project(). Not for iOS, whose versions are its own.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_SYSTEM_NAME AND NOT CMAKE_TOOLCHAIN_FILE)
+  if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "The oldest macOS the plugin loads on")
+  endif()
+  if(NOT DEFINED CMAKE_OSX_ARCHITECTURES)
+    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "The processors the plugin runs on")
+  endif()
+endif()
 project(@TARGET@ VERSION @VERSION@ LANGUAGES CXX)
 
 # The Sonore SDK, from a source checkout (its sdk/ folder) or installed (its
@@ -28,6 +51,12 @@ else()
   find_package(SonoreSDK 1.0 REQUIRED)
 endif()
 
+# Definitions, include folders and libraries of your own go here, before the
+# targets, and are then for the plugin, the app and the test alike:
+#
+#   add_compile_definitions(MY_EDITION=2)
+#   link_libraries(mylib)
+
 # The same source as an app with its own window and audio, and an offline
 # self-check that needs neither: `@TARGET@App --verify`. On iOS it is an
 # iPhone and iPad app, on Android an APK (configure with the NDK's toolchain);
@@ -42,8 +71,10 @@ sonore_add_standalone(@TARGET@App SOURCES src/plugin.cpp
 # Store -- has a subtype of its own, and ships inside @TARGET@App on iOS. The
 # AAX uses the AU's codes, and builds only with Avid's AAX SDK, which Avid
 # gives to registered developers: configure with
-# -DSONORE_AAX_SDK_ROOT=<the unpacked SDK> to get it. On a phone only what a
-# phone runs is built: the AUv3 on iOS, the app alone on Android.
+# -DSONORE_AAX_SDK_ROOT=<the unpacked SDK> to get it. BUNDLE_ID is what macOS
+# knows the Audio Units by, and the other bundles with .clap, .vst3 or .aax
+# after it. On a phone only what a phone runs is built: the AUv3 on iOS, the app
+# alone on Android.
 sonore_add_plugin(@TARGET@ SOURCES src/plugin.cpp
   CLAP @TARGET@
   VST3 @TARGET@VST3
@@ -52,7 +83,7 @@ sonore_add_plugin(@TARGET@ SOURCES src/plugin.cpp
   LV2  @TARGET@LV2
   AAX  @TARGET@AAX
   AU_TYPE @AU_TYPE@  AU_SUBTYPE "@AU_SUBTYPE@"  AU_MANUFACTURER "@AU_MANUFACTURER@"
-  AU_VENDOR "@VENDOR@"  AU_NAME "@NAME@"  AU_BUNDLE_ID @ID@
+  AU_VENDOR "@VENDOR@"  AU_NAME "@NAME@"  BUNDLE_ID @ID@
   AUV3_SUBTYPE "@AUV3_SUBTYPE@"  AUV3_CONTAINER @TARGET@App
   AAX_MANUFACTURER "@AU_MANUFACTURER@"  AAX_PRODUCT "@AU_SUBTYPE@"
   VERSION ${PROJECT_VERSION})

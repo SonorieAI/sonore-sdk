@@ -47,6 +47,7 @@
 #include <objc/runtime.h>
 #include <CoreFoundation/CoreFoundation.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -59,6 +60,7 @@
 #include "backing.h"
 #include "clipboard.h"
 #include "component.h"
+#include "displays.h"
 #include "mouse_input.h"
 
 namespace sonore {
@@ -170,6 +172,11 @@ public:
 
   /** Called once a frame, by the screen's display link. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -186,13 +193,15 @@ public:
     const bool popup = isPopup_;
     const bool grab = grabsMouse_;
     const float popupScale = popupScale_;
+    id const owner = ownerView_;
     close();
     isPopup_ = popup;
     grabsMouse_ = grab;
     if (!isAvailable()) return false;
     const float scale = isPopup_ && popupScale > 0.0f ? popupScale : (float) uikit::screenScale();
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     backing_.setContent(content_);
     backing_.setScale(scale);
     logicalWidth_ = (float) width;
@@ -210,9 +219,9 @@ public:
     if (layer) uikit::send<void>(layer, "setContentsGravity:", stringConstant("kCAGravityTopLeft", "topLeft"));
 
     if (isPopup_) {
-      // Over everything in the main editor's window, inside a shield the
-      // window's size that dismisses on a touch elsewhere.
-      id host = hostWindowView();
+      // Over everything in its editor's window, inside a shield the window's
+      // size that dismisses on a touch elsewhere.
+      id host = hostWindowView(owner);
       if (!host) {
         close();
         return false;
@@ -231,7 +240,7 @@ public:
         return false;
       }
       uikit::send<void>(parentView, "addSubview:", view_);
-      mainWindow() = this;
+      openEditors().push_back(this);
       installClipboard();
     }
     startClock();
@@ -240,17 +249,22 @@ public:
     return true;
   }
 
+  /** `owner` is the view of the editor it belongs to (that one's handle()), and
+   *  it opens over the window that is in: one process may have several editors
+   *  open, each in a window of its own. Null is the editor opened last. */
   bool openPopup(Component& content, int screenX, int screenY, int width, int height, bool grabMouse = true,
-                 float scale = 0.0f) {
+                 float scale = 0.0f, void* owner = nullptr) {
     isPopup_ = true;
     grabsMouse_ = grabMouse;
     popupScale_ = scale;
+    ownerView_ = (id) owner;
     const bool ok = open(nullptr, content, width, height, screenX, screenY);
     if (!ok) isPopup_ = false;
     return ok;
   }
 
   void close() {
+    if (session_) session_->open = false;
     stopClock();
     if (view_) {
       object_setInstanceVariable(view_, "owner", nullptr);
@@ -264,9 +278,11 @@ public:
       uikit::send<void>(shield_, "release");
       shield_ = nil;
     }
-    if (mainWindow() == this) mainWindow() = nullptr;
+    std::vector<NativeWindowUIKit*>& editors = openEditors();
+    editors.erase(std::remove(editors.begin(), editors.end(), this), editors.end());
     open_ = false;
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     backing_.setContent(nullptr);
@@ -274,6 +290,7 @@ public:
     isPopup_ = false;
     grabsMouse_ = false;
     popupScale_ = 0.0f;
+    ownerView_ = nil;
     for (void*& t : slotTouches_) t = nullptr;
     primaryTouch_ = nullptr;
   }
@@ -289,6 +306,8 @@ public:
   float logicalWidth() const { return logicalWidth_; }
   float logicalHeight() const { return logicalHeight_; }
   MouseRouter* router() { return router_; }
+  /** What input is delivered through, for whoever delivers it to hold. */
+  const std::shared_ptr<WindowSession>& session() const { return session_; }
   Point lastMousePosition() const { return lastPointer_; }
 
   void setScale(float scale) {
@@ -314,6 +333,8 @@ public:
     uikit::CGRect2 frame = uikit::sendRect<uikit::CGRect2>(view_, "frame");
     frame.size = uikit::CGSize2{width / s, height / s};
     setFrame(view_, frame);
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -344,6 +365,25 @@ public:
     if (height) *height = (int) std::lround(b.size.height);
   }
 
+  /** The one screen a menu of the editor `owner` (its handle(); null for the
+   *  one opened last) has: the window the editor is in, in points, and what of
+   *  it no bar, notch or home indicator covers. */
+  static void refreshDisplays(void* owner) {
+    id const host = hostWindowView((id) owner);
+    if (!host) return;
+    const uikit::CGRect2 b = uikit::sendRect<uikit::CGRect2>(host, "bounds");
+    if (!(b.size.width > 0.0) || !(b.size.height > 0.0)) return;
+    struct Insets { double top, left, bottom, right; }; // UIEdgeInsets
+    const Insets in = uikit::sendRect<Insets>(host, "safeAreaInsets");
+    Display screen;
+    screen.bounds = Rect(0.0f, 0.0f, (float) b.size.width, (float) b.size.height);
+    screen.workArea = Rect((float) in.left, (float) in.top, (float) (b.size.width - in.left - in.right),
+                           (float) (b.size.height - in.top - in.bottom));
+    screen.scale = (float) uikit::screenScale();
+    screen.isMain = true;
+    Displays::set({screen});
+  }
+
   int connectionFd() const { return -1; }
   /** UIKit delivers touches to the view: nothing to pump. */
   void processEvents() {}
@@ -367,10 +407,11 @@ private:
   friend void uikitdetail::shieldTouched(id, SEL, id, id);
   friend void uikitdetail::displayTick(id, SEL, id);
 
-  /** The main editor's window, which a popup opens over. */
-  static NativeWindowUIKit*& mainWindow() {
-    static NativeWindowUIKit* window = nullptr;
-    return window;
+  /** Every editor that is open, the newest last. iOS runs all the instances
+   *  one host has of a plugin in one process. */
+  static std::vector<NativeWindowUIKit*>& openEditors() {
+    static std::vector<NativeWindowUIKit*> editors;
+    return editors;
   }
 
   static id stringConstant(const char* symbol, const char* fallback) {
@@ -412,12 +453,14 @@ private:
     return shield; // +1
   }
 
-  /** The window the main editor is in, or its view when it is not in one. */
-  static id hostWindowView() {
-    NativeWindowUIKit* main = mainWindow();
-    if (!main || !main->view_) return nil;
-    id window = uikit::send<id>(main->view_, "window");
-    return window ? window : main->view_;
+  /** The window an editor's view is in, or the view when it is not in one.
+   *  Without an editor named, the newest open one's: it was the newest one's
+   *  for every editor, and none's once that one had closed. */
+  static id hostWindowView(id view) {
+    if (!view && !openEditors().empty()) view = openEditors().back()->view_;
+    if (!view) return nil;
+    id window = uikit::send<id>(view, "window");
+    return window ? window : view;
   }
 
   void startClock() {
@@ -438,8 +481,10 @@ private:
   }
 
   void tick() {
-    if (onTick) onTick();
-    renderIfDirty();
+    const std::shared_ptr<WindowSession> session = session_;
+    // A copy: one that closes the window may take onTick with it.
+    if (const std::function<void()> tick = onTick) tick();
+    if (session && session->open) renderIfDirty();
   }
 
   /** Paint what changed, and put the whole frame on the layer. */
@@ -483,7 +528,8 @@ private:
   }
 
   void touches(id set, PointerSample::Phase phase) {
-    if (!router_ || !set) return;
+    const std::shared_ptr<WindowSession> session = session_;
+    if (!session || !set) return;
     id all = uikit::send<id>(set, "allObjects");
     const unsigned long n = all ? uikit::send<unsigned long>(all, "count") : 0;
     const double now =
@@ -516,7 +562,8 @@ private:
       if (phase == PointerSample::Phase::Down && !primaryTouch_) primaryTouch_ = (void*) touch;
       s.primary = primaryTouch_ == (void*) touch;
       if (s.primary) lastPointer_ = s.rootPosition;
-      MouseInputSources::instance().handle(*router_, s);
+      MouseInputSources::instance().handle(session->router, s);
+      if (!session->open) return;
       if (phase == PointerSample::Phase::Up || phase == PointerSample::Phase::Cancel) {
         if (s.input.type == MouseInputSourceType::Touch) slotTouches_[s.input.index] = nullptr;
         if (primaryTouch_ == (void*) touch) primaryTouch_ = nullptr;
@@ -550,7 +597,8 @@ private:
   }
 
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   float logicalWidth_ = 0.0f, logicalHeight_ = 0.0f;
   id view_ = nil;
@@ -560,6 +608,7 @@ private:
   bool isPopup_ = false;
   bool grabsMouse_ = false;
   float popupScale_ = 0.0f;
+  id ownerView_ = nil; // the editor a popup is for
   void* slotTouches_[10] = {};
   void* primaryTouch_ = nullptr;
   Point lastPointer_;
@@ -592,7 +641,8 @@ inline void touchesCancelled(id self, SEL, id touches, id) {
 /** A touch on the shield is a touch outside the popup it holds. */
 inline void shieldTouched(id self, SEL, id, id) {
   NativeWindowUIKit* w = ownerOf(self);
-  if (w && w->grabsPointer() && w->onDismissedOutside) w->onDismissedOutside();
+  if (!w || !w->grabsPointer()) return;
+  if (const std::function<void()> dismissed = w->onDismissedOutside) dismissed();
 }
 
 inline void displayTick(id self, SEL, id) {

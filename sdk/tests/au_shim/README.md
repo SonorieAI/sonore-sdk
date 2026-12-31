@@ -33,6 +33,15 @@ the hosting code restates beside Apple's name for it; against this shim it
 proves the two copies agree, and on a Mac (`tests/mac_host_selftest.cpp`) it is
 the real check.
 
+One program goes further and RUNS on these declarations:
+`tests/uikit_window_test.cpp` brings the few runtime calls
+`gfx/window_uikit.h` makes, with views that know only their superview and
+their window, to check which window a menu is put in, and takes the standalone
+app (`standalone_ios.h`) through its launch, its background and its scenes.
+It also asks what a web page asks (`webview_cocoa.h`: alert, confirm, prompt),
+with the dialogs of both systems, and answers.
+What UIKit does with it is still for a device.
+
 ## What this is
 
 `au_wrapper.h` is a thousand lines that had been edited for many weeks

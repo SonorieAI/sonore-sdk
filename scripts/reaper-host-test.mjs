@@ -209,7 +209,7 @@ function describe(key) {
   for (const line of (r.stdout || "").split(/\r?\n/)) {
     const f = line.split("\t");
     if (f[0] === "plugin") Object.assign(d, { name: f[2], vendor: f[3], instrument: f[4] === "instrument" });
-    if (f[0] === "param") d.params.push({ i: +f[1], name: f[2], min: +f[3], max: +f[4], def: +f[5], stepped: f[6] === "1", text: f[7] });
+    if (f[0] === "param") d.params.push({ i: +f[1], name: f[2], min: +f[3], max: +f[4], def: +f[5], stepped: f[6] === "1", text: f[7], readOnly: f[8] === "1" });
     if (f[0] === "preset") d.presets[+f[1]] = { name: f[2], values: [] };
     if (f[0] === "presetparam" && d.presets[+f[1]]) d.presets[+f[1]].values[+f[2]] = { value: +f[3], text: f[4] };
   }
@@ -499,6 +499,9 @@ const benignWindow = (line) => {
   // to rest over REAPER's window while the session runs -- the machine's
   // user at work, not something waiting for an answer.
   if (cls === "tooltips_class32" || cls === "SysShadow") return true;
+  // Windows' own keyboard-language indicator (InputSwitch.dll), which it puts
+  // up in whichever process has the focus.
+  if (cls === "UAC_InputIndicatorOverlayWnd" || cls === "UAC Input Indicator") return true;
   return false;
 };
 function sessionSanity(s) {
@@ -808,6 +811,21 @@ async function judgeRenders(session, rate, meta, step, refCache) {
   }
 }
 
+// Every control moved, but for a readout -- a meter the plugin writes and the
+// host only shows -- which must not have.
+function movedAsItShould(key, format, own, declared, expected, before) {
+  const moved = (x) => Math.abs(x.norm - before.get(x.i)) >= 1e-6;
+  const readout = (x) => declared.some((p) => p.i === x.i && p.readOnly);
+  const stuck = own.filter((x) => !readout(x) && !moved(x)), wandered = own.filter((x) => readout(x) && moved(x));
+  const readouts = own.filter(readout).length;
+  check(key, format, "params", own.length === expected && stuck.length === 0 && wandered.length === 0,
+        `TrackFX_SetParam moved ${own.filter((x) => !readout(x) && moved(x)).length} of ${expected - readouts} controls` +
+        (readouts ? ` and ${readouts - wandered.length} of ${readouts} readouts stayed the plugin's` : "") +
+        (stuck.length ? ` (did not move: ${stuck.map((x) => x.name).join(", ")})` : "") +
+        (wandered.length ? ` (moved: ${wandered.map((x) => x.name).join(", ")})` : "") +
+        `; read back e.g. ${own.slice(0, 3).map((x) => `${x.name}=${x.text}`).join(", ")}`);
+}
+
 // LV2's half of the parameter step: every control at its port index, under
 // the plugin's name, holding the plugin's default as REAPER shows it; then
 // moved, and kept.
@@ -829,11 +847,7 @@ function lv2ParamChecks(key, fx) {
                        (DESC[key].instrument ? "" : ", lv2:enabled On"));
   const before = new Map(fx.params.map((x) => [x.i, x.norm]));
   const own = fx.after.filter((x) => list.some((p) => p.i === x.i && p.name === x.name));
-  const unmoved = own.filter((x) => Math.abs(x.norm - before.get(x.i)) < 1e-6);
-  check(key, "LV2", "params", own.length === list.length && unmoved.length === 0,
-        `TrackFX_SetParam moved ${own.length - unmoved.length} of ${list.length} controls` +
-        (unmoved.length ? ` (did not move: ${unmoved.map((x) => x.name).join(", ")})` : "") +
-        `; read back e.g. ${own.slice(0, 3).map((x) => `${x.name}=${x.text}`).join(", ")}`);
+  movedAsItShould(key, "LV2", own, list, list.length, before);
 }
 
 // A factory preset picked from REAPER's own menu. The list must be the
@@ -920,11 +934,7 @@ function paramChecks(s1, s2) {
                                          !reaperOwns(key, f, x.i));
       const expected = d.params.filter((p, i) => !reaperOwns(key, f, i)).length;
       const before = new Map(fx.params.map((x) => [x.i, x.norm]));
-      const unmoved = own.filter((x) => Math.abs(x.norm - before.get(x.i)) < 1e-6);
-      check(key, FMT[f], "params", own.length === expected && unmoved.length === 0,
-            `TrackFX_SetParam moved ${own.length - unmoved.length} of ${expected} controls` +
-            (unmoved.length ? ` (did not move: ${unmoved.map((x) => x.name).join(", ")})` : "") +
-            `; read back e.g. ${own.slice(0, 3).map((x) => `${x.name}=${x.text}`).join(", ")}`);
+      movedAsItShould(key, FMT[f], own, d.params, expected, before);
     }
     // The two formats of one source must agree on what a value is called.
     if (read.clap && read.vst3) {
@@ -937,6 +947,9 @@ function paramChecks(s1, s2) {
         // Only where both formats map value to knob position the same way
         // (a skewed control is linear in CLAP's plain range, curved in VST3's).
         if (Math.abs(cDef.norm - vDef.norm) > 1e-6) continue;
+        // A default at either end sits there on any curve, so it cannot say
+        // whether the control is skewed (the synth's Glide). Steps never are.
+        if (!d.params[c.i].stepped && (cDef.norm < 1e-6 || cDef.norm > 1 - 1e-6)) continue;
         if (Math.abs(c.norm - v.norm) < 1e-6 && c.text !== v.text) diffs.push(`${c.name}: CLAP "${c.text}" / VST3 "${v.text}"`);
       }
       check(key, "both", "params", diffs.length === 0,

@@ -162,6 +162,11 @@ struct AccessibleNode {
   int parent = -1; ///< index of the nearest announced ancestor in the list; -1 for none
   int depth = 0;   ///< how many announced ancestors it has
   AccessibleInfo info; ///< its description, `bounds` filled in, in root coordinates
+  /** The part of info.bounds its ancestors leave on show, in the same
+   *  coordinates: what a bridge looks a point up in. Empty for a control
+   *  scrolled out of a viewport, which is listed all the same: a reader can
+   *  still move to it and work it. */
+  Rect visibleBounds;
 };
 
 /**
@@ -172,11 +177,16 @@ struct AccessibleNode {
  * they are not there. An IGNORED component keeps its children: that is the
  * difference between "this thing is not worth describing" and "none of this
  * exists", and a layout container is the first and not the second.
+ *
+ * `clip` is what the ancestors leave visible, null for all of it. Ignored ones
+ * clip too, as they do when the tree is painted.
  */
 inline void collectAccessible(Component* c, std::vector<AccessibleNode>& out, int parent = -1,
-                              int depth = 0, Point offset = {0.0f, 0.0f}) {
+                              int depth = 0, Point offset = {0.0f, 0.0f}, const Rect* clip = nullptr) {
   if (!c || !c->isVisible()) return;
   const Point here{offset.x + c->bounds().x, offset.y + c->bounds().y};
+  const Rect full(here.x, here.y, c->bounds().w, c->bounds().h);
+  const Rect visible = clip ? full.intersection(*clip) : full;
 
   int index = parent;
   if (!c->isAccessibilityIgnored()) {
@@ -185,13 +195,14 @@ inline void collectAccessible(Component* c, std::vector<AccessibleNode>& out, in
     node.parent = parent;
     node.depth = depth;
     node.info = c->accessibleInfo();
-    node.info.bounds = Rect(here.x, here.y, c->bounds().w, c->bounds().h);
+    node.info.bounds = full;
+    node.visibleBounds = visible;
     out.push_back(node);
     index = (int) out.size() - 1;
     ++depth;
   }
 
-  for (Component* child : c->children()) collectAccessible(child, out, index, depth, here);
+  for (Component* child : c->children()) collectAccessible(child, out, index, depth, here, &visible);
 }
 
 /** The whole tree as one string, one line per element, indented by depth.

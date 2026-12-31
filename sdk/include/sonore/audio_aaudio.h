@@ -167,10 +167,12 @@ private:
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
   }
 
-  /** On AAudio's own thread, where the stream may not be closed: recorded. */
-  static void errorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED)
-      static_cast<AAudioOutput*>(user)->lost_.store(true, std::memory_order_release);
+  /** On AAudio's own thread, where the stream may not be closed: recorded.
+   *  Whatever the error, the stream has ended by the time this is called: a
+   *  route gone, an audio server that died, a device that stopped answering.
+   *  Only the first counted, and after the others the app stayed silent. */
+  static void errorCallback(AAudioStream*, void* user, aaudio_result_t) {
+    static_cast<AAudioOutput*>(user)->lost_.store(true, std::memory_order_release);
   }
 
   AAudioStream* stream_ = nullptr;
@@ -230,7 +232,10 @@ public:
     channels_ = (uint32_t) AAudioStream_getChannelCount(stream_);
     const int32_t burst = AAudioStream_getFramesPerBurst(stream_);
     const size_t block = burst > 0 ? (size_t) burst : 256;
-    ring_.reset(block * 8);
+    // And room for the largest block an output asks for at once: a phone's
+    // microphone may come 96 frames at a time and Bluetooth headphones ask for
+    // more than a thousand, which eight of the first never hold.
+    ring_.reset(block * 8 + AudioRing::kLargestRead);
     ring_.setPrime(block * 2);
     stereo_.assign(block * 2 * 4, 0.0f);
     return true;
@@ -282,9 +287,9 @@ private:
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
   }
 
-  static void errorCallback(AAudioStream*, void* user, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED)
-      static_cast<AAudioInput*>(user)->lost_.store(true, std::memory_order_release);
+  /** Any error, for the reason AAudioOutput's gives. */
+  static void errorCallback(AAudioStream*, void* user, aaudio_result_t) {
+    static_cast<AAudioInput*>(user)->lost_.store(true, std::memory_order_release);
   }
 
   AAudioStream* stream_ = nullptr;

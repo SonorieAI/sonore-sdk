@@ -138,7 +138,11 @@ struct Clipboard {
       CloseClipboard();
       return false;
     }
-    const int length = (int) wcslen(text);
+    // To the end of the block and no further: the text is another program's,
+    // and not every one of them ends it.
+    const size_t room = GlobalSize(handle) / sizeof(wchar_t);
+    int length = 0;
+    while ((size_t) length < room && length < 0x7FFFFFFF && text[length] != 0) ++length;
     if (length > 0) {
       const int bytes =
           WideCharToMultiByte(CP_UTF8, 0, text, length, nullptr, 0, nullptr, nullptr);

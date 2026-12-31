@@ -63,8 +63,12 @@ public:
    * are pixels.
    */
   void setRange(float total, float visible, float position) {
-    total_ = total > 0.0f ? total : 0.0f;
-    visible_ = visible > 0.0f ? visible : 0.0f;
+    const float newTotal = total > 0.0f ? total : 0.0f;
+    const float newVisible = visible > 0.0f ? visible : 0.0f;
+    // The thumb is another length now, wherever it is.
+    if (newTotal != total_ || newVisible != visible_) repaint();
+    total_ = newTotal;
+    visible_ = newVisible;
     setPosition(position);
   }
 
@@ -145,8 +149,11 @@ public:
     // scroll, and swallowing the event would stop whatever is around it from
     // scrolling instead.
     if (isRedundant() || delta == 0.0f) return false;
+    const float before = position_;
+    detail::DeletionWatch here(this); // onScroll may be the end of it
     setPosition(position_ - delta * kWheelStep);
-    return true;
+    if (here.deleted) return true;
+    return position_ != before; // at the end, it is for whatever this is inside
   }
 
   /** How far one wheel notch scrolls, in the range's units: logical pixels in a
@@ -160,7 +167,7 @@ public:
 private:
   float clampPosition(float p) const {
     const float top = maxPosition();
-    return p < 0.0f ? 0.0f : (p > top ? top : p);
+    return !(p > 0.0f) ? 0.0f : (p > top ? top : p);
   }
 
   float thumbLengthFor(float length) const {
@@ -244,6 +251,9 @@ public:
     viewX_ = viewY_ = 0.0f;
     vertical_.setPosition(0.0f, false);
     horizontal_.setPosition(0.0f, false);
+    // And there it is put. One that was scrolled when it was last taken out has
+    // come back where it was, and nothing would scroll up to its top.
+    if (viewed_) viewed_->setBounds({0.0f, 0.0f, viewed_->bounds().w, viewed_->bounds().h});
     updateBars();
     repaint();
   }
@@ -262,15 +272,18 @@ public:
   void setViewPosition(float x, float y) {
     const float clampedX = clamp(x, maxScrollX());
     const float clampedY = clamp(y, maxScrollY());
-    if (clampedX == viewX_ && clampedY == viewY_) return;
+    const bool moved = clampedX != viewX_ || clampedY != viewY_;
     viewX_ = clampedX;
     viewY_ = clampedY;
     if (viewed_) {
       // The whole mechanism: a negative position, and the component tree's own
-      // translate-and-clip does the rest.
+      // translate-and-clip does the rest. Every time, and not only when the
+      // position is another: content given its new size with setBounds has been
+      // put back at the top by it, under a bar that said it was further down.
       const Rect b = viewed_->bounds();
       viewed_->setBounds({-viewX_, -viewY_, b.w, b.h});
     }
+    if (!moved) return;
     // notify=false, or the bar's callback comes straight back in here.
     vertical_.setPosition(viewY_, false);
     horizontal_.setPosition(viewX_, false);
@@ -288,6 +301,14 @@ public:
     if (area.x < viewX_) x = area.x;
     else if (area.right() > viewX_ + visible.w) x = area.right() - visible.w;
     setViewPosition(x, y);
+  }
+
+  /** Tab has reached something in here. What is bigger than the view is shown from
+   *  its top left. */
+  void bringIntoView(const Rect& area) override {
+    const Rect visible = visibleArea();
+    scrollToShow({area.x + viewX_, area.y + viewY_, area.w < visible.w ? area.w : visible.w,
+                  area.h < visible.h ? area.h : visible.h});
   }
 
   /** The content changed size without the viewport doing so. Called after a
@@ -313,6 +334,13 @@ public:
 
   void resized() override { updateBars(); }
 
+  /** Content that is destroyed, or taken elsewhere, is content no longer. */
+  void childRemoved(Component* child) override {
+    if (child != viewed_) return;
+    viewed_ = nullptr;
+    updateBars();
+  }
+
   /** Yes while there is somewhere to go -- the same test mouseWheel makes, so
    *  a control asking "would anything above me scroll?" gets the answer the
    *  wheel would actually produce rather than a different one. */
@@ -325,19 +353,16 @@ public:
     // A viewport with nothing to scroll passes the wheel on, so a viewport
     // inside a viewport behaves the way people expect: the inner one takes it
     // while it can, and the outer one takes over at the end.
-    if (maxScrollY() > 0.0f) {
-      setViewPosition(viewX_, viewY_ - delta * ScrollBar::kWheelStep);
-      return true;
-    }
-    if (maxScrollX() > 0.0f) {
-      setViewPosition(viewX_ - delta * ScrollBar::kWheelStep, viewY_);
-      return true;
-    }
-    return false;
+    const float x = viewX_, y = viewY_;
+    if (maxScrollY() > 0.0f) setViewPosition(viewX_, viewY_ - delta * ScrollBar::kWheelStep);
+    else if (maxScrollX() > 0.0f) setViewPosition(viewX_ - delta * ScrollBar::kWheelStep, viewY_);
+    // Asked of where it IS and not of whether it could: one that kept the wheel at
+    // its last row stopped the page around it dead under the pointer.
+    return viewX_ != x || viewY_ != y;
   }
 
 private:
-  static float clamp(float v, float top) { return v < 0.0f ? 0.0f : (v > top ? top : v); }
+  static float clamp(float v, float top) { return !(v > 0.0f) ? 0.0f : (v > top ? top : v); }
 
   float contentWidth() const { return viewed_ ? viewed_->bounds().w : 0.0f; }
   float contentHeight() const { return viewed_ ? viewed_->bounds().h : 0.0f; }

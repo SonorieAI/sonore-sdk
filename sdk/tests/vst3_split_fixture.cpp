@@ -39,13 +39,20 @@
 // process(), which the controller counts: that must never arrive. And with
 // SONORE_SPLIT_REFUSE_INIT or SONORE_SPLIT_REFUSE_CTRL_INIT a half refuses
 // initialize(), and counts any terminate() it is then sent anyway.
+//
+// With SONORE_SPLIT_AT_ACTIVE set it calls restartComponent() with those flags
+// from inside every setActive(), and counts its activations. With
+// SONORE_SPLIT_SLOW_FLUSH set a process() of no samples takes that many
+// milliseconds, and counts the calls of setProcessing() that came meanwhile.
 
 #include <vst3_c_api.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -253,7 +260,10 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cIoMode(void*, Steinberg_Vst_IoMode) { 
 Steinberg_int32 SMTG_STDMETHODCALLTYPE cBusCount(void*, Steinberg_Vst_MediaType type,
                                                  Steinberg_Vst_BusDirection dir) {
   if (type == Steinberg_Vst_MediaTypes_kAudio) return 1;
-  return type == Steinberg_Vst_MediaTypes_kEvent && dir == Steinberg_Vst_BusDirections_kInput ? 1 : 0;
+  return type == Steinberg_Vst_MediaTypes_kEvent && dir == Steinberg_Vst_BusDirections_kInput &&
+                 !readEnv("SONORE_SPLIT_NO_NOTES")
+             ? 1
+             : 0;
 }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE cBusInfo(void*, Steinberg_Vst_MediaType type,
                                                   Steinberg_Vst_BusDirection dir, Steinberg_int32 index,
@@ -277,7 +287,6 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cActivateBus(void*, Steinberg_Vst_Media
                                                       Steinberg_int32, Steinberg_TBool) {
   return Steinberg_kResultOk;
 }
-Steinberg_tresult SMTG_STDMETHODCALLTYPE okBool(void*, Steinberg_TBool) { return Steinberg_kResultOk; }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE okStream(void*, struct Steinberg_IBStream*) {
   return Steinberg_kResultOk;
 }
@@ -326,6 +335,10 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE cTerminate(void* p) {
  *  else still holds. */
 Steinberg_tresult SMTG_STDMETHODCALLTYPE cSetActive(void* p, Steinberg_TBool state) {
   Processor* self = proc<CFace>(p);
+  if (const int flags = readEnv("SONORE_SPLIT_AT_ACTIVE")) {
+    if (state) writeEnv("SONORE_SPLIT_ACTIVATIONS", readEnv("SONORE_SPLIT_ACTIVATIONS") + 1);
+    if (Steinberg_Vst_IComponentHandler* handler = g_handler.load()) handler->lpVtbl->restartComponent(handler, flags);
+  }
   if (state && self->hello && self->peer) {
     writeEnv("SONORE_SPLIT_HELLO_SENT", self->peer->lpVtbl->notify(self->peer, self->hello) == Steinberg_kResultOk);
     writeEnv("SONORE_SPLIT_HELLO_LEFT", (int) self->hello->lpVtbl->release(self->hello));
@@ -363,8 +376,27 @@ Steinberg_uint32 SMTG_STDMETHODCALLTYPE zero(void*) { return 0; }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE aSetup(void*, struct Steinberg_Vst_ProcessSetup*) {
   return Steinberg_kResultOk;
 }
+/** Inside a slow process(), and the calls of setProcessing() that found it so. */
+std::atomic<bool> g_busy{false};
+std::atomic<int> g_overlaps{0};
+Steinberg_tresult SMTG_STDMETHODCALLTYPE aSetProcessing(void*, Steinberg_TBool) {
+  if (g_busy.load()) g_overlaps.fetch_add(1);
+  return Steinberg_kResultOk;
+}
 Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_ProcessData* data) {
   if (!data) return Steinberg_kResultOk;
+  if (const int ms = data->numSamples == 0 ? readEnv("SONORE_SPLIT_SLOW_FLUSH") : 0) {
+    g_overlaps.store(0);
+    g_busy.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    g_busy.store(false);
+    writeEnv("SONORE_SPLIT_OVERLAPS", g_overlaps.load());
+  }
+  if (data->numSamples == 0) {
+    writeEnv("SONORE_SPLIT_FLUSHES", readEnv("SONORE_SPLIT_FLUSHES") + 1);
+    if (data->numInputs || data->numOutputs || data->inputs || data->outputs)
+      writeEnv("SONORE_SPLIT_FLUSHES", -1000);
+  }
   // A message from the audio thread, which the format forbids and plugins
   // send anyway: the controller's notify() is UI code, and must not run here.
   Processor* self = proc<AFace>(p);
@@ -376,13 +408,23 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
     }
   }
   if (Steinberg_Vst_IComponentHandler* handler = g_handler.load()) {
+    if (const int flags = readEnv("SONORE_SPLIT_RESTART")) handler->lpVtbl->restartComponent(handler, flags);
+    if (readEnv("SONORE_SPLIT_NEW_PROGRAMS")) {
+      Steinberg_Vst_IUnitHandler* units = nullptr;
+      if (handler->lpVtbl->queryInterface(handler, Steinberg_Vst_IUnitHandler_iid, (void**) &units) ==
+              Steinberg_kResultOk && units) {
+        units->lpVtbl->notifyProgramListChange(units, 20, 2);
+        units->lpVtbl->release(units);
+      }
+    }
     if (readEnv("SONORE_SPLIT_RT_EDITS")) {
       static int calls = 0;
       handler->lpVtbl->beginEdit(handler, 100);
       handler->lpVtbl->performEdit(handler, 100, (double) (++calls % 1000) / 1000.0);
       handler->lpVtbl->endEdit(handler, 100);
       if (calls % 8 == 0)
-        handler->lpVtbl->restartComponent(handler, Steinberg_Vst_RestartFlags_kParamValuesChanged);
+        handler->lpVtbl->restartComponent(handler, Steinberg_Vst_RestartFlags_kParamValuesChanged |
+                                                       Steinberg_Vst_RestartFlags_kParamTitlesChanged);
     }
   }
   // Every event must fall inside its block: a plugin rendering up to an
@@ -392,6 +434,17 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
     for (Steinberg_int32 i = 0; i < n; ++i) {
       Steinberg_Vst_Event e{};
       if (events->lpVtbl->getEvent(events, i, &e) != Steinberg_kResultOk) continue;
+      writeEnv("SONORE_SPLIT_EVENTS", readEnv("SONORE_SPLIT_EVENTS") + 1);
+      if (e.type == Steinberg_Vst_Event_EventTypes_kPolyPressureEvent)
+        writeEnv("SONORE_SPLIT_PRESSURE", e.Steinberg_Vst_Event_polyPressure.pitch * 1000 +
+                                              (int) (e.Steinberg_Vst_Event_polyPressure.pressure * 127.0f + 0.5f));
+      if (e.type == Steinberg_Vst_Event_EventTypes_kDataEvent &&
+          e.Steinberg_Vst_Event_data.type == Steinberg_Vst_DataEvent_DataTypes_kMidiSysEx) {
+        int sum = 0;
+        for (Steinberg_uint32 b = 0; b < e.Steinberg_Vst_Event_data.size; ++b)
+          sum += e.Steinberg_Vst_Event_data.bytes[b];
+        writeEnv("SONORE_SPLIT_SYSEX", sum * 100 + e.sampleOffset);
+      }
       if (e.sampleOffset < 0 || e.sampleOffset >= data->numSamples)
         writeEnv("SONORE_SPLIT_LATE_EVENTS", readEnv("SONORE_SPLIT_LATE_EVENTS") + 1);
     }
@@ -410,6 +463,15 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
       char name[48];
       std::snprintf(name, sizeof(name), "SONORE_SPLIT_P%u", (unsigned) queue->lpVtbl->getParameterId(queue));
       writeEnv(name, (int) (value * 1000.0 + 0.5));
+      // Every point of the visible one, two numbers under 1000 to a point.
+      if (queue->lpVtbl->getParameterId(queue) != 100) continue;
+      writeEnv("SONORE_SPLIT_QUEUES", readEnv("SONORE_SPLIT_QUEUES") + 1);
+      writeEnv("SONORE_SPLIT_POINTS", (int) points);
+      for (Steinberg_int32 k = 0; k < points && k < 8; ++k) {
+        queue->lpVtbl->getPoint(queue, k, &offset, &value);
+        std::snprintf(name, sizeof(name), "SONORE_SPLIT_POINT%d", (int) k);
+        writeEnv(name, (int) offset * 1000 + (int) (value * 100.0 + 0.5));
+      }
     }
   }
   if (Steinberg_Vst_IParameterChanges* out = data->outputParameterChanges) {
@@ -433,7 +495,7 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE aProcess(void* p, struct Steinberg_Vst_
 }
 Steinberg_Vst_IAudioProcessorVtbl kAudioVtbl = {
     aQuery, aAddRef, aRelease, aSetArrangements, aGetArrangement, aCanProcess,
-    zero,   aSetup,  okBool,   aProcess,         zero,
+    zero,   aSetup,  aSetProcessing, aProcess,   zero,
 };
 
 Steinberg_tresult SMTG_STDMETHODCALLTYPE pQuery(void* p, const Steinberg_TUID iid, void** o) {
@@ -471,6 +533,17 @@ struct CtrlFace {
 struct Controller {
   CtrlFace<Steinberg_Vst_IEditControllerVtbl> edit;
   CtrlFace<Steinberg_Vst_IConnectionPointVtbl> connection;
+  CtrlFace<Steinberg_Vst_IUnitInfoVtbl> units;
+  CtrlFace<Steinberg_Vst_ChannelContext_IInfoListenerVtbl> track;
+  /** With SONORE_SPLIT_CC set as it is made: that MIDI controller, whichever
+   *  it is when asked, moves the visible parameter. Asked on any thread but
+   *  the one it was made on, it counts SONORE_SPLIT_CC_ELSEWHERE. */
+  CtrlFace<Steinberg_Vst_IMidiMappingVtbl> midi;
+  bool learns = readEnv("SONORE_SPLIT_CC") != 0;
+  std::thread::id home = std::this_thread::get_id();
+  /** With SONORE_SPLIT_UNITS set as it is made: three units, two lists of
+   *  programs and a parameter to choose from each, the first one hidden. */
+  bool parts = readEnv("SONORE_SPLIT_UNITS") != 0;
   std::atomic<int> refs{1};
   double values[3] = {0.5, 0.5, 0.0};
   bool initialized = false;
@@ -495,6 +568,12 @@ Steinberg_tresult queryController(Controller* c, const Steinberg_TUID iid, void*
     *obj = &c->edit;
   else if (sameIid(iid, Steinberg_Vst_IConnectionPoint_iid))
     *obj = &c->connection;
+  else if (sameIid(iid, Steinberg_Vst_ChannelContext_IInfoListener_iid))
+    *obj = &c->track;
+  else if (c->parts && sameIid(iid, Steinberg_Vst_IUnitInfo_iid))
+    *obj = &c->units;
+  else if (c->learns && sameIid(iid, Steinberg_Vst_IMidiMapping_iid))
+    *obj = &c->midi;
   else {
     *obj = nullptr;
     return Steinberg_kNoInterface;
@@ -519,23 +598,47 @@ Steinberg_uint32 SMTG_STDMETHODCALLTYPE eAddRef(void* p) {
   return (Steinberg_uint32) (ctrl<EFace>(p)->refs.fetch_add(1) + 1);
 }
 Steinberg_uint32 SMTG_STDMETHODCALLTYPE eRelease(void* p) { return releaseController(ctrl<EFace>(p)); }
-Steinberg_int32 SMTG_STDMETHODCALLTYPE eCount(void*) { return 3; }
-Steinberg_tresult SMTG_STDMETHODCALLTYPE eInfo(void*, Steinberg_int32 index, struct Steinberg_Vst_ParameterInfo* info) {
-  if (!info || index < 0 || index > 2) return Steinberg_kInvalidArgument;
+Steinberg_int32 SMTG_STDMETHODCALLTYPE eCount(void* p) { return ctrl<EFace>(p)->parts ? 5 : 3; }
+void put16(Steinberg_Vst_TChar* to, const char* text) {
+  int i = 0;
+  for (; text[i]; ++i) to[i] = (Steinberg_Vst_TChar) text[i];
+  to[i] = 0;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE eInfo(void* p, Steinberg_int32 index, struct Steinberg_Vst_ParameterInfo* info) {
+  const bool parts = ctrl<EFace>(p)->parts;
+  if (!info || index < 0 || index > (parts ? 4 : 2)) return Steinberg_kInvalidArgument;
   std::memset(info, 0, sizeof(*info));
+  if (index > 2) { // the programs of the first part, and of the second
+    info->id = index == 3 ? 401u : 402u;
+    put16(info->title, index == 3 ? "Program 1" : "Program 2");
+    info->stepCount = index == 3 ? 2 : 1;
+    info->unitId = index == 3 ? 1 : 3;
+    info->flags = Steinberg_Vst_ParameterInfo_ParameterFlags_kIsProgramChange |
+                  (index == 3 ? (int) Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden : 0);
+    return Steinberg_kResultOk;
+  }
+  if (parts) {
+    put16(info->units, index == 2 ? "Hz" : "dB");
+    info->unitId = index == 0 ? 2 : 0;
+  }
   const Steinberg_Vst_ParamID ids[3] = {100, 200, 300};
-  const char* const titles[3] = {"Gain", "Hidden", "Meter"};
+  const char* const titles[3] = {readEnv("SONORE_SPLIT_RENAMED") ? "Drive" : "Gain", "Hidden", "Meter"};
   info->id = ids[index];
   for (int i = 0; titles[index][i]; ++i) info->title[i] = (Steinberg_char16) titles[index][i];
   info->defaultNormalizedValue = index == 2 ? 0.0 : 0.5;
   info->flags = index == 0   ? Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
-                : index == 1 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden
+                : index == 1 && !readEnv("SONORE_SPLIT_UNHIDDEN")
+                    ? Steinberg_Vst_ParameterInfo_ParameterFlags_kIsHidden
+                : index == 1 ? Steinberg_Vst_ParameterInfo_ParameterFlags_kCanAutomate
                              : Steinberg_Vst_ParameterInfo_ParameterFlags_kIsReadOnly;
   return Steinberg_kResultOk;
 }
-Steinberg_tresult SMTG_STDMETHODCALLTYPE eString(void*, Steinberg_Vst_ParamID, Steinberg_Vst_ParamValue,
-                                                 Steinberg_Vst_String128) {
-  return Steinberg_kResultFalse;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE eString(void* p, Steinberg_Vst_ParamID id, Steinberg_Vst_ParamValue v,
+                                                 Steinberg_Vst_String128 text) {
+  if (!ctrl<EFace>(p)->parts) return Steinberg_kResultFalse;
+  // As Steinberg's own parameters print: the number, or a word, and no unit.
+  put16(text, id == 300 ? "2.30 kHz" : (v <= 0.0 ? "Off" : "-6.0"));
+  return Steinberg_kResultOk;
 }
 Steinberg_tresult SMTG_STDMETHODCALLTYPE eValue(void*, Steinberg_Vst_ParamID, Steinberg_Vst_TChar*,
                                                 Steinberg_Vst_ParamValue*) {
@@ -766,6 +869,116 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE kNotify(void*, struct Steinberg_Vst_IMe
 Steinberg_Vst_IConnectionPointVtbl kControllerConnectionVtbl = {kQuery,   kAddRef,     kRelease,
                                                                 kConnect, kDisconnect, kNotify};
 
+// ── Its parts ───────────────────────────────────────────────────────────────
+//
+// Unit 1 "Part 1" with the unit 2 "Filter" in it, and unit 3 "Part 2". The
+// list of the second part's programs comes before the first part's, as it may.
+
+using UFace = CtrlFace<Steinberg_Vst_IUnitInfoVtbl>;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uQuery(void* p, const Steinberg_TUID iid, void** o) {
+  return queryController(ctrl<UFace>(p), iid, o);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE uAddRef(void* p) {
+  return (Steinberg_uint32) (ctrl<UFace>(p)->refs.fetch_add(1) + 1);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE uRelease(void* p) { return releaseController(ctrl<UFace>(p)); }
+Steinberg_int32 SMTG_STDMETHODCALLTYPE uUnitCount(void*) { return 4; }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uUnitInfo(void*, Steinberg_int32 index, struct Steinberg_Vst_UnitInfo* info) {
+  if (!info || index < 0 || index > 3) return Steinberg_kInvalidArgument;
+  static const char* const names[4] = {"Root", "Part 1", "Filter", "Part 2"};
+  static const int parents[4] = {-1, 0, 1, 0}, lists[4] = {-1, 20, -1, 10};
+  info->id = index;
+  info->parentUnitId = parents[index];
+  info->programListId = lists[index];
+  put16(info->name, names[index]);
+  return Steinberg_kResultOk;
+}
+Steinberg_int32 SMTG_STDMETHODCALLTYPE uListCount(void*) { return 2; }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uListInfo(void*, Steinberg_int32 index, struct Steinberg_Vst_ProgramListInfo* info) {
+  if (!info || index < 0 || index > 1) return Steinberg_kInvalidArgument;
+  info->id = index == 0 ? 10 : 20;
+  info->programCount = index == 0 ? 2 : 3;
+  put16(info->name, "Programs");
+  return Steinberg_kResultOk;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uProgramName(void*, Steinberg_Vst_ProgramListID list, Steinberg_int32 index,
+                                                      Steinberg_Vst_String128 name) {
+  static const char* const first[3] = {"Piano", nullptr, "Strings"};
+  if (list == 10) put16(name, index == 0 ? "Kick" : "Snare");
+  else if (list != 20 || index < 0 || index > 2 || !first[index]) return Steinberg_kResultFalse;
+  else put16(name, index == 2 && readEnv("SONORE_SPLIT_RENAMED") ? "Choir" : first[index]);
+  return Steinberg_kResultOk;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uProgramInfo(void*, Steinberg_Vst_ProgramListID, Steinberg_int32,
+                                                      Steinberg_Vst_CString, Steinberg_Vst_String128) {
+  return Steinberg_kResultFalse;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uHasPitchNames(void*, Steinberg_Vst_ProgramListID, Steinberg_int32) {
+  return Steinberg_kResultFalse;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uPitchName(void*, Steinberg_Vst_ProgramListID, Steinberg_int32,
+                                                    Steinberg_int16, Steinberg_Vst_String128) {
+  return Steinberg_kResultFalse;
+}
+Steinberg_Vst_UnitID SMTG_STDMETHODCALLTYPE uSelected(void*) { return 0; }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uSelect(void*, Steinberg_Vst_UnitID) { return Steinberg_kResultOk; }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uByBus(void*, Steinberg_Vst_MediaType, Steinberg_Vst_BusDirection,
+                                                Steinberg_int32, Steinberg_int32, Steinberg_Vst_UnitID*) {
+  return Steinberg_kResultFalse;
+}
+Steinberg_tresult SMTG_STDMETHODCALLTYPE uSetData(void*, Steinberg_int32, Steinberg_int32, struct Steinberg_IBStream*) {
+  return Steinberg_kResultFalse;
+}
+Steinberg_Vst_IUnitInfoVtbl kUnitVtbl = {uQuery,       uAddRef,      uRelease,       uUnitCount, uUnitInfo,
+                                         uListCount,   uListInfo,    uProgramName,   uProgramInfo,
+                                         uHasPitchNames, uPitchName, uSelected,      uSelect,    uByBus, uSetData};
+
+// ── Its track ───────────────────────────────────────────────────────────────
+
+using TFace = CtrlFace<Steinberg_Vst_ChannelContext_IInfoListenerVtbl>;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE tQuery(void* p, const Steinberg_TUID iid, void** o) {
+  return queryController(ctrl<TFace>(p), iid, o);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE tAddRef(void* p) {
+  return (Steinberg_uint32) (ctrl<TFace>(p)->refs.fetch_add(1) + 1);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE tRelease(void* p) { return releaseController(ctrl<TFace>(p)); }
+/** What it was told, as "name length first-unit last-unit colour". */
+Steinberg_tresult SMTG_STDMETHODCALLTYPE tInfos(void*, struct Steinberg_Vst_IAttributeList* list) {
+  if (!list) return Steinberg_kInvalidArgument;
+  Steinberg_int64 length = -1, colour = -1;
+  Steinberg_Vst_String128 name{};
+  list->lpVtbl->getInt(list, Steinberg_Vst_ChannelContext_kChannelNameLengthKey, &length);
+  list->lpVtbl->getInt(list, Steinberg_Vst_ChannelContext_kChannelColorKey, &colour);
+  list->lpVtbl->getString(list, Steinberg_Vst_ChannelContext_kChannelNameKey, name, (Steinberg_uint32) sizeof(name));
+  int n = 0;
+  while (n < 127 && name[n]) ++n;
+  char text[96];
+  std::snprintf(text, sizeof(text), "%d %d %04x %04x %llx", n, (int) length, (unsigned) name[0],
+                (unsigned) (n ? name[n - 1] : 0), (unsigned long long) colour);
+  writeEnvText("SONORE_SPLIT_TRACK", text);
+  return Steinberg_kResultOk;
+}
+Steinberg_Vst_ChannelContext_IInfoListenerVtbl kTrackVtbl = {tQuery, tAddRef, tRelease, tInfos};
+
+using MFace = CtrlFace<Steinberg_Vst_IMidiMappingVtbl>;
+Steinberg_tresult SMTG_STDMETHODCALLTYPE mQuery(void* p, const Steinberg_TUID iid, void** o) {
+  return queryController(ctrl<MFace>(p), iid, o);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE mAddRef(void* p) {
+  return (Steinberg_uint32) (ctrl<MFace>(p)->refs.fetch_add(1) + 1);
+}
+Steinberg_uint32 SMTG_STDMETHODCALLTYPE mRelease(void* p) { return releaseController(ctrl<MFace>(p)); }
+Steinberg_tresult SMTG_STDMETHODCALLTYPE mAssignment(void* p, Steinberg_int32, Steinberg_int16,
+                                                     Steinberg_Vst_CtrlNumber cc, Steinberg_Vst_ParamID* id) {
+  if (std::this_thread::get_id() != ctrl<MFace>(p)->home)
+    writeEnv("SONORE_SPLIT_CC_ELSEWHERE", readEnv("SONORE_SPLIT_CC_ELSEWHERE") + 1);
+  if (!id || cc != readEnv("SONORE_SPLIT_CC")) return Steinberg_kResultFalse;
+  *id = 100;
+  return Steinberg_kResultOk;
+}
+Steinberg_Vst_IMidiMappingVtbl kMidiMappingVtbl = {mQuery, mAddRef, mRelease, mAssignment};
+
 // ── The factory ─────────────────────────────────────────────────────────────
 
 Steinberg_tresult SMTG_STDMETHODCALLTYPE fQuery(void* self, const Steinberg_TUID iid, void** obj) {
@@ -811,6 +1024,9 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE fCreate(void*, Steinberg_FIDString cid,
     auto* c = new Controller();
     c->edit = {&kEditVtbl, c};
     c->connection = {&kControllerConnectionVtbl, c};
+    c->units = {&kUnitVtbl, c};
+    c->track = {&kTrackVtbl, c};
+    c->midi = {&kMidiMappingVtbl, c};
     const Steinberg_tresult r = queryController(c, iid, obj);
     releaseController(c);
     return r;

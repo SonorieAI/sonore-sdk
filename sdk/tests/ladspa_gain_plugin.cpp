@@ -22,11 +22,27 @@
 //                           library's plugins still sees two: a port that
 //                           claims to be audio AND control, which a host must
 //                           refuse rather than connect to a single float.
+//
+// Asked for its first plugin with SONORE_LADSPA_TEST_APPEND_TO set, it writes
+// SONORE_LADSPA_TEST_APPEND at the end of that file: what another host does to
+// a shared plugin cache while this library is being loaded.
+//
+// And with SONORE_LADSPA_TEST_UPDATE set to its own path, it does then what an
+// installer does: <path>.new takes its place, and it is <path>.old.
+//
+// Named .clap, it is a CLAP of one plugin, whose init() refuses while
+// SONORE_LADSPA_TEST_REFUSE is set, as one does that finds no licence or no
+// library it needs.
 #include <sonore/ladspa_abi.h>
 
+#include <clap/clap.h>
+
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <new>
+#include <string>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -209,22 +225,73 @@ Descriptor makeMalformed() {
 
 /** The PROCESS environment, not a C runtime's copy of it: the test sets the
  *  variable from its own runtime, which on Windows need not be this one. */
-bool malformedWanted() {
+bool wanted(const char* name, char* value, size_t size) {
 #if defined(_WIN32)
-  char value[8];
-  return GetEnvironmentVariableA("SONORE_LADSPA_TEST_MALFORMED", value, sizeof(value)) > 0;
+  return GetEnvironmentVariableA(name, value, (DWORD) size) > 0;
 #else
-  return std::getenv("SONORE_LADSPA_TEST_MALFORMED") != nullptr;
+  const char* v = std::getenv(name);
+  if (v) std::snprintf(value, size, "%s", v);
+  return v != nullptr;
 #endif
+}
+bool malformedWanted() {
+  char value[8];
+  return wanted("SONORE_LADSPA_TEST_MALFORMED", value, sizeof(value));
+}
+
+void appendAsAsked() {
+  char path[1024] = {}, text[1024] = {};
+#if defined(_WIN32)
+  GetEnvironmentVariableA("SONORE_LADSPA_TEST_APPEND_TO", path, sizeof(path));
+  GetEnvironmentVariableA("SONORE_LADSPA_TEST_APPEND", text, sizeof(text));
+#else
+  if (const char* v = std::getenv("SONORE_LADSPA_TEST_APPEND_TO")) std::snprintf(path, sizeof(path), "%s", v);
+  if (const char* v = std::getenv("SONORE_LADSPA_TEST_APPEND")) std::snprintf(text, sizeof(text), "%s", v);
+#endif
+  char own[1024] = {};
+  if (wanted("SONORE_LADSPA_TEST_UPDATE", own, sizeof(own))) {
+    const std::string file = own;
+    if (std::rename(file.c_str(), (file + ".old").c_str()) == 0) std::rename((file + ".new").c_str(), file.c_str());
+  }
+  std::FILE* f = path[0] ? std::fopen(path, "ab") : nullptr;
+  if (!f) return;
+  std::fputs(text, f);
+  std::fclose(f);
 }
 
 const Descriptor kGain = makeGain();
 const Descriptor kStereo = makeStereo();
 const Descriptor kMalformed = makeMalformed();
 
+// ── The CLAP of one plugin ───────────────────────────────────────────────────
+
+const char* const kNoFeatures[] = {nullptr};
+const clap_plugin_descriptor_t kClapPlugin = {
+    CLAP_VERSION, "com.sonore.test.refuses", "Sonore Test Refuses", "Sonore SDK tests", "", "", "", "1.0", "",
+    kNoFeatures};
+uint32_t CLAP_ABI clapCount(const clap_plugin_factory_t*) { return 1; }
+const clap_plugin_descriptor_t* CLAP_ABI clapDescriptor(const clap_plugin_factory_t*, uint32_t index) {
+  return index == 0 ? &kClapPlugin : nullptr;
+}
+const clap_plugin_t* CLAP_ABI clapCreate(const clap_plugin_factory_t*, const clap_host_t*, const char*) {
+  return nullptr; // described, and no more
+}
+const clap_plugin_factory_t kClapFactory = {clapCount, clapDescriptor, clapCreate};
+bool CLAP_ABI clapInit(const char*) {
+  char value[8];
+  return !wanted("SONORE_LADSPA_TEST_REFUSE", value, sizeof(value));
+}
+void CLAP_ABI clapDeinit() {}
+const void* CLAP_ABI clapGetFactory(const char* id) {
+  return std::strcmp(id, CLAP_PLUGIN_FACTORY_ID) == 0 ? &kClapFactory : nullptr;
+}
+
 } // namespace
 
+extern "C" CLAP_EXPORT const clap_plugin_entry_t clap_entry = {CLAP_VERSION, clapInit, clapDeinit, clapGetFactory};
+
 SONORE_LADSPA_EXPORT const sonore::ladspa::Descriptor* ladspa_descriptor(unsigned long index) {
+  if (index == 0) appendAsAsked();
   if (index == 2) return malformedWanted() ? &kMalformed : nullptr;
   return index == 0 ? &kGain : (index == 1 ? &kStereo : nullptr);
 }

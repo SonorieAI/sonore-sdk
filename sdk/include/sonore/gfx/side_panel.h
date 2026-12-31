@@ -63,11 +63,13 @@ public:
     if (was && localBounds().contains(e.position) && onClick) onClick();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && key.character != ' ') return false;
     if (onClick) onClick();
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;
@@ -84,7 +86,7 @@ private:
  * Add it as a child of the component it should cover (usually the editor's
  * root) and open it with showOrHide(true, now). The owner calls
  * setInputClock(now) and tick(now) on every frame, or the slide never moves.
- * The content is not owned and must outlive the panel or be replaced first.
+ * The content is not owned; destroyed first, it leaves the drawer empty.
  * Message thread only.
  */
 class SidePanel : public Overlay {
@@ -177,6 +179,9 @@ public:
     clock_ = now;
     if (show == showing_ && (show ? isVisible() : true)) return;
     showing_ = show;
+    // What loses the keyboard here commits what was typed in it, and whoever
+    // hears of that may take this drawer away.
+    detail::DeletionWatch alive(this);
     if (show) {
       coverParent();
       if (!isVisible()) {
@@ -190,6 +195,7 @@ public:
         // or the drawer would remember itself as where to go back to.
         if (!isInside(router->focused())) focusBefore_ = router->focused();
         if (Component* first = firstFocusable(&body_)) router->setFocus(first);
+        if (alive.deleted) return;
       }
     }
     animator_.animateBounds(&body_, restingBounds(show), slideSeconds_, now, show ? Easing::Out : Easing::In);
@@ -202,11 +208,12 @@ public:
         Component* restore = focusBefore_;
         focusBefore_ = nullptr;
         router->setFocus(stillInTree(restore) ? restore : nullptr);
+        if (alive.deleted) return;
       }
     }
-    finishIfClosed();
     repaint();
-    if (onPanelShowHide) onPanelShowHide(show);
+    finishIfClosed();
+    if (!alive.deleted && onPanelShowHide) onPanelShowHide(show);
   }
 
   /** The state the drawer is heading for: true from the moment it starts
@@ -223,7 +230,11 @@ public:
     const bool moved = animator_.tick(now);
     if (moved) {
       repaint();
-      if (onPanelMove) onPanelMove();
+      if (onPanelMove) {
+        detail::DeletionWatch alive(this); // its owner may answer by deleting this
+        onPanelMove();
+        if (alive.deleted) return true;
+      }
     }
     finishIfClosed();
     return moved;
@@ -257,10 +268,11 @@ public:
 
   // ── Component ────────────────────────────────────────────────────────────
 
-  /** Puts the drawer at rest for the new size, unless it is sliding. */
+  /** Puts the drawer at rest for the new size. A slide in progress ends there:
+   *  it was on its way to where the edge used to be. */
   void resized() override {
-    if (!animator_.isAnimating()) body_.setBounds(restingBounds(showing_));
-    layoutBody();
+    placeAtRest();
+    finishIfClosed();
   }
 
   /** The dim, as dark as openFraction() says: none closed, the full dim
@@ -305,6 +317,9 @@ private:
         lf.drawSidePanelTitle(g, Rect(0.0f, 0.0f, localBounds().w, owner->titleHeight_), owner->title_, font());
     }
     void resized() override { owner->layoutBody(); }
+    void childRemoved(Component* child) override {
+      if (child == owner->content_) owner->content_ = nullptr;
+    }
 
     /** The title bar drags: back towards the edge far enough and the drawer
      *  is thrown away, short of that it springs back. */
@@ -407,7 +422,7 @@ private:
     if (!c || !c->isVisible()) return nullptr;
     for (Component* child : c->children()) {
       if (child == &close_ || !child->isVisible()) continue;
-      if (child->wantsKeyboardFocus()) return child;
+      if (child->takesKeyboardFocus()) return child;
       if (Component* deeper = firstFocusable(child)) return deeper;
     }
     return c == &body_ && close_.isVisible() ? &close_ : nullptr;

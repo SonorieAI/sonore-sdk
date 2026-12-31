@@ -2,17 +2,14 @@
 //
 // The macOS end of accessibility: handing our component tree to NSAccessibility.
 //
-// ── Written, compiled, never run ────────────────────────────────────────────
+// ── What has been run ───────────────────────────────────────────────────────
 //
-// Said first, as window_cocoa.h says it: as of 2026-10-14 no machine in this
-// project has executed a line of this file. It has been COMPILED, on Windows,
-// against the Objective-C runtime shim in tests/au_shim (tests/
-// mac_syntax_mac_input.cpp), which proves every name exists and every call has
-// the right shape -- and not that VoiceOver hears anything. The Windows bridge
-// (uia_win32.h) is verified by being the screen reader; this one is verified by
-// nobody until a Mac developer runs tests/mac_input_selftest.cpp, which asks
-// AppKit -- through the same attribute API the accessibility server uses --
-// what this file exposes, and prints it.
+// tests/mac_input_selftest.cpp asks a real view and its elements, on a Mac, by
+// the methods AppKit calls on a reader's behalf: what is there, what it reads,
+// where it is on the screen, pressing, setting and focusing it, and an editor
+// that closes while it is being asked. The Windows bridge (uia_win32.h) is
+// verified by being the screen reader; that takes a permission here, so what
+// VoiceOver says of this one is for a person to hear (--wait).
 //
 // ── The shape ───────────────────────────────────────────────────────────────
 //
@@ -63,6 +60,8 @@
 #include <string>
 #include <vector>
 
+#include "../apple_platform.h"
+#include "../path_io.h"
 #include "accessibility.h"
 
 // Method type encodings. BOOL is `bool` ("B") on arm64 and `signed char` ("c")
@@ -120,7 +119,7 @@ struct AxRect {
 };
 
 inline id string(const std::string& utf8) {
-  return send<id>(cls("NSString"), sel("stringWithUTF8String:"), utf8.c_str());
+  return send<id>(cls("NSString"), sel("stringWithUTF8String:"), pathio::wellFormedUtf8(utf8).c_str());
 }
 
 /** An NSString's UTF-8, or empty for nil or anything that is not one. */
@@ -192,6 +191,7 @@ inline bool viewOnScreen(id view, Rect* out) {
 
 class MacAccessibilityRoot;
 inline Class elementClass();
+inline MacAccessibilityRoot* rootOf(id element);
 
 /**
  * The bridge: the snapshot, the elements, and the announcements.
@@ -251,9 +251,11 @@ public:
     Rect frame;
     if (!view_ || !viewOnScreen(view_, &frame)) return view_;
     const Point p = detail::screenPointToFlippedView(frame, {(float) onScreen.x, (float) onScreen.y});
-    // Backwards, so the TOPMOST wins -- the snapshot is in paint order.
+    // Backwards, so the TOPMOST wins -- the snapshot is in paint order. Only
+    // where it is drawn: what is scrolled out of a viewport lies over whatever
+    // is above the viewport.
     for (size_t i = nodes_.size(); i-- > 0;)
-      if (nodes_[i].info.bounds.contains(p)) return elements_[i];
+      if (nodes_[i].visibleBounds.contains(p)) return elements_[i];
     return view_;
   }
 
@@ -337,8 +339,9 @@ public:
   bool perform(id element, AccessibleAction action) {
     Component* c = liveComponentOf(element);
     if (!c) return false;
+    const Kept kept(element);
     const bool done = c->performAccessibleAction(action);
-    afterChange(element, done);
+    if (rootOf(element) == this) afterChange(element, done); // else it closed the window
     return done;
   }
 
@@ -347,12 +350,13 @@ public:
   bool setValue(id element, id value) {
     Component* c = liveComponentOf(element);
     if (!c || !value) return false;
+    const Kept kept(element);
     bool done = false;
     if (send<BOOL>(value, sel("isKindOfClass:"), cls("NSString")))
       done = c->setAccessibleText(utf8Of(value));
     else if (send<BOOL>(value, sel("isKindOfClass:"), cls("NSNumber")))
       done = c->setAccessibleValue(send<double>(value, sel("doubleValue")));
-    afterChange(element, done);
+    if (rootOf(element) == this) afterChange(element, done);
     return done;
   }
 
@@ -360,8 +364,10 @@ public:
    *  the view made first responder so the keys follow it. */
   bool focus(id element) {
     Component* c = liveComponentOf(element);
-    if (!c || !router_ || !c->wantsKeyboardFocus()) return false;
+    if (!c || !router_ || !c->takesKeyboardFocus()) return false;
+    const Kept kept(element);
     router_->setFocus(c);
+    if (rootOf(element) != this) return true; // what took the focus closed the window
     id win = window();
     if (win) send<BOOL>(win, sel("makeFirstResponder:"), view_);
     afterChange(element, true);
@@ -369,6 +375,16 @@ public:
   }
 
 private:
+  /** An element kept while the plugin acts on it. What a press does may close
+   *  the window, and this with it: the element is then what is left to ask. */
+  struct Kept {
+    explicit Kept(id e) : element(e) { send<id>(element, sel("retain")); }
+    ~Kept() { send<void>(element, sel("release")); }
+    Kept(const Kept&) = delete;
+    Kept& operator=(const Kept&) = delete;
+    id element;
+  };
+
   static int indexOf(id element) {
     if (!element) return -1;
     void* value = nullptr;
@@ -685,6 +701,7 @@ inline Class elementClass() {
     std::snprintf(name, sizeof(name), "SonoreAXElement_%llx",
                   (unsigned long long) (uintptr_t) (void*) &axRole);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &axRole); // its methods are our code
     Class c = objc_allocateClassPair(base, name, 0);
     if (!c) return objc_getClass(name);
     class_addIvar(c, "sonoreAxRoot", sizeof(void*), 3, "^v");

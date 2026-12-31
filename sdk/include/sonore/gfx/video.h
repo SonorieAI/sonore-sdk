@@ -53,6 +53,14 @@
 // clock error (tens of ppm, a few milliseconds a minute) until the next seek
 // or play re-aligns them.
 //
+// An MP4 or a MOV says in its edit lists where in each track the film begins:
+// a frame or two in where the encoder reorders pictures, and 21 ms in for the
+// sound of most encoders. AVFoundation goes by them. Media Foundation does not,
+// or not right, for the simple ones, which are most of them: Windows 11 26300
+// passes them over, and Server 2022 adds what it should take off. So on Windows
+// those are read here, the first packets of the file say what its times are
+// counted from, and time 0 is the film's own.
+//
 // ── Platforms ───────────────────────────────────────────────────────────────
 //
 // Windows: Media Foundation. IMFSourceReader with video processing converts
@@ -63,8 +71,9 @@
 // macOS: AVFoundation, through the Objective-C runtime like window_cocoa.h,
 // with every C function resolved by dlsym -- so a project links no framework
 // it did not already. AVPlayer + AVPlayerItemVideoOutput for playback,
-// AVAssetReader for VideoReader, AVCaptureSession for cameras. COMPILED
-// against tests/au_shim, never run: no machine here can.
+// AVAssetReader for VideoReader, AVCaptureSession for cameras. Files are RUN
+// by modules_test.cpp; a camera only where the program declares it uses one.
+// Faster than 2x AVPlayer shows key frames alone.
 //
 // Linux: neither. Every entry point reports "not available on this platform"
 // rather than pretending; GStreamer or V4L2 would be the way in.
@@ -92,11 +101,14 @@
 #include "../audio_ring.h"
 #include "../audio_wasapi.h"
 #include "../path_io.h"
+#include "../system_audio_format.h"
 #elif defined(__APPLE__) || defined(SONORE_APPLE_SYNTAX_CHECK)
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/objc.h>
 #include <objc/runtime.h>
+
+#include "../apple_platform.h"
 #endif
 
 #include <algorithm>
@@ -115,6 +127,7 @@
 #include <utility>
 #include <vector>
 
+#include "../path_io.h"
 #include "bitmap.h"
 #include "component.h"
 #include "graphics.h"
@@ -396,6 +409,10 @@ struct MediaTimeRange {
 struct PixelSize {
   double width, height;
 };
+/** CMVideoDimensions. */
+struct Dimensions {
+  int32_t width, height;
+};
 
 /** kCMTimeZero and kCMTimePositiveInfinity, by value. */
 inline MediaTime timeZero() { return {0, 1, 1u, 0}; }
@@ -420,6 +437,7 @@ struct Api {
   void* (*CMSampleBufferGetDataBuffer)(void*) = nullptr;
   size_t (*CMBlockBufferGetDataLength)(void*) = nullptr;
   int32_t (*CMBlockBufferCopyDataBytes)(void*, size_t, size_t, void*) = nullptr;
+  Dimensions (*CMVideoFormatDescriptionGetDimensions)(void*) = nullptr;
   int32_t (*CVPixelBufferLockBaseAddress)(void*, uint64_t) = nullptr;
   int32_t (*CVPixelBufferUnlockBaseAddress)(void*, uint64_t) = nullptr;
   void* (*CVPixelBufferGetBaseAddress)(void*) = nullptr;
@@ -466,6 +484,8 @@ inline const Api& api() {
     r.CMBlockBufferGetDataLength = (size_t(*)(void*)) dlsym(cm, "CMBlockBufferGetDataLength");
     r.CMBlockBufferCopyDataBytes =
         (int32_t(*)(void*, size_t, size_t, void*)) dlsym(cm, "CMBlockBufferCopyDataBytes");
+    r.CMVideoFormatDescriptionGetDimensions =
+        (Dimensions(*)(void*)) dlsym(cm, "CMVideoFormatDescriptionGetDimensions");
     r.CVPixelBufferLockBaseAddress = (int32_t(*)(void*, uint64_t)) dlsym(cv, "CVPixelBufferLockBaseAddress");
     r.CVPixelBufferUnlockBaseAddress =
         (int32_t(*)(void*, uint64_t)) dlsym(cv, "CVPixelBufferUnlockBaseAddress");
@@ -532,7 +552,7 @@ inline Ret sendForStruct(id target, const char* selector, Args... args) {
 inline id classNamed(const char* name) { return (id) objc_getClass(name); }
 
 inline id nsString(const std::string& s) {
-  return send<id>(classNamed("NSString"), "stringWithUTF8String:", s.c_str());
+  return send<id>(classNamed("NSString"), "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
 }
 
 inline std::string fromNSString(id s) {
@@ -585,6 +605,38 @@ inline id bgraSettings() {
   const id values[1] = {nsNumberUnsigned(0x42475241u)}; // 'BGRA'
   return nsDictionary(values, keys, 1);
 }
+
+/** The size of a video track's decoded frames. naturalSize is another thing:
+ *  what the picture is shown at, wider where its pixels are. */
+inline Dimensions frameSizeOf(id track) {
+  id formats = send<id>(track, "formatDescriptions");
+  if (nsCount(formats) > 0 && api().CMVideoFormatDescriptionGetDimensions) {
+    const Dimensions d = api().CMVideoFormatDescriptionGetDimensions((void*) nsAt(formats, 0));
+    if (d.width > 0 && d.height > 0) return d;
+  }
+  const PixelSize shown = send<PixelSize>(track, "naturalSize");
+  const auto whole = [](double v) { return v > 0.0 && v < 1e6 ? (int32_t) (v + 0.5) : 0; };
+  return {whole(shown.width), whole(shown.height)};
+}
+
+/** ": why", from the object's own -error, or nothing. */
+inline std::string because(id object) {
+  id error = object ? send<id>(object, "error") : nil;
+  const std::string why = error ? fromNSString(send<id>(error, "localizedDescription")) : std::string();
+  return why.empty() ? why : ": " + why;
+}
+
+/** Why an asset gave no video track: it could not be read, or it has none. */
+inline std::string whyNoVideo(id asset) {
+  id error = nil;
+  if (asset) send<long>(asset, "statusOfValueForKey:error:", nsString("tracks"), &error);
+  const std::string why = error ? fromNSString(send<id>(error, "localizedDescription")) : std::string();
+  return why.empty() ? "the file has no video stream" : "the file could not be opened as media: " + why;
+}
+
+/** An AVAssetReader that gave no more samples: AVAssetReaderStatusFailed, and
+ *  not the end. */
+inline bool readerFailed(id reader) { return reader && send<long>(reader, "status") == 3; }
 
 /** A locked CVPixelBuffer's rows into a Bitmap. */
 inline bool copyPixelBuffer(void* pixelBuffer, Bitmap& out) {
@@ -675,6 +727,7 @@ public:
     skipBefore_ = audioSkipBefore_ = -1.0;
     audioPending_.clear();
     audioOffset_ = 0;
+    audioSilence_ = 0;
     // The last file's soundtrack format and position went on into the next:
     // audioSampleRate() answered for a soundtrack not set up, and the next
     // file's sound started where the last one's had been sought to.
@@ -693,7 +746,8 @@ public:
   /** Seconds; 0 when the container does not say. */
   double duration() const { return duration_; }
   /** The nominal rate; 0 when the container does not say (variable-rate
-   *  recordings often do not). */
+   *  recordings often do not). On Windows a Matroska or WebM file's is held
+   *  against its first frames, and is theirs where the file has none. */
   double frameRate() const { return frameRate_; }
   /** Whether the file has a soundtrack, which readAudio can deliver. */
   bool hasAudio() const { return hasAudio_; }
@@ -728,7 +782,9 @@ public:
   /**
    * Ask for the soundtrack as 32-bit float, interleaved, at this rate and
    * channel count -- converted by the platform. 48 kHz stereo until called.
-   * False when the file has no soundtrack or the conversion is refused;
+   * False when the file has no soundtrack or the conversion is refused (on
+   * Windows, of three to eight channels of Apple Lossless, or six of Vorbis, to
+   * more than two but fewer than it has);
    * audioSampleRate()/audioChannels() say what is actually delivered.
    */
   bool setAudioFormat(int sampleRate, int channels) {
@@ -755,6 +811,13 @@ public:
     const size_t ch = (size_t) audioChannels_;
     size_t written = 0;
     while (written < maxFrames) {
+      if (audioSilence_ > 0) { // before the first sound of a track that comes in late
+        const size_t take = (size_t) (std::min)(audioSilence_, (uint64_t) (maxFrames - written));
+        std::fill_n(interleaved + written * ch, take * ch, 0.0f);
+        audioSilence_ -= take;
+        written += take;
+        continue;
+      }
       if (audioOffset_ < audioPending_.size()) {
         const size_t frames = (audioPending_.size() - audioOffset_) / ch;
         const size_t take = (std::min)(frames, maxFrames - written);
@@ -820,6 +883,7 @@ private:
   int audioRate_ = 0, audioChannels_ = 0;
   std::vector<float> audioPending_;
   size_t audioOffset_ = 0;
+  uint64_t audioSilence_ = 0; // frames of it, before anything of the track's
   double audioSkipBefore_ = -1.0;
   double audioPosition_ = 0.0;
 
@@ -829,6 +893,20 @@ private:
   bool comOwned_ = false, mfStarted_ = false;
   int bufferWidth_ = 0, bufferHeight_ = 0, cropX_ = 0, cropY_ = 0;
   LONG stride_ = 0;
+  bool matroska_ = false;
+  // Where the film begins in each track, and what makes its time of a reader's.
+  sysaudiodetail::TrackStart pictureStart_, soundStart_;
+  double soundBefore_ = 0.0; // seconds of the soundtrack to come that the reader has no time for but 0
+  /** A seek of which nothing has come yet: how far into the track it was, by the
+   *  reader's times, and how often it may still be done again from further back. */
+  struct Sought {
+    double place = 0.0;
+    int again = 0;
+  };
+  Sought pictureSought_, soundSought_;
+  UINT32 foldedChannels_ = 0; // of a soundtrack to be folded here, or 0
+  bool alacOrder_ = false;    // which is to be put in a WAV's order first
+  std::vector<float> foldedPacket_;
 
   static DWORD firstVideo() { return (DWORD) MF_SOURCE_READER_FIRST_VIDEO_STREAM; }
   static DWORD firstAudio() { return (DWORD) MF_SOURCE_READER_FIRST_AUDIO_STREAM; }
@@ -845,7 +923,15 @@ private:
     mfStarted_ = true;
 
     if (!createReader(video_, true)) return false;
+    matroska_ = isMatroska();
     if (!requestRgb32()) return false;
+    if (matroska_) frameRate_ = matroskaFrameRate();
+    std::vector<uint8_t> moov;
+    if (sysaudiodetail::readMoov(path_.c_str(), &moov) &&
+        sysaudiodetail::trackStartsIn(moov.data(), moov.size(), &pictureStart_, &soundStart_))
+      measureShifts(moov);
+    // What is before it is not to be seen.
+    if (pictureStart_.begin > 0.0) skipBefore_ = 0.0;
 
     PROPVARIANT value;
     PropVariantInit(&value);
@@ -858,6 +944,143 @@ private:
     detail::mf::Ref<IMFMediaType> audioType;
     hasAudio_ = SUCCEEDED(video_->GetNativeMediaType(firstAudio(), 0, audioType.put()));
     return true;
+  }
+
+  bool isMatroska() const {
+    std::FILE* f = pathio::open(path_.c_str(), "rb");
+    if (!f) return false;
+    uint8_t head[4] = {};
+    const bool read = std::fread(head, 1, sizeof(head), f) == sizeof(head);
+    std::fclose(f);
+    return read && std::memcmp(head, "\x1A\x45\xDF\xA3", 4) == 0;
+  }
+
+  /**
+   * Media Foundation halves the rate of a Matroska file that says it is
+   * progressive, and not of one that says nothing. Which of the two this is,
+   * its first packets tell, read as they are and not decoded. Without a rate
+   * in the file it is theirs, if they are evenly spaced, or 0.
+   */
+  double matroskaFrameRate() {
+    detail::mf::Ref<IMFSourceReader> packets;
+    if (!createReader(packets, true)) {
+      error_.clear(); // the film itself is open
+      return 0.0;
+    }
+    std::vector<double> times;
+    bool all = false;
+    for (int i = 0; i < 1000 && times.size() < 48 && !all; ++i) {
+      DWORD stream = 0, flags = 0;
+      LONGLONG time = 0;
+      detail::mf::Ref<IMFSample> sample;
+      if (FAILED(packets->ReadSample(firstVideo(), 0, &stream, &flags, &time, sample.put()))) break;
+      all = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+      if (sample) times.push_back((double) time / 1e7);
+    }
+    std::sort(times.begin(), times.end());
+    // They come in the order they are decoded in, up to 16 out of place: among
+    // the last of them some may be missing.
+    if (!all) times.resize(times.size() > 16 ? times.size() - 16 : 0);
+    if (times.size() < 2) return 0.0;
+    std::vector<double> gaps;
+    for (size_t i = 1; i < times.size(); ++i) gaps.push_back(times[i] - times[i - 1]);
+    std::nth_element(gaps.begin(), gaps.begin() + (std::ptrdiff_t) (gaps.size() / 2), gaps.end());
+    const double gap = gaps[gaps.size() / 2]; // the middle one, whatever frames were dropped
+    const double said = nominalFrameRate(packets.get());
+    const double ratio = gap > 0.0 && said > 0.0 ? 1.0 / (gap * said) : 0.0;
+    if (ratio > 0.9 && ratio < 1.1) return said;
+    if (ratio > 1.8 && ratio < 2.2) return said * 2.0;
+    const double step = (times.back() - times.front()) / (double) (times.size() - 1);
+    for (size_t i = 0; i < times.size(); ++i) // to the millisecond, as the file has them
+      if (std::fabs(times[i] - times[0] - step * (double) i) > 0.0015) return 0.0;
+    return step > 0.0 ? 1.0 / step : 0.0;
+  }
+
+  /** The rate the file gives, or 0. The converted type has one always: 30, or
+   *  29.97, where the file gives none. */
+  static double nominalFrameRate(IMFSourceReader* reader) {
+    detail::mf::Ref<IMFMediaType> native;
+    UINT32 num = 0, den = 0;
+    if (FAILED(reader->GetNativeMediaType(firstVideo(), 0, native.put())) ||
+        FAILED(MFGetAttributeRatio(native.get(), MF_MT_FRAME_RATE, &num, &den)) || den == 0)
+      return 0.0;
+    return (double) num / (double) den;
+  }
+
+  static bool isMoved(const sysaudiodetail::TrackStart& start) { return start.begin > 0.0 || start.at > 0.0; }
+
+  /** What the reader's times are counted from, by the first packets of each
+   *  track that does not begin with the film. */
+  void measureShifts(const std::vector<uint8_t>& moov) {
+    if (!isMoved(pictureStart_) && !isMoved(soundStart_)) return;
+    detail::mf::Ref<IMFSourceReader> packets;
+    if (!createReader(packets, true)) {
+      error_.clear(); // the film itself is open
+      return;
+    }
+    // Before anything is read: one chosen later begins where the other is.
+    packets->SetStreamSelection(firstAudio(), TRUE);
+    for (const bool picture : {true, false}) {
+      sysaudiodetail::TrackStart& start = picture ? pictureStart_ : soundStart_;
+      if (!isMoved(start)) continue;
+      std::vector<sysaudiodetail::TrackPacket> first;
+      double latest = 0.0;
+      // Eight with a time of their own. Of a track cut far in, many may come
+      // before that with none, and then it is as on Windows 11.
+      for (int i = 0, own = 0; i < 256 && own < 8; ++i) {
+        DWORD stream = 0, flags = 0, bytes = 0;
+        LONGLONG time = 0;
+        detail::mf::Ref<IMFSample> sample;
+        if (FAILED(packets->ReadSample(picture ? firstVideo() : firstAudio(), 0, &stream, &flags, &time, sample.put())) ||
+            (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+          break;
+        if (!sample) continue;
+        sample->GetTotalLength(&bytes);
+        first.push_back({(double) time / 1e7, bytes});
+        if (first.back().time > latest) {
+          latest = first.back().time;
+          ++own;
+        }
+      }
+      sysaudiodetail::measureShift(moov.data(), moov.size(), picture, first, &start);
+    }
+  }
+
+  /** Where in its track a time of the film is, by the reader's times. It refuses
+   *  a place past the film's length, though the track goes on: from there it is
+   *  read on. */
+  double placeInTrack(double seconds, const sysaudiodetail::TrackStart& start) const {
+    const double place = seconds - start.shift;
+    return seconds - start.at <= duration_ ? (std::min)(place, duration_) : place;
+  }
+
+  /** And back, of a time the reader gave. */
+  static double timeInFilm(LONGLONG time, const sysaudiodetail::TrackStart& start) {
+    const LONGLONG shift = detail::mf::toHundredNanoseconds(std::fabs(start.shift));
+    return (double) (start.shift < 0.0 ? time - shift : time + shift) / 1e7;
+  }
+
+  static HRESULT setPosition(IMFSourceReader* reader, double place) {
+    PROPVARIANT position;
+    PropVariantInit(&position);
+    position.vt = VT_I8;
+    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(place);
+    return reader->SetCurrentPosition(GUID_NULL, position);
+  }
+
+  /** What to remember of a seek to `place`. Twice more is only for a track that
+   *  does not begin with the film: a reader need not take the times it gives. */
+  static Sought soughtTo(double place, const sysaudiodetail::TrackStart& start) {
+    return {isMoved(start) ? place : 0.0, 2};
+  }
+
+  /** Go further back, after a seek that led `late` seconds past where it was to.
+   *  False where that was from the first of the track already, or often enough. */
+  static bool goBack(IMFSourceReader* reader, Sought& sought, double late) {
+    if (!(sought.place > 0.0) || sought.again == 0) return false;
+    sought.place = (std::max)(0.0, sought.place - 2.0 * late - (sought.again == 2 ? 1.0 : 10.0));
+    --sought.again;
+    return SUCCEEDED(setPosition(reader, sought.place));
   }
 
   bool createReader(detail::mf::Ref<IMFSourceReader>& reader, bool forVideo) {
@@ -891,7 +1114,35 @@ private:
     wanted->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     hr = video_->SetCurrentMediaType(firstVideo(), nullptr, wanted.get());
     if (FAILED(hr)) return failHr("the video could not be decoded to RGB", hr);
+    steadyHevcDecoder();
     return readVideoFormat();
+  }
+
+  /**
+   * Windows' HEVC decoder works on several pictures at once, and a seek then
+   * upsets it: now and then the pictures after it came out of order, or one
+   * was missing, and after some dozens or hundreds of seeks, most readily near
+   * the end of a film, its threads waited for each other and ReadSample() for
+   * them, for good. Told that latency matters it finishes each picture before
+   * the next, and none of that happens. The pictures are the same, in the
+   * order they are shown in. It costs a sixth of its speed, two fifths in some
+   * films. Only for this codec: the others were not seen to do it.
+   */
+  void steadyHevcDecoder() {
+    detail::mf::Ref<IMFMediaType> native;
+    GUID codec{};
+    if (FAILED(video_->GetNativeMediaType(firstVideo(), 0, native.put())) ||
+        FAILED(native->GetGUID(MF_MT_SUBTYPE, &codec)) ||
+        (codec.Data1 != 0x43564548 && codec.Data1 != 0x53564548 && codec.Data1 != 0x35363248)) // HEVC, HEVS, H265
+      return;
+    // MF_LOW_LATENCY, which the headers have only for a program that is for
+    // Windows 8 and later.
+    const GUID lowLatency = {0x9c27891a, 0xed7a, 0x40e1, {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+    detail::mf::Ref<IMFTransform> decoder;
+    detail::mf::Ref<IMFAttributes> attributes;
+    if (SUCCEEDED(video_->GetServiceForStream(firstVideo(), GUID_NULL, IID_PPV_ARGS(decoder.put()))) && decoder &&
+        SUCCEEDED(decoder->GetAttributes(attributes.put())) && attributes)
+      attributes->SetUINT32(lowLatency, TRUE);
   }
 
   bool readVideoFormat() {
@@ -929,9 +1180,7 @@ private:
         height_ = ch;
       }
     }
-    UINT32 num = 0, den = 0;
-    if (SUCCEEDED(MFGetAttributeRatio(current.get(), MF_MT_FRAME_RATE, &num, &den)) && den != 0)
-      frameRate_ = (double) num / (double) den;
+    if (!matroska_) frameRate_ = nominalFrameRate(video_.get());
     return true;
   }
 
@@ -944,74 +1193,122 @@ private:
       const HRESULT hr = video_->ReadSample(firstVideo(), 0, &stream, &flags, &time, sample.put());
       if (FAILED(hr)) return failHr("decoding failed", hr);
       if (flags & MF_SOURCE_READERF_ERROR) return fail("decoding failed");
-      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        if (goBack(video_.get(), pictureSought_, 0.0)) continue;
+        return false;
+      }
       if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !readVideoFormat()) return false;
       if (!sample) continue; // a gap in the stream: nothing to show yet
-      const double seconds = (double) time / 1e7;
+      const double seconds = timeInFilm(time, pictureStart_);
       if (skipBefore_ >= 0.0) {
         // Half a frame of tolerance: a timestamp of 0.49999 is the frame at 0.5.
-        const double half = frameRate_ > 0.0 ? 0.5 / frameRate_ : 0.001;
-        if (seconds < skipBefore_ - half) continue;
+        // Matroska's are to the millisecond, and its rate may be a guess.
+        const double tolerance = frameRate_ > 0.0 && !matroska_ ? 0.5 / frameRate_ : 0.001;
+        const double target = (std::max)(skipBefore_, pictureStart_.at);
+        if (seconds > target + tolerance && goBack(video_.get(), pictureSought_, seconds - target)) continue;
+        pictureSought_ = Sought();
+        if (seconds < target - tolerance) continue;
         skipBefore_ = -1.0;
       }
       if (!detail::mf::copyRgb32Sample(sample.get(), stride_, bufferWidth_, bufferHeight_, cropX_, cropY_,
                                        width_, height_, frame))
         return fail("a decoded frame did not match its format");
-      if (timestamp) *timestamp = seconds;
+      // The one the film begins in the middle of is seen from its beginning.
+      if (timestamp) *timestamp = (std::max)(seconds, pictureStart_.at);
       return true;
     }
   }
 
   bool seekVideoPlatform(double seconds) {
-    PROPVARIANT position;
-    PropVariantInit(&position);
-    position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(seconds);
-    const HRESULT hr = video_->SetCurrentPosition(GUID_NULL, position);
+    const double place = placeInTrack(seconds, pictureStart_);
+    const HRESULT hr = setPosition(video_.get(), place);
     if (FAILED(hr)) return failHr("seeking failed", hr);
+    pictureSought_ = soughtTo(place, pictureStart_);
     return true;
   }
 
   bool configureAudioPlatform() {
     audioReady_ = false;
-    if (!audio_ && !createReader(audio_, false)) return false;
+    if (!audio_) {
+      if (!createReader(audio_, false)) return false;
+      foldedChannels_ = channelsToFold();
+    }
+    // Those are folded here: Windows takes them for other channels than they
+    // are, and the centre came out of the left and the front right out of both.
+    if (foldedChannels_ > 0 && !sysaudiodetail::canFoldWavOrder(foldedChannels_, (UINT32) wantChannels_))
+      return fail("the soundtrack could not be converted to that many channels");
+    const UINT32 asked = foldedChannels_ > 0 ? foldedChannels_ : (UINT32) wantChannels_;
     detail::mf::Ref<IMFMediaType> wanted;
     HRESULT hr = MFCreateMediaType(wanted.put());
     if (FAILED(hr)) return failHr("no media type", hr);
     wanted->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     wanted->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
     wanted->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT32) wantRate_);
-    wanted->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, (UINT32) wantChannels_);
+    wanted->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, asked);
     wanted->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-    wanted->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT32) wantChannels_ * 4u);
-    wanted->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32) wantRate_ * (UINT32) wantChannels_ * 4u);
+    wanted->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, asked * 4u);
+    wanted->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT32) wantRate_ * asked * 4u);
     hr = audio_->SetCurrentMediaType(firstAudio(), nullptr, wanted.get());
     if (FAILED(hr)) return failHr("the soundtrack could not be converted to that format", hr);
-    detail::mf::Ref<IMFMediaType> current;
-    hr = audio_->GetCurrentMediaType(firstAudio(), current.put());
-    if (FAILED(hr)) return failHr("no current audio format", hr);
     UINT32 rate = 0, channels = 0;
-    current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-    current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
-    if (rate == 0 || channels == 0 || channels > 32) return fail("the soundtrack reports no usable format");
+    hr = currentAudioFormat(rate, channels);
+    if (FAILED(hr)) return failHr("no current audio format", hr);
+    if (rate == 0 || channels == 0 || channels > 32 || (foldedChannels_ > 0 && channels != foldedChannels_))
+      return fail("the soundtrack reports no usable format");
     audioRate_ = (int) rate;
-    audioChannels_ = (int) channels;
+    audioChannels_ = foldedChannels_ > 0 ? wantChannels_ : (int) channels;
     audioReady_ = true;
     return seekAudioPlatform(audioPosition_);
   }
 
+  HRESULT currentAudioFormat(UINT32& rate, UINT32& channels) {
+    detail::mf::Ref<IMFMediaType> current;
+    const HRESULT hr = audio_->GetCurrentMediaType(firstAudio(), current.put());
+    if (FAILED(hr)) return hr;
+    current->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+    current->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels);
+    return hr;
+  }
+
+  /** How many channels the soundtrack of a reader just made has, if Windows
+   *  would fold them wrongly, and 0 otherwise. That is Apple Lossless of more
+   *  than two that comes in that codec's own order, and Vorbis of six: those
+   *  come in a WAV's order, but the decoder says that they are the centre, the
+   *  LFE, the two beside the centre and the sides (0x6CC). Asked of the
+   *  decoder's own format: one converted to another rate says the order is a
+   *  WAV's, and it is not. */
+  UINT32 channelsToFold() {
+    alacOrder_ = sysaudiodetail::isInAlacOrder(audio_.get());
+    detail::mf::Ref<IMFMediaType> native, decoded, now;
+    GUID codec{};
+    if (!alacOrder_ && (FAILED(audio_->GetNativeMediaType(firstAudio(), 0, native.put())) ||
+                        FAILED(native->GetGUID(MF_MT_SUBTYPE, &codec)) || codec.Data1 != 0x8D2FD10B)) // Vorbis
+      return 0;
+    if (FAILED(MFCreateMediaType(decoded.put()))) return 0;
+    decoded->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    decoded->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
+    UINT32 rate = 0, channels = 0, mask = 0;
+    if (FAILED(audio_->SetCurrentMediaType(firstAudio(), nullptr, decoded.get())) ||
+        FAILED(currentAudioFormat(rate, channels)) || FAILED(audio_->GetCurrentMediaType(firstAudio(), now.put())))
+      return 0;
+    if (alacOrder_) return sysaudiodetail::isInAlacOrder(audio_.get()) && channels > 2 && channels <= 8 ? channels : 0;
+    return SUCCEEDED(now->GetUINT32(MF_MT_AUDIO_CHANNEL_MASK, &mask)) && mask == 0x6CC && channels == 6 ? channels : 0;
+  }
+
   bool seekAudioPlatform(double seconds) {
-    PROPVARIANT position;
-    PropVariantInit(&position);
-    position.vt = VT_I8;
-    position.hVal.QuadPart = detail::mf::toHundredNanoseconds(seconds);
-    const HRESULT hr = audio_->SetCurrentPosition(GUID_NULL, position);
+    const double place = placeInTrack(seconds, soundStart_);
+    const HRESULT hr = setPosition(audio_.get(), place);
     if (FAILED(hr)) return failHr("seeking the soundtrack failed", hr);
-    audioSkipBefore_ = seconds;
+    soundSought_ = soughtTo(place, soundStart_);
+    audioSkipBefore_ = (std::max)(seconds, soundStart_.at);
+    soundBefore_ = soundStart_.unnumbered();
+    audioSilence_ = (uint64_t) ((audioSkipBefore_ - seconds) * (double) audioRate_ + 0.5);
     return true;
   }
 
   bool readAudioPacketPlatform(double& start) {
+    bool changed = false;
+    int asked = 0;
     for (;;) {
       DWORD stream = 0, flags = 0;
       LONGLONG time = 0;
@@ -1019,19 +1316,66 @@ private:
       const HRESULT hr = audio_->ReadSample(firstAudio(), 0, &stream, &flags, &time, sample.put());
       if (FAILED(hr)) return failHr("decoding the soundtrack failed", hr);
       if (flags & MF_SOURCE_READERF_ERROR) return fail("decoding the soundtrack failed");
-      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        if (goBack(audio_.get(), soundSought_, 0.0)) continue;
+        return false;
+      }
+      if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) changed = true;
       if (!sample) continue;
+      start = timeInFilm(time, soundStart_);
+      if (time <= 0 && soundBefore_ > 0.0) {
+        // What is before the reader's time 0 is all at that time, or a little
+        // before it where a resampler holds some back, and told by its length
+        // alone: so it has to be read from the first of it.
+        if (soundSought_.place > 0.0) {
+          soundSought_ = Sought();
+          if (SUCCEEDED(setPosition(audio_.get(), 0.0))) continue;
+        }
+        start = soundStart_.shift - soundBefore_;
+      }
+      if (audioSkipBefore_ >= 0.0 && start > audioSkipBefore_ + 0.001 &&
+          goBack(audio_.get(), soundSought_, start - audioSkipBefore_))
+        continue;
+      soundSought_ = Sought();
+      if (changed) {
+        // Of AAC at 24 kHz and below the decoder guesses twice the rate and two
+        // channels until it has seen a frame. Where that is what was asked for,
+        // nothing converts it, and what comes is at the track's own rate and
+        // channels: twice as fast, or four times. Asked for again, now that the
+        // decoder knows, it is converted.
+        changed = false;
+        UINT32 rate = 0, channels = 0;
+        const HRESULT now = currentAudioFormat(rate, channels);
+        if (FAILED(now)) return failHr("no current audio format", now);
+        if ((int) rate != audioRate_ || (int) channels != (foldedChannels_ > 0 ? (int) foldedChannels_ : audioChannels_)) {
+          if (++asked > 2) return fail("the soundtrack does not keep to one format");
+          // From where this packet was to be heard from. What a later
+          // setAudioFormat() starts from is still where the last seek was to.
+          const double soughtTo = audioPosition_;
+          audioPosition_ = audioSkipBefore_ >= 0.0 ? audioSkipBefore_ : start;
+          const bool ok = configureAudioPlatform();
+          audioPosition_ = soughtTo;
+          if (!ok) return false;
+          continue;
+        }
+      }
       detail::mf::Ref<IMFMediaBuffer> buffer;
       if (FAILED(sample->ConvertToContiguousBuffer(buffer.put())) || !buffer) continue;
       BYTE* data = nullptr;
       DWORD capacity = 0, length = 0;
       if (FAILED(buffer->Lock(&data, &capacity, &length)) || !data) continue;
-      const size_t ch = (size_t) audioChannels_;
+      const size_t ch = foldedChannels_ > 0 ? (size_t) foldedChannels_ : (size_t) audioChannels_;
       const size_t frames = (size_t) length / (sizeof(float) * ch);
-      audioPending_.resize(frames * ch);
-      if (frames) std::memcpy(audioPending_.data(), data, frames * ch * sizeof(float));
+      std::vector<float>& to = foldedChannels_ > 0 ? foldedPacket_ : audioPending_;
+      to.resize(frames * ch);
+      if (frames) std::memcpy(to.data(), data, frames * ch * sizeof(float));
       buffer->Unlock();
-      start = (double) time / 1e7;
+      if (foldedChannels_ > 0) {
+        if (alacOrder_) sysaudiodetail::alacToWavOrder(to.data(), frames, foldedChannels_);
+        audioPending_.resize(frames * (size_t) audioChannels_);
+        sysaudiodetail::foldWavOrder(to.data(), frames, foldedChannels_, audioPending_.data(), (UINT32) audioChannels_);
+      }
+      soundBefore_ -= (double) frames / (double) audioRate_;
       if (frames) return true;
     }
   }
@@ -1040,6 +1384,10 @@ private:
     video_.reset();
     audio_.reset();
     audioReady_ = false;
+    foldedChannels_ = 0;
+    matroska_ = false;
+    pictureStart_ = soundStart_ = sysaudiodetail::TrackStart();
+    pictureSought_ = soundSought_ = Sought();
     if (mfStarted_) {
       MFShutdown();
       mfStarted_ = false;
@@ -1064,11 +1412,11 @@ private:
     asset_ = nsRetain(send<id>(classNamed("AVURLAsset"), "URLAssetWithURL:options:", url, (id) nil));
     if (!asset_) return fail("the file could not be opened as media");
     id videoTracks = send<id>(asset_, "tracksWithMediaType:", a.mediaTypeVideo);
-    if (nsCount(videoTracks) == 0) return fail("the file has no video stream");
+    if (nsCount(videoTracks) == 0) return fail(whyNoVideo(asset_));
     videoTrack_ = nsRetain(nsAt(videoTracks, 0));
-    const PixelSize size = send<PixelSize>(videoTrack_, "naturalSize");
-    width_ = (int) (size.width + 0.5);
-    height_ = (int) (size.height + 0.5);
+    const Dimensions size = frameSizeOf(videoTrack_);
+    width_ = size.width;
+    height_ = size.height;
     if (width_ <= 0 || height_ <= 0 || width_ > 16384 || height_ > 16384)
       return fail("the video reports no usable frame size");
     frameRate_ = (double) send<float>(videoTrack_, "nominalFrameRate");
@@ -1101,7 +1449,7 @@ private:
       const MediaTimeRange range{a.CMTimeMakeWithSeconds(from, 600), timeForever()};
       send<void>(videoReader_, "setTimeRange:", range);
     }
-    if (!send<BOOL>(videoReader_, "startReading")) return fail("the video could not be read");
+    if (!send<BOOL>(videoReader_, "startReading")) return fail("the video could not be read" + because(videoReader_));
     return true;
   }
 
@@ -1112,7 +1460,7 @@ private:
     Pool pool;
     for (;;) {
       void* sample = send<void*>(videoOutput_, "copyNextSampleBuffer");
-      if (!sample) return false; // the end, or a reader that failed: status says which
+      if (!sample) return readerFailed(videoReader_) ? fail("the video could not be read further" + because(videoReader_)) : false;
       const double seconds = a.CMTimeGetSeconds(a.CMSampleBufferGetPresentationTimeStamp(sample));
       if (skipBefore_ >= 0.0) {
         const double half = frameRate_ > 0.0 ? 0.5 / frameRate_ : 0.001;
@@ -1134,15 +1482,21 @@ private:
 
   bool configureAudioPlatform() {
     audioReady_ = false;
+    audioRate_ = audioChannels_ = 0;
     if (!audioTrack_) return fail("the file has no audio stream");
+    // What AVAssetReaderTrackOutput takes. Anything else it answers with an
+    // exception, which nothing here or in a host catches.
+    if (wantRate_ < 8000 || wantRate_ > 192000)
+      return fail("macOS converts a soundtrack to 8000 to 192000 Hz, not " + std::to_string(wantRate_));
     // Stereo or mono only: more channels than two need a channel layout
     // spelled out as well, which is a format question this reader does not
     // answer for its caller.
     if (wantChannels_ > 2) wantChannels_ = 2;
     audioRate_ = wantRate_;
     audioChannels_ = wantChannels_;
-    audioReady_ = true;
-    return seekAudioPlatform(audioPosition_);
+    audioReady_ = seekAudioPlatform(audioPosition_);
+    if (!audioReady_) audioRate_ = audioChannels_ = 0;
+    return audioReady_;
   }
 
   bool seekAudioPlatform(double seconds) {
@@ -1171,7 +1525,8 @@ private:
       const MediaTimeRange range{a.CMTimeMakeWithSeconds(seconds, 600), timeForever()};
       send<void>(audioReader_, "setTimeRange:", range);
     }
-    if (!send<BOOL>(audioReader_, "startReading")) return fail("the soundtrack could not be read");
+    if (!send<BOOL>(audioReader_, "startReading"))
+      return fail("the soundtrack could not be read" + because(audioReader_));
     audioSkipBefore_ = seconds;
     return true;
   }
@@ -1182,7 +1537,8 @@ private:
     Pool pool;
     for (;;) {
       void* sample = send<void*>(audioOutput_, "copyNextSampleBuffer");
-      if (!sample) return false;
+      if (!sample)
+        return readerFailed(audioReader_) ? fail("the soundtrack could not be read further" + because(audioReader_)) : false;
       start = a.CMTimeGetSeconds(a.CMSampleBufferGetPresentationTimeStamp(sample));
       void* block = a.CMSampleBufferGetDataBuffer(sample);
       const size_t bytes = block ? a.CMBlockBufferGetDataLength(block) : 0;
@@ -1380,6 +1736,19 @@ private:
     if (worker_.joinable()) worker_.join();
   }
 
+  /** For a seek to where no frame begins any more, as the end of the file is:
+   *  the last one, which is on screen there. Looked for further back each time,
+   *  since a soundtrack can go on after it. */
+  static bool readLastFrame(VideoReader& reader, double target, Bitmap& frame, double* time) {
+    bool got = false;
+    for (double back = 0.1; !got && back < 10.0 && reader.lastError().empty(); back *= 4.0) {
+      if (!reader.seek(target - back)) break;
+      while (reader.readFrame(frame, time)) got = true;
+      if (back >= target) break;
+    }
+    return got;
+  }
+
   void run() {
     mf::ComScope com(COINIT_MULTITHREADED);
     VideoReader reader;
@@ -1426,7 +1795,7 @@ private:
         closeGate();
         lock.unlock();
         bool got = reader.seek(target);
-        if (got) got = reader.readFrame(pending, &pendingTime);
+        if (got) got = reader.readFrame(pending, &pendingTime) || readLastFrame(reader, target, pending, &pendingTime);
         lock.lock();
         havePending = false;
         atEnd = !got;
@@ -1516,11 +1885,14 @@ private:
     // The device: open while the soundtrack is wanted at all.
     const bool wantDevice = audioWanted_ && !audioFailed_ && hasAudio_;
     if (wantDevice && !output_) {
+      if (videoSteadySeconds() < reopenAt_) return;
       lock.unlock();
       std::string why;
       const bool opened = openDevice(reader, why);
       lock.lock();
-      if (!opened) {
+      if (!opened && videoSteadySeconds() < reopenUntil_) {
+        reopenAt_ = videoSteadySeconds() + 0.2;
+      } else if (!opened) {
         audioFailed_ = true;
         stats_.audioError = why;
         pendingError_ = "the soundtrack cannot play: " + why;
@@ -1538,6 +1910,18 @@ private:
       return;
     }
     if (!output_) return;
+    if (output_->takeDeviceLost()) {
+      // Unplugged, say: its thread has ended and nothing empties the ring any
+      // more. Closed here; the next pass opens what the default is now. The
+      // loss can be told before Windows has another default, so for two
+      // seconds one that does not open is asked for again.
+      reopenUntil_ = videoSteadySeconds() + 2.0;
+      lock.unlock();
+      closeDevice();
+      lock.lock();
+      stats_.audioDeviceOpen = false;
+      return;
+    }
 
     // The gate: open while playing at 1x.
     const bool sounding = playing_ && speed_ == 1.0;
@@ -1706,6 +2090,7 @@ private:
   VideoPlaybackStats stats_;
   bool audioWanted_ = false, audioFailed_ = false;
   bool gateOpen_ = false; // worker thread only: what it last told render()
+  double reopenAt_ = 0.0, reopenUntil_ = 0.0; // worker thread only: after a lost device
   std::atomic<bool> gate_{false};
   std::atomic<uint32_t> flushRequest_{0}, flushDone_{0};
   std::atomic<float> volume_{1.0f};
@@ -1932,12 +2317,14 @@ public:
     id asset = send<id>(classNamed("AVURLAsset"), "URLAssetWithURL:options:", url, (id) nil);
     id tracks = asset ? send<id>(asset, "tracksWithMediaType:", a.mediaTypeVideo) : nil;
     if (nsCount(tracks) == 0) {
-      error = "the file has no video stream, or could not be opened";
+      error = whyNoVideo(asset);
       return false;
     }
-    const PixelSize size = send<PixelSize>(nsAt(tracks, 0), "naturalSize");
-    width_ = (int) (size.width + 0.5);
-    height_ = (int) (size.height + 0.5);
+    const Dimensions size = frameSizeOf(nsAt(tracks, 0));
+    width_ = size.width;
+    height_ = size.height;
+    const float rate = send<float>(nsAt(tracks, 0), "nominalFrameRate");
+    halfFrame_ = rate > 0.0f ? 0.5 / (double) rate : 0.02;
     // Synchronous: the asset loads its duration on first ask, blocking. Fine
     // for a local file, and it means duration() is right from the start.
     duration_ = a.CMTimeGetSeconds(sendForStruct<MediaTime>(asset, "duration"));
@@ -1959,6 +2346,16 @@ public:
     send<void>(player_, "setActionAtItemEnd:", (long) 1); // AVPlayerActionAtItemEndPause
     send<void>(player_, "setMuted:", (BOOL) (audio_ ? 0 : 1));
     send<void>(player_, "setVolume:", volume_);
+    // The picture to show until it plays. The player has none for a while --
+    // half a second the first time -- and a reader has it at once. What only
+    // a player can decode goes without.
+    VideoReader first;
+    if (first.open(path) && first.readFrame(poster_)) {
+      width_ = poster_.width();
+      height_ = poster_.height();
+    } else {
+      poster_ = Bitmap();
+    }
     return true;
   }
 
@@ -1972,13 +2369,17 @@ public:
     if (duration_ > 0.0 && position() >= duration_ - 1e-3) setPosition(0.0);
     send<void>(player_, "setRate:", (float) speed_);
     playing_ = true;
+    seekedAt_ = videoSteadySeconds();
     endedReported_ = false;
   }
 
   void pause() override {
     if (!player_) return;
+    const double at = position();
     avf::send<void>(player_, "pause");
+    const bool was = playing_;
     playing_ = false;
+    if (was && speed_ > kEveryFrameUpTo) setPosition(at);
   }
 
   bool isPlaying() const override { return playing_; }
@@ -1987,16 +2388,33 @@ public:
     using namespace avf;
     if (!player_) return;
     const double t = seconds > 0.0 ? (duration_ > 0.0 && seconds > duration_ ? duration_ : seconds) : 0.0;
-    send<void>(player_, "seekToTime:toleranceBefore:toleranceAfter:", api().CMTimeMakeWithSeconds(t, 600),
-               timeZero(), timeZero());
+    // At the very end there is no frame: the last one is shown until then.
+    const double last = duration_ > 0.0 ? (std::max)(0.0, duration_ - halfFrame_) : t;
+    send<void>(player_, "seekToTime:toleranceBefore:toleranceAfter:",
+               api().CMTimeMakeWithSeconds((std::min)(t, last), 90000), timeZero(), timeZero());
+    poster_ = Bitmap();
+    seeking_ = true;
+    seekTarget_ = t;
+    seekedAt_ = videoSteadySeconds();
     endedReported_ = false;
   }
 
+  /** The player says the old place for some milliseconds after a seek. The
+   *  new one is right from the start, as it is on Windows, and stays exact
+   *  while nothing plays. */
   double position() const override {
     using namespace avf;
     if (!player_) return 0.0;
-    const double t = api().CMTimeGetSeconds(sendForStruct<MediaTime>(player_, "currentTime"));
-    return std::isfinite(t) && t > 0.0 ? t : 0.0;
+    double t = api().CMTimeGetSeconds(sendForStruct<MediaTime>(player_, "currentTime"));
+    if (!std::isfinite(t) || t < 0.0) t = 0.0;
+    if (seeking_ && !playing_) return seekTarget_;
+    if (seeking_) {
+      const double since = videoSteadySeconds() - seekedAt_;
+      const double furthest = seekTarget_ + (playing_ ? since * speed_ : 0.0) + 0.01;
+      if ((t < seekTarget_ - 0.01 || t > furthest) && since < 5.0) return seekTarget_;
+      seeking_ = false;
+    }
+    return t;
   }
 
   void setSpeed(double speed) override {
@@ -2018,6 +2436,12 @@ public:
     using namespace avf;
     const Api& a = api();
     if (!output_) return false;
+    if (!poster_.isEmpty()) {
+      std::swap(into, poster_);
+      poster_ = Bitmap();
+      ++stats_.framesShown;
+      return true;
+    }
     Pool pool;
     const MediaTime now = sendForStruct<MediaTime>(output_, "itemTimeForHostTime:", a.CACurrentMediaTime());
     if (!send<BOOL>(output_, "hasNewPixelBufferForItemTime:", now)) return false;
@@ -2033,22 +2457,38 @@ public:
     if (!player_ || !playing_ || endedReported_) return false;
     const float rate = avf::send<float>(player_, "rate");
     if (rate == 0.0f && duration_ > 0.0 && position() >= duration_ - 0.05) {
+      // Past 2x what is on screen is the last key frame, not the last frame.
       playing_ = false;
+      if (speed_ > kEveryFrameUpTo) setPosition(duration_);
       endedReported_ = true;
       return true;
     }
     return false;
   }
 
-  std::string takeError() override { return {}; }
+  /** Once: an item the player gave up on stays that way. */
+  std::string takeError() override {
+    using namespace avf;
+    if (!item_ || errorReported_ || send<long>(item_, "status") != 2) return {}; // AVPlayerItemStatusFailed
+    Pool pool;
+    errorReported_ = true;
+    playing_ = false;
+    return "the video could not be played" + because(item_);
+  }
   VideoPlaybackStats stats() const override { return stats_; }
 
 private:
+  /** Faster, AVPlayer shows key frames alone. */
+  static constexpr double kEveryFrameUpTo = 2.0;
+
   id player_ = nil, item_ = nil, output_ = nil;
   int width_ = 0, height_ = 0;
   double duration_ = 0.0, speed_ = 1.0;
   float volume_ = 1.0f;
-  bool audio_ = false, playing_ = false, endedReported_ = false;
+  bool audio_ = false, playing_ = false, endedReported_ = false, errorReported_ = false;
+  Bitmap poster_; // the first frame, until it is taken
+  mutable bool seeking_ = false;
+  double seekTarget_ = 0.0, seekedAt_ = 0.0, halfFrame_ = 0.02;
   VideoPlaybackStats stats_;
 };
 
@@ -2213,9 +2653,15 @@ private:
 
   static id delegateClass() {
     static id registered = [] {
-      Class existing = objc_getClass("SonoreCameraDelegate");
+      // Named after an address of ours: another plugin's build of this reads
+      // its own Link, not ours.
+      char name[96];
+      std::snprintf(name, sizeof(name), "SonoreCameraDelegate_%llx",
+                    (unsigned long long) (uintptr_t) (void*) &AvfCameraBackend::didOutput);
+      Class existing = objc_getClass(name);
       if (existing) return (id) existing;
-      Class c = objc_allocateClassPair(objc_getClass("NSObject"), "SonoreCameraDelegate", 0);
+      apple::stayLoaded((const void*) &AvfCameraBackend::didOutput); // its methods are our code
+      Class c = objc_allocateClassPair(objc_getClass("NSObject"), name, 0);
       class_addIvar(c, "sonoreLink", sizeof(void*), (uint8_t) 3 /* log2 of 8 */, "^v");
       class_addMethod(c, sel_registerName("captureOutput:didOutputSampleBuffer:fromConnection:"),
                       reinterpret_cast<IMP>(&AvfCameraBackend::didOutput), "v@:@^v@");
@@ -2364,7 +2810,7 @@ public:
   bool isPlaying() const { return backend_ && backend_->isPlaying(); }
 
   /** Seconds, clamped to the file. The frame there arrives on a following
-   *  update(), paused or not. */
+   *  update(), paused or not; one of an earlier seek may come before it. */
   void setPlayPosition(double seconds) {
     if (backend_) backend_->setPosition(std::isfinite(seconds) ? seconds : 0.0);
   }
@@ -2379,7 +2825,9 @@ public:
   /** The picture's height in pixels; 0 when nothing is open. */
   int videoHeight() const { return backend_ ? backend_->height() : 0; }
 
-  /** 1 is normal; clamped to 1/16 .. 16. */
+  /** 1 is normal; clamped to 1/16 .. 16. On macOS, faster than 2 shows the
+   *  file's key frames alone, which may be seconds apart, and the exact frame
+   *  again once it stops. */
   void setPlaySpeed(double speed) {
     speed_ = std::isfinite(speed) ? (std::min)(16.0, (std::max)(1.0 / 16.0, speed)) : 1.0;
     if (backend_) backend_->setSpeed(speed_);
@@ -2417,11 +2865,14 @@ public:
     const std::string error = backend_->takeError();
     const bool ended = backend_->takeEnded();
     // Callbacks LAST, after everything was read: one of them may well close
-    // the video, and nothing after it may touch the backend.
+    // the video, and nothing after it may touch the backend. Or delete the
+    // player -- an intro that goes away at its end -- so the next is read
+    // only from one that survived it.
+    detail::DeletionWatch alive(this);
     if (!error.empty() && onErrorOccurred) onErrorOccurred(error);
     if (ended) {
-      if (onPlaybackEnded) onPlaybackEnded();
-      if (onPlaybackStopped) onPlaybackStopped();
+      if (!alive.deleted && onPlaybackEnded) onPlaybackEnded();
+      if (!alive.deleted && onPlaybackStopped) onPlaybackStopped();
     }
     return fresh;
   }
@@ -2454,7 +2905,8 @@ public:
   /** After pause(), stop() while playing, and reaching the end. */
   std::function<void()> onPlaybackStopped;
   /** From the update() that sees playback reach the end of the file,
-   *  before onPlaybackStopped. Message thread; it may close the video. */
+   *  before onPlaybackStopped. Message thread; it may close the video, or
+   *  delete this. */
   std::function<void()> onPlaybackEnded;
   /** With the reason, in words for a log: from a load() that failed, or
    *  from the update() after the playback side hit an error. Message

@@ -59,6 +59,7 @@
 #include <vector>
 
 #include "gui.h"
+#include "win_class.h"
 
 #if defined(SONORE_HAS_WEBVIEW2)
 #include <WebView2.h>
@@ -90,12 +91,9 @@ inline LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
  *
  *  GetModuleHandle(nullptr) answers with whatever EXE happens to be running
  *  us, which for a plugin is the DAW. Registering a window class against the
- *  DAW is wrong twice over: the class outlives this module, so unloading the
- *  plugin leaves a class whose window procedure points into freed code, and
- *  the class is shared with every other module in the process.
- *
- *  A class registered against a DLL's own handle is released by Windows when
- *  that DLL unloads, which is exactly the lifetime wanted. */
+ *  DAW is wrong twice over: the class would be shared with every other module
+ *  in the process, and the next module here could not tell that it is the one
+ *  to clear it away (win_class.h). */
 inline HINSTANCE thisModule() {
   static HINSTANCE instance = [] {
     HMODULE module = nullptr;
@@ -142,27 +140,9 @@ inline ATOM registerWindowClass() {
   // plugin is compiled inside somebody else's build, so never assume either.
   wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
   // A dark ground so an editor never flashes white before the page paints.
-  static HBRUSH brush = CreateSolidBrush(RGB(13, 16, 20));
-  wc.hbrBackground = brush;
-  // TAKEN, not assumed. Treating an existing class of the same name as good
-  // enough is how a window ends up running somebody else's window procedure,
-  // and if that somebody has since been unloaded, running freed code -- which
-  // is exactly the crash that came of it: NtUserCreateWindowEx dispatching
-  // into an address in a module that no longer had a function there.
-  //
-  // A collision means take another name, never share one.
-  for (int attempt = 0; attempt < 64 && !atom; ++attempt) {
-    wchar_t buffer[80];
-    if (attempt == 0)
-      std::swprintf(buffer, 80, L"SonoreWebViewHost_%p", (void*) thisModule());
-    else
-      std::swprintf(buffer, 80, L"SonoreWebViewHost_%p_%d", (void*) thisModule(), attempt);
-    windowClassNameStorage() = buffer;
-    wc.lpszClassName = windowClassNameStorage().c_str();
-    atom = RegisterClassExW(&wc);
-    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-  }
-  if (!atom) windowClassNameStorage().clear();
+  // Windows owns it with the class, and deletes both together.
+  wc.hbrBackground = CreateSolidBrush(RGB(13, 16, 20));
+  atom = windowdetail::registerOwnClass(wc, L"SonoreWebViewHost", windowClassNameStorage());
   return atom;
 }
 
@@ -213,6 +193,8 @@ using NavigationHandler = ComCallback<ICoreWebView2NavigationStartingEventHandle
                                       ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>;
 using NewWindowHandler = ComCallback<ICoreWebView2NewWindowRequestedEventHandler,
                                      ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs*>;
+using ProcessFailedHandler = ComCallback<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*,
+                                         ICoreWebView2ProcessFailedEventArgs*>;
 using ResourceHandler = ComCallback<ICoreWebView2WebResourceRequestedEventHandler, ICoreWebView2*,
                                     ICoreWebView2WebResourceRequestedEventArgs*>;
 
@@ -244,7 +226,9 @@ using ResourceHandler = ComCallback<ICoreWebView2WebResourceRequestedEventHandle
  * every plugin instance, so that is before the module can be unloaded --
  * because the hidden window runs this module's window procedure, and a
  * window outliving its code crashes at the next message. Everything here
- * happens on the main thread, as everything else in this file does.
+ * happens on the main thread, as everything else in this file does, but for
+ * the making of a WebViewHost: a CLAP host may make its instances on any
+ * thread while the main one removes others, so those are counted atomically.
  */
 namespace detail {
 class BrowserKeepAlive {
@@ -266,6 +250,9 @@ public:
   static void editorOpened(ICoreWebView2Environment* env) {
     State& s = state();
     ++s.openEditors;
+    // Its browser died (crashed, or was ended): this controller holds
+    // nothing any more, and it kept a new one from being made.
+    if (s.lost) dropController();
     if (s.window && s.timing) {
       KillTimer(s.window, kTimerId);
       s.timing = false;
@@ -290,6 +277,22 @@ public:
       c->put_IsVisible(FALSE);
       st.controller = c;
       st.controller->AddRef();
+      ICoreWebView2* webview = nullptr;
+      if (SUCCEEDED(c->get_CoreWebView2(&webview)) && webview) {
+        // Only noted: nothing may be closed from inside this event.
+        auto* failed = new ProcessFailedHandler(
+            [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+              COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+              if (args && SUCCEEDED(args->get_ProcessFailedKind(&kind)) &&
+                  kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                state().lost = true;
+              return S_OK;
+            });
+        EventRegistrationToken token{};
+        webview->add_ProcessFailed(failed, &token);
+        failed->Release();
+        webview->Release();
+      }
       return S_OK;
     });
     if (FAILED(env->CreateCoreWebView2Controller(s.window, handler))) s.pending = false;
@@ -305,14 +308,16 @@ public:
     if (!s.timing) release();
   }
 
-  static void hostCreated() { ++state().liveHosts; }
+  /** [any thread] CLAP lets a host create instances on any. */
+  static void hostCreated() { state().liveHosts.fetch_add(1); }
 
   /** The last WebViewHost going means the module may be unloaded next. */
   static void hostDestroyed() {
-    State& s = state();
-    if (s.liveHosts > 0) --s.liveHosts;
-    if (s.liveHosts == 0) release();
+    if (state().liveHosts.fetch_sub(1) == 1) release();
   }
+
+  /** [any thread] How many WebViewHosts there are. */
+  static int hosts() { return state().liveHosts.load(); }
 
   /** The grace ran out, on the hidden window's timer. */
   static void expired(HWND window) {
@@ -345,23 +350,30 @@ private:
     HWND window = nullptr;
     ICoreWebView2Controller* controller = nullptr;
     bool pending = false, timing = false;
+    bool lost = false; ///< the controller's browser process has exited
     unsigned generation = 0;
-    int openEditors = 0, liveHosts = 0;
+    int openEditors = 0;
+    std::atomic<int> liveHosts{0}; ///< a count lost would leave the window behind when the module goes
   };
   static State& state() {
     static State s;
     return s;
   }
 
+  static void dropController() {
+    State& s = state();
+    s.lost = false;
+    if (!s.controller) return;
+    s.controller->Close();
+    s.controller->Release();
+    s.controller = nullptr;
+  }
+
   static void release() {
     State& s = state();
     ++s.generation; // a controller still being made is closed when it lands
     s.pending = false;
-    if (s.controller) {
-      s.controller->Close();
-      s.controller->Release();
-      s.controller = nullptr;
-    }
+    dropController();
     if (s.window) {
       if (s.timing) KillTimer(s.window, kTimerId);
       DestroyWindow(s.window);
@@ -404,12 +416,16 @@ public:
 #if defined(SONORE_HAS_WEBVIEW2)
   WebViewHost() { detail::BrowserKeepAlive::hostCreated(); }
   ~WebViewHost() {
+    onMessage = nullptr; // whoever it told is being destroyed too
     destroy();
     detail::BrowserKeepAlive::hostDestroyed();
   }
 #else
   WebViewHost() = default;
-  ~WebViewHost() { destroy(); }
+  ~WebViewHost() {
+    onMessage = nullptr;
+    destroy();
+  }
 #endif
   // Counted, so never copied: the window procedure holds `this` as well.
   WebViewHost(const WebViewHost&) = delete;
@@ -418,6 +434,7 @@ public:
 private:
   /** Set when the shared environment could not be had; read by create(). */
   [[maybe_unused]] bool runtimeMissing_ = false; // unread when built without WebView2
+  [[maybe_unused]] int foldersTried_ = 0;        // likewise: see anotherFolder
 
 public:
 
@@ -436,6 +453,7 @@ public:
     html_ = std::move(html);
     bridge_ = std::move(bridge);
     userDataName_ = std::move(userDataName);
+    status_.clear(); // the last editor's trouble, not this one's
 #if defined(SONORE_HAS_WEBVIEW2)
     servedPage_ = servedPageFor(userDataName_);
 #endif
@@ -456,6 +474,7 @@ public:
 
 #if defined(SONORE_HAS_WEBVIEW2)
     runtimeMissing_ = false;
+    foldersTried_ = 0;
     startWebView();
     if (runtimeMissing_) {
       // Known NOW, not later: CreateCoreWebView2EnvironmentWithOptions
@@ -482,27 +501,17 @@ public:
   }
 
   void destroy() {
+    holds_.letGo(onMessage);
+    holds_.setShown(true, nullptr); // the next one is, until it is hidden
     // First, before anything is released: any handler that has not run yet
     // must find out it is too late while this object is still whole.
     alive_->store(false);
     alive_ = std::make_shared<std::atomic<bool>>(true);
     if (hwnd_) KillTimer(hwnd_, kTimerId);
 #if defined(SONORE_HAS_WEBVIEW2)
-    if (controller_) {
-      controller_->Close();
-      controller_->Release();
-      controller_ = nullptr;
-    }
-    if (webview_) {
-      webview_->Release();
-      webview_ = nullptr;
-    }
-    // After the close, so the browser this editor used is still held while
-    // it lets go: the last editor out starts the keep-alive's grace.
-    if (keepAliveCounted_) {
-      keepAliveCounted_ = false;
-      detail::BrowserKeepAlive::editorClosed();
-    }
+    closeWebView();
+    deaths_ = 0;
+    waitingDeath_ = Death::None;
 #endif
     if (hwnd_) {
       DestroyWindow(hwnd_);
@@ -528,13 +537,45 @@ public:
     }
   }
 
+#if defined(SONORE_HAS_WEBVIEW2)
+  /** The path of the file the page sent along, or empty: from a runtime of
+   *  before 2023, or for a file the page made itself. */
+  static std::string pathOfFile(ICoreWebView2WebMessageReceivedEventArgs* args) {
+    std::string path;
+    ICoreWebView2WebMessageReceivedEventArgs2* more = nullptr;
+    if (FAILED(args->QueryInterface(IID_PPV_ARGS(&more))) || !more) return path;
+    ICoreWebView2ObjectCollectionView* sent = nullptr;
+    if (SUCCEEDED(more->get_AdditionalObjects(&sent)) && sent) {
+      IUnknown* object = nullptr;
+      if (SUCCEEDED(sent->GetValueAtIndex(0, &object)) && object) {
+        ICoreWebView2File* file = nullptr;
+        LPWSTR raw = nullptr;
+        if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&file))) && file) {
+          if (SUCCEEDED(file->get_Path(&raw)) && raw) path = narrow(raw);
+          if (raw) CoTaskMemFree(raw);
+          file->Release();
+        }
+        object->Release();
+      }
+      sent->Release();
+    }
+    more->Release();
+    return path;
+  }
+#endif
+
   /**
    * Hand the host back the keys the page does not want.
    *
-   * WebView2 raises AcceleratorKeyPressed for exactly the keys this is about
-   * -- space, tab, escape, function and arrow keys -- BEFORE the page sees
-   * them. Marking one handled stops the browser acting on it, and reposting
-   * it to the window above ours puts it where a DAW's key bindings live.
+   * WebView2 raises AcceleratorKeyPressed for what is pressed with Ctrl or
+   * Alt and for keys with no character -- escape, delete, function and arrow
+   * keys -- BEFORE the page sees them. Marking one handled stops the browser
+   * acting on it, and reposting it to the window above ours puts it where a
+   * DAW's key bindings live.
+   *
+   * Only with Ctrl or Alt down. Another key is the page's to use first, and
+   * the bridge hands on the ones it did not: taken here, a page's keydown
+   * never came, and the arrows meant for its knob moved the DAW's cursor.
    *
    * Only when the page has not asked for the keyboard. A page editing text
    * needs its space bar, and the two cannot both be true at once.
@@ -552,6 +593,11 @@ public:
           args->get_VirtualKey(&key);
           const bool down = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
                             kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+          if (key >= 256) return S_OK;
+          // What went down to the host comes up there, Ctrl let go of or not.
+          const bool ours = down ? GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 : tookKey_[key];
+          tookKey_[key] = down && ours;
+          if (!ours) return S_OK;
           args->put_Handled(TRUE);
           // To the window ABOVE the plugin's, which is the host's. Posting
           // rather than sending: this is inside the webview's own event
@@ -580,6 +626,23 @@ public:
   /** Why there is no webview, when there isn't one. Empty means healthy.
    *  A host that logs this gets a real answer instead of a blank rectangle. */
   const std::string& status() const { return status_; }
+
+  /**
+   * How many device pixels the host says one of the page's is worth.
+   *
+   * The host makes the window that much bigger, or, saying nothing, not at
+   * all. WebView2 left to itself asks the SCREEN, times the size of text the
+   * user chose in Windows, and wherever the two differ the page is laid out
+   * in a space that is not the window's: at 150% in a host that never said so
+   * the page was cut off at two thirds, and in one with a zoom of its own it
+   * filled a corner. May be called before create(); never called, the screen
+   * decides.
+   */
+  void setScale(double scale) {
+    if (!(scale > 0.0)) return;
+    scale_ = scale;
+    applyScale();
+  }
 
   void setSize(uint32_t width, uint32_t height) {
     width_ = width;
@@ -612,9 +675,17 @@ public:
    *   whole saving forever.
    */
   void setVisible(bool visible) {
+    holds_.setShown(visible, onMessage); // before it is frozen with a note on
     if (hwnd_) ShowWindow(hwnd_, visible ? SW_SHOW : SW_HIDE);
     visible_ = visible;
 #if defined(SONORE_HAS_WEBVIEW2)
+    // Died while nobody was looking: brought back now that somebody is.
+    if (visible && waitingDeath_ != Death::None) {
+      const Death death = waitingDeath_;
+      waitingDeath_ = Death::None;
+      recover(death);
+      if (death == Death::Browser) return; // a new one, on its way
+    }
     if (!ready_ || !controller_) return;
     if (visible) {
       controller_->put_IsVisible(TRUE);
@@ -682,6 +753,16 @@ public:
 private:
   static constexpr UINT_PTR kTimerId = 1;
 
+  void applyScale() {
+#if defined(SONORE_HAS_WEBVIEW2)
+    ICoreWebView2Controller3* scaled = nullptr;
+    if (!controller_ || !(scale_ > 0.0) || FAILED(controller_->QueryInterface(IID_PPV_ARGS(&scaled))) || !scaled) return;
+    scaled->put_ShouldDetectMonitorScaleChanges(FALSE);
+    scaled->put_RasterizationScale(scale_);
+    scaled->Release();
+#endif
+  }
+
   void layout() {
 #if defined(SONORE_HAS_WEBVIEW2)
     if (controller_) {
@@ -730,17 +811,51 @@ private:
    * always load-bearing: the folder lives under LOCALAPPDATA. Letting
    * WebView2 default to the host EXE's directory fails inside Program Files
    * and takes the editor down with it.
+   *
+   * One folder for everybody is also one that somebody else can hold. A
+   * folder has one browser, and a second process gets no webview from it
+   * unless it asks with the very settings the browser was started with: a
+   * host with WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS set, a session of
+   * another desktop. Every other Sonore editor on the machine then said "The
+   * webview could not be created" for as long as that one was open. So a
+   * folder that gives nothing is left for the next of a few (anotherFolder).
    */
-  static void sharedEnvironment(std::function<void(ICoreWebView2Environment*)> onReady) {
-    static ICoreWebView2Environment* env = nullptr;
-    static std::vector<std::function<void(ICoreWebView2Environment*)>>* pending = nullptr;
+  struct Shared {
+    ICoreWebView2Environment* env = nullptr;
+    std::vector<std::function<void(ICoreWebView2Environment*)>>* pending = nullptr;
+    int folder = 0;
+    HRESULT error = S_OK; ///< why `env` is null, once a creation has failed
+  };
+  static Shared& shared() {
+    static Shared s;
+    return s;
+  }
+  static constexpr int kFolders = 4;
 
-    if (env) {
-      onReady(env);
+  /** `failed` gave no webview (null: no environment came at all). Whether to
+   *  start again: false when this editor has tried every folder. The first
+   *  editor to say so moves everyone on; one that failed beside it finds
+   *  that done. The environment left is not released: another editor's
+   *  handler may still be on its way with it, and there are kFolders at
+   *  most. */
+  bool anotherFolder(ICoreWebView2Environment* failed) {
+    if (++foldersTried_ >= kFolders) return false;
+    Shared& s = shared();
+    if (s.env == failed && !s.pending) {
+      s.env = nullptr;
+      s.folder = (s.folder + 1) % kFolders;
+    }
+    return true;
+  }
+
+  static void sharedEnvironment(std::function<void(ICoreWebView2Environment*)> onReady) {
+    Shared& s = shared();
+    if (s.env) {
+      onReady(s.env);
       return;
     }
-    if (pending) { // creation already in flight: join it
-      pending->push_back(std::move(onReady));
+    if (s.pending) { // creation already in flight: join it
+      s.pending->push_back(std::move(onReady));
       return;
     }
 
@@ -749,20 +864,25 @@ private:
       onReady(nullptr);
       return;
     }
-    const std::wstring folder = std::wstring(appData) + L"\\Sonore\\WebView2";
+    std::wstring folder = std::wstring(appData) + L"\\Sonore\\WebView2";
+    if (s.folder > 0) folder += L"-" + std::to_wstring(s.folder + 1);
     createFolders(folder);
 
-    pending = new std::vector<std::function<void(ICoreWebView2Environment*)>>();
-    pending->push_back(std::move(onReady));
+    s.pending = new std::vector<std::function<void(ICoreWebView2Environment*)>>();
+    s.pending->push_back(std::move(onReady));
 
     auto* handler = new EnvHandler([](HRESULT hr, ICoreWebView2Environment* created) -> HRESULT {
+      Shared& done = shared();
+      done.error = hr;
       if (SUCCEEDED(hr) && created) {
-        env = created;
-        env->AddRef(); // process-lifetime, on purpose: every future editor uses it
+        done.env = created;
+        created->AddRef(); // process-lifetime, on purpose: every future editor uses it
+      } else {
+        created = nullptr;
       }
-      auto* waiters = pending;
-      pending = nullptr; // cleared BEFORE the callbacks, so a retry from one is clean
-      for (auto& waiter : *waiters) waiter(env);
+      auto* waiters = done.pending;
+      done.pending = nullptr; // cleared BEFORE the callbacks, so a retry from one is clean
+      for (auto& waiter : *waiters) waiter(created);
       delete waiters;
       return S_OK;
     });
@@ -770,8 +890,9 @@ private:
         CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr, handler);
     handler->Release();
     if (FAILED(hr)) {
-      auto* waiters = pending;
-      pending = nullptr;
+      s.error = hr;
+      auto* waiters = s.pending;
+      s.pending = nullptr;
       for (auto& waiter : *waiters) waiter(nullptr);
       delete waiters;
     }
@@ -794,12 +915,18 @@ private:
     sharedEnvironment([this, alive](ICoreWebView2Environment* env) {
       if (!alive->load()) return; // the editor closed while Edge was starting
       if (!env) {
+        const bool absent = shared().error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        if (!absent && anotherFolder(nullptr)) {
+          startWebView();
+          return;
+        }
         // Synchronously, from inside create(), when the runtime is absent:
         // create() sees this and reports failure. Asynchronously -- an
         // environment that failed to start after all -- the window is
         // already the host's, and the message is what is left to show.
         runtimeMissing_ = true;
-        setStatusText("Microsoft Edge WebView2 Runtime is not installed.");
+        setStatusText(absent ? "Microsoft Edge WebView2 Runtime is not installed."
+                             : "The webview could not be created.");
         return;
       }
       auto* controllerHandler =
@@ -812,9 +939,10 @@ private:
               return S_OK;
             }
             if (FAILED(hr2) || !c) {
-              setStatusText("The webview could not be created.");
+              controllerFailed(env);
               return S_OK;
             }
+            foldersTried_ = 0;
             controller_ = c;
             controller_->AddRef();
             controller_->get_CoreWebView2(&webview_);
@@ -825,23 +953,34 @@ private:
             configure();
             installKeyForwarding();
             ready_ = true;
+            applyScale();
             layout();
             // Inject the bridge so it exists before ANY page script, then load.
-            // WebView2 keeps its own copy and runs it on every document from
-            // here on, so ours has done its job.
+            // WebView2 runs it on every document from here on; ours is kept,
+            // as the page is, for the webview that replaces this one if its
+            // browser dies (recover), and let go in destroy().
             webview_->AddScriptToExecuteOnDocumentCreated(widen(bridge_).c_str(), nullptr);
-            std::string().swap(bridge_);
             loadPage(env);
             return S_OK;
           });
-      env->CreateCoreWebView2Controller(hwnd_, controllerHandler);
+      const HRESULT asked = env->CreateCoreWebView2Controller(hwnd_, controllerHandler);
       // The API holds its own reference now; keeping ours would leak the
       // handler once per editor open.
       controllerHandler->Release();
+      if (FAILED(asked)) { // refused at once: the handler never runs
+        controllerFailed(env);
+        return;
+      }
       // Second in line, behind this editor's own controller.
       detail::BrowserKeepAlive::editorOpened(env);
       keepAliveCounted_ = true;
     });
+  }
+
+  void controllerFailed(ICoreWebView2Environment* env) {
+    closeWebView(); // its place in the keep-alive; there is no webview
+    if (anotherFolder(env)) startWebView();
+    else setStatusText("The webview could not be created.");
   }
 
   void configure() {
@@ -856,6 +995,16 @@ private:
       settings->put_IsZoomControlEnabled(FALSE);
       settings->put_AreHostObjectsAllowed(FALSE);
       settings->put_IsWebMessageEnabled(TRUE);
+      // Nor F5, Ctrl+R, Ctrl+F, Ctrl+P or Ctrl+J, which the browser took for
+      // itself while a text field had the keyboard: the page was loaded again
+      // and what had been typed was gone, or a window of Edge's opened. Copy,
+      // paste and undo are not among them. A runtime from before 2021 has no
+      // such setting.
+      ICoreWebView2Settings3* keys = nullptr;
+      if (SUCCEEDED(settings->QueryInterface(IID_PPV_ARGS(&keys))) && keys) {
+        keys->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+        keys->Release();
+      }
       settings->Release();
     }
 
@@ -866,16 +1015,22 @@ private:
           if (!args || !onMessage) return S_OK;
           LPWSTR raw = nullptr;
           if (SUCCEEDED(args->TryGetWebMessageAsString(&raw)) && raw) {
-            const BridgeMessage msg = parseBridgeMessage(narrow(raw));
+            BridgeMessage msg = parseBridgeMessage(narrow(raw));
+            if (msg.kind == BridgeMessage::Kind::Dropped && !takeDropped(msg, pathOfFile(args))) {
+              CoTaskMemFree(raw);
+              return S_OK;
+            }
             if (msg.kind == BridgeMessage::Kind::Key) {
               // A key the page passed on: to the host, the way the
-              // accelerator handler sends the rest.
+              // accelerator handler sends the rest. Come up here, it is not
+              // still down there: Ctrl was let go of first.
+              if (msg.index > 0 && msg.index < 256 && msg.value < 0.5) tookKey_[msg.index] = false;
               if (!captureKeys && msg.index > 0 && msg.index < 256)
                 if (HWND parent = GetParent(hwnd_))
                   PostMessageW(parent, msg.value >= 0.5 ? WM_KEYDOWN : WM_KEYUP,
                                (WPARAM) msg.index, 0);
-            } else if (msg.kind != BridgeMessage::Kind::None) {
-              onMessage(msg);
+            } else {
+              holds_.deliver(onMessage, msg);
             }
             CoTaskMemFree(raw);
           }
@@ -912,6 +1067,88 @@ private:
         });
     webview_->add_NewWindowRequested(newWindowHandler, &token);
     newWindowHandler->Release();
+
+    // Posted, not done here: WebView2 allows no closing or reloading from
+    // inside this event, and a message to this editor's window dies with it.
+    auto* failedHandler = new ProcessFailedHandler(
+        [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+          COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+          if (!args || FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+          // The rest -- GPU, utility, a frame's -- the browser replaces by
+          // itself, and a page that is only slow may yet answer.
+          if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+            PostMessageW(hwnd_, kPageDiedMessage, (WPARAM) Death::Browser, 0);
+          else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
+            PostMessageW(hwnd_, kPageDiedMessage, (WPARAM) Death::Page, 0);
+          return S_OK;
+        });
+    webview_->add_ProcessFailed(failedHandler, &token);
+    failedHandler->Release();
+  }
+
+  static constexpr UINT kPageDiedMessage = WM_APP + 1;
+  enum class Death { None, Page, Browser };
+
+  /** The webview and its place in the keep-alive, not the window. */
+  void closeWebView() {
+    for (bool& key : tookKey_) key = false; // their releases go elsewhere
+    if (controller_) {
+      controller_->Close();
+      controller_->Release();
+      controller_ = nullptr;
+    }
+    if (webview_) {
+      webview_->Release();
+      webview_ = nullptr;
+    }
+    // After the close, so the browser this editor used is still held while
+    // it lets go: the last editor out starts the keep-alive's grace.
+    if (keepAliveCounted_) {
+      keepAliveCounted_ = false;
+      detail::BrowserKeepAlive::editorClosed();
+    }
+  }
+
+  /**
+   * The page's process has gone: it crashed, ran out of memory, or was
+   * ended -- and with the browser's, which every Sonore editor in the
+   * session shares, every one of them went at once. Unanswered, the editor
+   * stayed a dead rectangle until the user closed it and opened it again,
+   * with nothing on it to say so.
+   *
+   * A dead page is loaded again into the webview it had; a dead browser
+   * takes the webview with it, so that one is made anew. The page says
+   * ready as it does at every load and is told the plugin's values then.
+   * Three times within a minute of each other is a page that will not stay
+   * up, and says so instead -- as webview_gtk.h does.
+   */
+  void recover(Death death) {
+    if (!webview_) return;
+    holds_.letGo(onMessage);
+    if (!webview_) return;
+    if (!visible_) { // no work for a face nobody sees; setVisible comes back
+      if (waitingDeath_ != Death::Browser) waitingDeath_ = death;
+      return;
+    }
+    // The keyboard was the dead page's to ask for (see destroy), and its
+    // notes and gestures were let go of when it died.
+    captureKeys = false;
+    const ULONGLONG now = GetTickCount64();
+    if (now - diedAtMs_ > 60000) deaths_ = 0;
+    diedAtMs_ = now;
+    if (++deaths_ > 3) {
+      ready_ = false;
+      closeWebView();
+      setStatusText("This interface keeps stopping. Close the window and open it again.");
+      return;
+    }
+    if (death == Death::Page) {
+      if (servedPage_.empty() || FAILED(webview_->Navigate(servedPage_.c_str()))) webview_->Reload();
+      return;
+    }
+    ready_ = false;
+    closeWebView();
+    startWebView();
   }
 
   /** The address the page is served at: https://<label>.sonore.invalid/
@@ -963,6 +1200,14 @@ private:
           std::wstring address;
           if (SUCCEEDED(request->get_Uri(&uri)) && uri) address = uri;
           if (uri) CoTaskMemFree(uri);
+          std::string asked; // which part of the file; most requests do not say
+          ICoreWebView2HttpRequestHeaders* sent = nullptr;
+          if (SUCCEEDED(request->get_Headers(&sent)) && sent) {
+            LPWSTR value = nullptr;
+            if (SUCCEEDED(sent->GetHeader(L"Range", &value)) && value) asked = narrow(value);
+            if (value) CoTaskMemFree(value);
+            sent->Release();
+          }
           request->Release();
           if (address.compare(0, origin.size(), origin) != 0) return S_OK;
           const std::string path = narrow(address.substr(origin.size()).c_str());
@@ -976,18 +1221,27 @@ private:
           } else if (const UiAsset* asset = assets_ ? assets_->find(path) : nullptr) {
             data = asset->data;
             size = asset->size;
-            headers = L"Content-Type: " + widen(uiMimeFor(asset->path));
+            headers = L"Content-Type: " + widen(uiMimeFor(asset->path)) + L"\r\nAccept-Ranges: bytes";
+            const UiRange part = uiRangeFor(asked, size);
+            status = part.status;
+            if (status == 206) data += part.from;
+            size = part.length;
+            if (!part.contentRange.empty()) headers += L"\r\nContent-Range: " + widen(part.contentRange);
           } else {
             status = 404;
             headers = L"Content-Type: text/plain; charset=utf-8";
           }
           // A memory stream copies what it is given, so the answer outlives
           // nothing it points at.
-          IStream* body = status == 200 ? SHCreateMemStream(data, (UINT) size) : nullptr;
+          const bool hasBody = status == 200 || status == 206;
+          IStream* body = hasBody ? SHCreateMemStream(data, (UINT) size) : nullptr;
+          const wchar_t* reason = status == 200   ? L"OK"
+                                  : status == 206 ? L"Partial Content"
+                                  : status == 416 ? L"Range Not Satisfiable"
+                                                  : L"Not Found";
           ICoreWebView2WebResourceResponse* response = nullptr;
-          if ((body || status != 200) &&
-              SUCCEEDED(env->CreateWebResourceResponse(body, status, status == 200 ? L"OK" : L"Not Found",
-                                                       headers.c_str(), &response)) &&
+          if ((body || !hasBody) &&
+              SUCCEEDED(env->CreateWebResourceResponse(body, status, reason, headers.c_str(), &response)) &&
               response) {
             args->put_Response(response);
             response->Release();
@@ -1012,11 +1266,19 @@ private:
 
   ICoreWebView2Controller* controller_ = nullptr;
   ICoreWebView2* webview_ = nullptr;
+  /** Keys installKeyForwarding() told the host went down. */
+  bool tookKey_[256] = {};
   /** Whether BrowserKeepAlive counts this editor as open. */
   bool keepAliveCounted_ = false;
+  /** Deaths in a row, when the last one was, and one that waits for the
+   *  editor to be shown; see recover. */
+  int deaths_ = 0;
+  ULONGLONG diedAtMs_ = 0;
+  Death waitingDeath_ = Death::None;
 #endif // SONORE_HAS_WEBVIEW2
 
   HWND hwnd_ = nullptr;
+  double scale_ = 0.0; // what the host said; 0 when it has said nothing
   uint32_t width_ = 700;
   uint32_t height_ = 420;
   bool ready_ = false;
@@ -1025,6 +1287,8 @@ private:
   /** Shared with every pending async handler; see startWebView. */
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::string html_, bridge_, userDataName_, status_;
+  /** What the page holds, let go of when it goes. */
+  bridgedetail::PageHolds holds_;
   /** The page's folder, served beside it; null when it has none. */
   const UiAssets* assets_ = nullptr;
   /** Where this editor's page is served (servedPageFor), set by create(). */
@@ -1058,6 +1322,11 @@ inline LRESULT CALLBACK hostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 #endif
       if (host && host->onTick) host->onTick();
       return 0;
+#if defined(SONORE_HAS_WEBVIEW2)
+    case WebViewHost::kPageDiedMessage:
+      if (host) host->recover((WebViewHost::Death) wp);
+      return 0;
+#endif
     case WM_PAINT: {
       if (host && !host->status_.empty()) {
         PAINTSTRUCT ps{};

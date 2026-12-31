@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 285 headers, 842 public types.
+not have. 300 headers, 854 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -66,20 +66,24 @@ static const sonore::PluginDescriptor kDesc = {
 
 ## Rules that are not guessable from the API
 
-- **Pick the process signature you need; the wrapper detects it at compile time.** `process(AudioBlock<float>&, const float* p)` is an effect. Add a third `sonore::MidiBuffer&` and the plugin becomes an INSTRUMENT: note ports, no audio input bus. Add a second `AudioBlock<float>&` before `p` for a sidechain input. Take `sonore::ProcessContext&` instead when you need aux outputs, MIDI output or per-note expression. Writing the signature is how you ask; there is no flag to set.
+- **Pick the process signature you need; the wrapper detects it at compile time.** `process(AudioBlock<float>&, const float* p)` is the plain one. A third `sonore::MidiBuffer&` adds a MIDI input; a second `AudioBlock<float>&` before `p` adds a sidechain input. Only one form is called, so for both at once, or for aux outputs, MIDI output or per-note expression, take `process(sonore::ProcessContext&, const float* p)` instead, and set `auxOutputs`, `producesMidi` or `supportsMpe` in the descriptor for the outputs and the expression. An effect using that form gets MIDI in only with `producesMidi`, or with the MidiBuffer form declared beside it (never called); the sidechain is asked for the same way, with the two-block form. 64-bit with any of these is `process(sonore::ProcessContextT<double>&, const float* p)`.
+- **An instrument is an instrument because the descriptor says so.** `isInstrument` in `kDesc` drops the audio input bus and files the plugin with the instruments; a process signature that takes MIDI does not. An Audio Unit is filed by its CMake call as well: `AU_TYPE aumu` for an instrument, `aumf` for an effect that takes MIDI, `aufx` (the default) for any other effect.
 - **Declare latency or the host cannot align you.** Anything that delays its signal (look-ahead limiter, convolver, oversampler) must define `int latencySamples() const`. A plugin that delays and reports zero silently smears every parallel path it sits in. It is detected the same way as the process signature.
 - **prepare() is where you learn the sample rate, and the only place to allocate.** `process()` runs on the audio thread: no allocation, no locks, no file or network access, no `new`, no `std::string`. Size every buffer in `prepare()`. The rate is not fixed: a plugin that assumes 44100 or 48000 is a plugin that breaks at 96k.
 - **Rebuild filter coefficients only when a control moved.** Recomputing a biquad or a ladder every block costs more than the filter does. Keep the last value and compare, as the examples do.
 - **Big objects are members, never locals.** `FdnReverb<>` is about 1.1 MB, `StereoDelay<>` about 1.5 MB, `Convolver<256,32>` about 140 KB. Emscripten's default stack is 64 KB, so one of these as a local variable crashes the browser build while the native one looks fine.
 - **Parameters are plain values, in the order of the table.** `p[0]` is the first row of `kParamTable`. Not normalised: if the row says -24 to 12 dB, `p[0]` is decibels. The wrappers convert to and from each format's own convention.
 - **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
-- **A page's files ship in a folder compiled into the plugin.** `sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and `UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own origin on every backend, so `import * as THREE from "./three.module.js"` and a loader fetching `studio.hdr` work by relative URL. Nothing loads from the network: a CDN address never resolves inside a plugin, and a file the folder lacks is a 404.
+- **A page's files ship in a folder compiled into the plugin.** `sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and `UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own origin on every backend, so `import * as THREE from "./three.module.js"` and a loader fetching `studio.hdr` work by relative URL. A file the folder lacks is a 404. Put everything the page needs in it: a script from a CDN does load, fails when the user is offline, and runs with the plugin's controls in its hands. The page itself can be the folder's too; a page in `SONORE_UI_HTML` has to be cut into several adjacent raw strings past 16 KB for MSVC.
 
 ## Building
 
 ```cmake
 add_subdirectory(sdk)
-sonore_add_plugin(MyPlugin SOURCES plugin.cpp)   # CLAP, VST3, AU, LV2, standalone
+# One target for each format you name; AU also wants AU_SUBTYPE and AU_MANUFACTURER.
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin VST3 MyPluginVST3 LV2 MyPluginLV2)
+sonore_add_standalone(MyPluginApp SOURCES plugin.cpp)
 ```
 
 `npm run verify:sdk` builds the examples, runs the DSP measurements, drives the
@@ -88,10 +92,13 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 ## Headers
 
 - [aax_wrapper.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aax_wrapper.h): the AAX format wrapper (AAX Native), for Pro Tools
+- [aligned_block.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/aligned_block.h): sonore/aligned_block.h — memory for a plugin instance, aligned as its DSP
+- [alsa_sequencer.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/alsa_sequencer.h): the ports of ALSA's MIDI sequencer, for midi_input.h and midi_output.h
 - [analytics.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/analytics.h): Analytics: events a plugin decides to record, and the destinations it
 - [android_app.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_app.h): an Android app's activity, in C++
 - [android_jni.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/android_jni.h): the JNI an Android app's C++ uses -- the activity, its thread's
 - [apple_block.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/apple_block.h): an Apple block, built by hand, for the APIs that take one
+- [apple_channel_layout.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/apple_channel_layout.h): Core Audio's name for a set of speakers, as this SDK's roles
 - [apple_platform.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/apple_platform.h): which Apple platform this is -- the Mac, or one of the UIKit ones
 - [application.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/application.h): An application built on the SDK: the object that owns the process, and the
 - [application_properties.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/application_properties.h): An application's settings files: one for the user, one for the machine
@@ -129,10 +136,12 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [commands.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/commands.h): Named actions, and the keys that reach them
 - [compressors.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/compressors.h): The hardware compressors: opto, FET, VCA
 - [convolution.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/convolution.h): convolution of any length, at zero latency, with impulse
+- [core_midi_packets.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/core_midi_packets.h): sonore/core_midi_packets.h — the packets of a CoreMIDI list, one at a time
 - [crossover.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/crossover.h): a crossover into any number of bands that still sums flat
 - [crypto.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/crypto.h): BlowFish, RSAKey and Primes -- the reference's cryptography -- and the
 - [delay.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/delay.h): the delay as a finished machine
 - [denormals.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/denormals.h): ScopedNoDenormals: turn off denormal arithmetic for the length of a block
+- [dialog_program.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dialog_program.h): running zenity or kdialog, for message_box.h and file_dialog.h,
 - [distortion.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/distortion.h): distortion as one object
 - [dsp.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dsp.h): the DSP toolkit. Header-only, allocation-free, dependency-free
 - [dynamic_eq.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/dynamic_eq.h): The dynamic equaliser: a band that compresses itself
@@ -145,6 +154,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [fft.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/fft.h): frequency domain
 - [file_dialog.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/file_dialog.h): asking the user for a file
 - [file_document.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/file_document.h): A document that lives in a file: open, save, save as, and the questions
+- [file_lock.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/file_lock.h): one process at a time at a file that several of them write
 - [file_types.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/file_types.h): files as streams, mapped files, temporary files, wildcard
 - [files.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/files.h): Looking at a directory
 - [filter_design.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/filter_design.h): filters steeper than one biquad
@@ -154,6 +164,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [fuzz.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/fuzz.h): the Fuzz Face, as its circuit
 - [granular.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/granular.h): a granular engine
 - [graph.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/graph.h): a graph of hosted plugins
+- [gtk_start.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gtk_start.h): starting GTK inside a program that is not a GTK program
 - [gui.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gui.h): the plugin's native interface
 - [hash.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/hash.h): SHA-256, MD5 and Whirlpool
 - [hilbert.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/hilbert.h): the analytic signal, and the frequency shifter built on it
@@ -195,6 +206,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [number_text.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/number_text.h): numbers in text, whatever the C locale says
 - [osc.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/osc.h): Open Sound Control
 - [output_guard.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/output_guard.h): the output guard: a block with NaN or infinity in it leaves as
+- [param_indication.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/param_indication.h): What a host says about a parameter for the editor to show on its control: a
 - [passive_eq.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/passive_eq.h): a Pultec-style passive program equaliser
 - [path_io.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/path_io.h): opening files by UTF-8 path, on every platform
 - [phase.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/phase.h): a phase accumulator that does not drift
@@ -213,6 +225,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [recent_files.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/recent_files.h): The "Open Recent" list: most recent first, a fixed length, and the OS told
 - [record.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/record.h): recording audio to disk from a plugin, without stalling it
 - [reflections.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/reflections.h): early reflections from a room, by the image-source method
+- [render_gate.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/render_gate.h): render_gate.h -- keeping a block and what remakes its buffers apart
 - [resample.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/resample.h): rate conversion
 - [sample_stream.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/sample_stream.h): playing a file from disk instead of from memory
 - [sampler.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/sampler.h): sample playback
@@ -266,6 +279,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [webview_cocoa.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_cocoa.h): the macOS webview backend (WKWebView)
 - [webview_gtk.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_gtk.h): the Linux webview backend (GTK3 + WebKitGTK)
 - [webview_win32.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/webview_win32.h): the Windows webview backend (Edge WebView2)
+- [win_class.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/win_class.h): a window class of this module's own, on Windows
 - [win_com.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/win_com.h): COM on a thread somebody else owns
 - [xml.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/xml.h): XML: a tree of elements, read from text and written back
 - [zip.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/zip.h): Reading a .zip
@@ -292,12 +306,14 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [component.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component.h): Component: the tree, and the mouse
 - [component_builder.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_builder.h): ComponentBuilder: a component tree built from a data tree, and kept in step
 - [component_listeners.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_listeners.h): The hooks a component offers to things that are not it: listeners for its
+- [component_surface.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/component_surface.h): What a GPU surface over a component needs whatever draws into it: where the
 - [concertina.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/concertina.h): Stacked sections that open and close
 - [containers.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/containers.h): A list, a set of tabs, and a progress bar
 - [displays.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/displays.h): The screens, and which one something is on
 - [document_window.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/document_window.h): Desktop windows for an application: TopLevelWindow, ResizableWindow and
 - [drawable_component.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/drawable_component.h): DrawableComponent and OwningDrawableComponent: a component that IS a
 - [effects2d.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/effects2d.h): Blur, drop shadows, rectangle fitting, and the named colours
+- [external_drag.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/external_drag.h): Dragging files and text OUT of the editor: a MIDI clip onto a track of the
 - [file_browser.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/file_browser.h): Choosing a file from inside the editor
 - [file_chooser.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/file_chooser.h): The pieces of a file chooser drawn inside the editor
 - [font.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/font.h): Font: a typeface at a size, and drawing text with it
@@ -319,6 +335,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [maths3d.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/maths3d.h): Three-dimensional vectors, 4x4 matrices, quaternions, and an arcball that
 - [menu_bar.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/menu_bar.h): A menu bar, and the same menus as a list for a narrow editor
 - [message_box.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/message_box.h): The operating system's own message boxes, for an application: a message,
+- [metal.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/metal.h): Metal in a native editor on macOS: a surface over a component that a
 - [midi_keyboard.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/midi_keyboard.h): An on-screen keyboard
 - [mouse_input.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/mouse_input.h): MouseInputSource: the mouse, every finger and the pen, as separate pointers
 - [movement_watcher.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/movement_watcher.h): ComponentMovementWatcher: told when a component moves on screen -- because it
@@ -348,6 +365,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [side_panel.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/side_panel.h): SidePanel: a drawer that slides in over the editor from one edge
 - [splash_screen.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/splash_screen.h): SplashScreen: a borderless window that shows an image while an application
 - [splitter.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/splitter.h): Panes the user can resize, and the bar between them
+- [standalone_shell.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/standalone_shell.h): what a standalone puts round a plugin's own native editor
 - [stroke.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/stroke.h): Stroking: turning a path into the outline of a pen drawn along it
 - [svg.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/svg.h): SVG, into Paths this rasteriser already knows how to draw
 - [system_font.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/system_font.h): Finding a typeface on the machine the plugin is running on
@@ -363,6 +381,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [treeview.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/treeview.h): A tree you can open, close and walk
 - [truetype.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/truetype.h): A TrueType and OpenType parser: glyph outlines out of a .ttf or an .otf, as
 - [uia_win32.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/uia_win32.h): The Windows end of accessibility: handing our component tree to UI Automation
+- [uri_list.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/uri_list.h): text/uri-list into file paths, and back: what a Linux desktop sends when
 - [value_box.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/value_box.h): A readout you can type into
 - [value_tree_state_attachments.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/value_tree_state_attachments.h): AudioProcessorValueTreeState's widget attachments: SliderAttachment,
 - [vblank.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/vblank.h): VBlankAttachment: a callback once per display refresh, on the UI thread

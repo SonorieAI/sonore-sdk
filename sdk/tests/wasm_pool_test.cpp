@@ -28,7 +28,8 @@ struct SonoreDsp {
   int events = -1, note = -1;
   float key = -1.0f;
   bool poison = false; // the next block's first sample is a NaN
-  void prepare(const sonore::ProcessSpec&) {}
+  float atPrepare = -1.0f; // the setting prepare() was handed; -1 for none
+  void prepare(const sonore::ProcessSpec& spec) { atPrepare = spec.params ? spec.params[0] : -1.0f; }
   void process(sonore::ProcessContext& ctx, const float*) {
     events = 0;
     for (const auto& e : ctx.midi) {
@@ -153,6 +154,32 @@ int main() {
     check(again == b && sonore_output_guard_trips_at(again) == 0,
           "a slot handed out again starts its count over");
     check(sonore_output_guard_trips_at(7) == -1, "a handle that is not one reads -1");
+  }
+
+  // ── What prepare() is told ──
+  {
+    check(dspA.atPrepare == -1.0f && dspB.atPrepare == -1.0f,
+          "prepared before the host has written a setting, a DSP is handed none, not noughts");
+    sonore_params_ptr()[0] = 5.0f;
+    sonore_params_ptr_at(b)[0] = 7.0f;
+    sonore_init(48000.0f);
+    sonore_init_at(b, 48000.0f);
+    check(dspA.atPrepare == 5.0f && dspB.atPrepare == 7.0f, "...and written first, each its own");
+    sonore_delete(b);
+    sonore_init_at(sonore_new(), 48000.0f);
+    check(dspB.atPrepare == -1.0f, "...and the next to have the slot not the last one's");
+  }
+
+  // ── A slot handed out again has nobody's key ──
+  for (int h : {a, b}) {
+    writeKey(h, 0.75f);
+    sonore_delete(h);
+    const int again = sonore_new();
+    sonore_init_at(again, 48000.0f);
+    sonore_process_at(again, 128);
+    std::snprintf(line, sizeof(line), "a new plugin in slot %d with nothing on its key hears silence there (%.2f)", again,
+                  sonore_dsp_at(again).key);
+    check(again == h && sonore_dsp_at(again).key == 0.0f, line);
   }
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);

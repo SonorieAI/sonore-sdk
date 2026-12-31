@@ -246,6 +246,52 @@ if(NOT rc EQUAL 0 OR NOT out MATCHES "100% tests passed(, 0 tests failed)? out o
   message(FATAL_ERROR "the generated project's self-check failed against the install (${rc}):\n${out}")
 endif()
 
+# The headers in a folder of the packager's choosing: the files went there and
+# the target went on naming include/. And on a system whose C library has no
+# threads, told so here (glibc before 2.34), the library that has them.
+set(elsewhere "${WORK}/elsewhere")
+set(sdkConfigure "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_LIST_DIR}/.." -B "${elsewhere}/sdk" -G "${GEN}"
+    -DSONORE_GUI=OFF -DSONORE_EXAMPLE_THREE=OFF "-DCMAKE_INSTALL_INCLUDEDIR=include/sonore sdk-1")
+if(PLATFORM)
+  list(APPEND sdkConfigure -A "${PLATFORM}")
+endif()
+if(TOOLSET)
+  list(APPEND sdkConfigure -T "${TOOLSET}")
+endif()
+execute_process(COMMAND ${sdkConfigure} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "configuring the SDK for another header folder failed (${rc}):\n${out}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" --install "${elsewhere}/sdk" --config "${CONFIG}"
+                        --prefix "${elsewhere}/prefix"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "installing with another header folder failed (${rc}):\n${out}")
+endif()
+file(WRITE "${elsewhere}/project/CMakeLists.txt" "cmake_minimum_required(VERSION 3.21)
+project(Elsewhere LANGUAGES CXX)
+find_package(SonoreSDK 1.0 REQUIRED)
+add_executable(consumer_check \"${project}/main.cpp\")
+target_link_libraries(consumer_check PRIVATE SonoreSDK::sonore_sdk)
+get_target_property(libraries SonoreSDK::sonore_sdk INTERFACE_LINK_LIBRARIES)
+message(STATUS \"it brings: \${libraries}\")
+")
+string(REPLACE "${project}" "${elsewhere}/project" elsewhereConfigure "${configure}")
+string(REPLACE "${prefix}" "${elsewhere}/prefix" elsewhereConfigure "${elsewhereConfigure}")
+execute_process(COMMAND ${elsewhereConfigure} -DCMAKE_HAVE_LIBC_PTHREAD=OFF
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "configuring against the headers' other folder failed (${rc}):\n${out}")
+endif()
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT out MATCHES "it brings: [^\r\n]*-l?pthread")
+  message(FATAL_ERROR "the installed target does not bring the threads library:\n${out}")
+endif()
+execute_process(COMMAND "${CMAKE_COMMAND}" --build "${elsewhere}/project/build" --config "${CONFIG}"
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE out)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "building against the headers' other folder failed (${rc}):\n${out}")
+endif()
+
 message(STATUS "the installed SDK built a program, a CLAP, a VST3, an LV2, a standalone and a "
                "host in a project of its own; the standalone verified itself and the host "
                "described all three formats; the installed project generator's effect built "

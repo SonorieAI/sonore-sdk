@@ -24,6 +24,7 @@
 //   TOKEN "SNRA1-" + base64({lid,mid,exp,sig}), signs "SNRA1:<product>:<lid>:<midLower>:<exp>"
 #pragma once
 
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -134,12 +135,15 @@ inline bool base64Decode(const std::string& in, std::string& out) {
     return -1;
   };
   out.clear();
-  int buf = 0, bits = 0;
+  // Unsigned: only its low bits are read, and a signed int shifted six bits
+  // a character overflowed by the fifth, undefined in every key decoded.
+  uint32_t buf = 0;
+  int bits = 0;
   for (char c : in) {
     if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
     int v = val(c);
     if (v < 0) return false;
-    buf = (buf << 6) | v;
+    buf = (buf << 6) | (uint32_t) v;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
@@ -186,6 +190,7 @@ public:
   }
   bool isZero() const { return limbs_.empty(); }
   bool operator==(const BigInt& o) const { return limbs_ == o.limbs_; }
+  bool operator<(const BigInt& o) const { return !geq(o); }
 
   /** this = (this * o) mod m, via a full product then reduce. */
   static BigInt mulMod(const BigInt& a, const BigInt& b, const BigInt& m) {
@@ -302,6 +307,10 @@ inline bool verifySignature(const std::string& message, const std::string& sigHe
   const BigInt n = BigInt::fromHex(nHex);
   const BigInt sig = BigInt::fromHex(sigHex);
   if (n.isZero()) return false;
+  // A signature is a number below the modulus (RFC 8017, 5.2.2). Without
+  // that, sig + n verified as sig does -- a second key string for every key
+  // sold -- and a pasted megabyte of hex was seconds of reduction.
+  if (!(sig < n)) return false;
 
   const BigInt recovered = BigInt::powMod(sig, e, n);
 
@@ -346,7 +355,13 @@ inline bool jsonNumber(const std::string& json, const std::string& key, long lon
   if (i < json.size() && json[i] == '-') { neg = true; ++i; }
   if (i >= json.size() || json[i] < '0' || json[i] > '9') return false;
   long long v = 0;
-  while (i < json.size() && json[i] >= '0' && json[i] <= '9') { v = v * 10 + (json[i] - '0'); ++i; }
+  // Twenty digits ran past a long long, which is undefined: refused, as no
+  // time is that long.
+  while (i < json.size() && json[i] >= '0' && json[i] <= '9') {
+    if (v > (LLONG_MAX - 9) / 10) return false;
+    v = v * 10 + (json[i] - '0');
+    ++i;
+  }
   out = neg ? -v : v;
   return true;
 }
@@ -359,7 +374,9 @@ inline std::string stripWhitespace(const std::string& s) {
   return r;
 }
 
-/** Verify a purchase KEY offline: signature over "<product>:<lid>:<emailLower>:<iat>". */
+/** Verify a purchase KEY offline: signature over "<product>:<lid>:<emailLower>:<iat>".
+ *  White space around either, as comes along when they are copied out of a
+ *  mail, is no part of them. */
 inline bool verifyKey(const std::string& key, const std::string& productCode,
                       const std::string& email, const std::string& publicKey) {
   const std::string k = stripWhitespace(key);
@@ -371,8 +388,10 @@ inline bool verifyKey(const std::string& key, const std::string& productCode,
   if (!jsonString(json, "lid", lid) || !jsonString(json, "sig", sig) ||
       !jsonNumber(json, "iat", iat))
     return false;
+  const size_t first = email.find_first_not_of(" \t\r\n"), last = email.find_last_not_of(" \t\r\n");
+  const std::string address = first == std::string::npos ? std::string() : email.substr(first, last - first + 1);
   const std::string message =
-      productCode + ":" + lid + ":" + asciiLower(email) + ":" + std::to_string(iat);
+      productCode + ":" + lid + ":" + asciiLower(address) + ":" + std::to_string(iat);
   return verifySignature(message, sig, publicKey);
 }
 

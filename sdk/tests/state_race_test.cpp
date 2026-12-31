@@ -57,6 +57,7 @@ static sonore::PluginDescriptor makeDesc() {
   sonore::PluginDescriptor d;
   d.id = "com.sonorie.test.staterace";
   d.name = "Sonore State Race Probe";
+  d.vendor = "Sonorie";
   d.params = paramTable();
   d.numParams = SONORE_NUM_PARAMS;
   return d;

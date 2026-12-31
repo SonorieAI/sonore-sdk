@@ -72,7 +72,7 @@ const AREAS = [
     guides: ["getting-started.md", "parameters-and-state.md", "presets.md"],
     headers: [
       "audio.h", "plugin.h", "state_bag.h", "presets.h", "user_presets.h", "preset_file.h",
-      "value_tree_state.h", "undo.h", "version.h", "plugin_host_type.h", "output_guard.h",
+      "value_tree_state.h", "param_indication.h", "undo.h", "version.h", "plugin_host_type.h", "output_guard.h",
       "license.h", "license_runtime.h",
     ],
   },
@@ -88,7 +88,7 @@ const AREAS = [
       "compressors.h", "eq.h", "clipper.h", "hilbert.h", "modulation.h", "multiband.h",
       "reflections.h", "pitch_correct.h", "distortion.h", "circuit.h", "fuzz.h", "passive_eq.h",
       "dynamic_eq.h", "limiting.h", "plate.h", "screamer.h", "filter_design.h", "random.h", "simd.h",
-      "fast_math.h", "denormals.h", "interpolation.h", "phase.h", "polynomial.h", "matrix.h",
+      "aligned_block.h", "fast_math.h", "denormals.h", "interpolation.h", "phase.h", "polynomial.h", "matrix.h",
       "special.h", "statistics.h", "channel_matrix.h", "sampler.h", "impulse.h", "convolution.h", "scope_buffer.h",
       "spectrum_feed.h", "load.h",
     ],
@@ -99,7 +99,7 @@ const AREAS = [
     brief: "One source, every format: CLAP, VST3, AU, AUv3, LV2, AAX, the standalone application and the browser ABI.",
     guides: ["getting-started.md", "platforms-and-formats.md"],
     headers: [
-      "formats.h", "clap_wrapper.h", "vst3_wrapper.h", "vst3_uid.h", "au_wrapper.h", "au_view.h",
+      "formats.h", "clap_wrapper.h", "vst3_wrapper.h", "vst3_uid.h", "au_wrapper.h", "au_view.h", "apple_channel_layout.h",
       "auv3_wrapper.h", "android_app.h", "android_jni.h", "standalone_android.h", "standalone_ios.h", "lv2_wrapper.h", "lv2_ports.h", "lv2_atom.h", "lv2_ui.h", "aax_wrapper.h", "standalone.h",
       "wasm_abi.h",
     ],
@@ -123,7 +123,7 @@ const AREAS = [
     title: "Web editor bridge",
     brief: "A page as the plugin's face: the window.sonore bridge and the three OS webviews.",
     guides: ["web-editor.md"],
-    headers: ["gui.h", "ui_assets.h", "webview_win32.h", "webview_gtk.h", "webview_cocoa.h", "webview_android.h"],
+    headers: ["gui.h", "ui_assets.h", "webview_win32.h", "webview_gtk.h", "gtk_start.h", "webview_cocoa.h", "webview_android.h"],
   },
   {
     id: "files",
@@ -131,7 +131,7 @@ const AREAS = [
     brief: "Paths, streams and folders; WAV, FLAC, MP3, Ogg and the OS's decoders; images; zip; waveforms.",
     guides: [],
     headers: [
-      "files.h", "path_io.h", "file_types.h", "streams.h", "file_dialog.h", "wav.h", "audiofile.h",
+      "files.h", "path_io.h", "file_lock.h", "file_types.h", "streams.h", "file_dialog.h", "dialog_program.h", "wav.h", "audiofile.h",
       "audiofile_codecs.h", "audiostream.h", "flac_encode.h", "lame_encoder.h",
       "system_audio_format.h", "sample_stream.h", "record.h", "zip.h", "waveform.h", "thumbnail.h",
       "thumbnail_cache.h",
@@ -143,7 +143,7 @@ const AREAS = [
     brief: "MIDI beyond a plugin's note input: files, sequences, UMP and MIDI-CI, devices, clock, OSC.",
     guides: ["midi-and-mpe.md"],
     headers: [
-      "midi_ci.h", "midi_clock.h", "midi_collector.h", "midi_file.h", "midi_input.h", "midi_output.h",
+      "alsa_sequencer.h", "core_midi_packets.h", "midi_ci.h", "midi_clock.h", "midi_collector.h", "midi_file.h", "midi_input.h", "midi_output.h",
       "midi_sequence.h", "ump.h", "ump128.h", "sysex.h", "osc.h", "bluetooth_midi.h",
     ],
   },
@@ -157,7 +157,7 @@ const AREAS = [
       "audio_coreaudio.h", "audio_coreaudio_input.h", "audio_aaudio.h", "audio_ios.h", "audio_jack.h", "audio_asio.h", "asio_format.h",
       "audio_input.h", "audio_linux.h", "audio_ring.h", "audio_workgroup.h", "audio_cd.h",
       "system_volume.h", "net.h", "process.h", "ipc.h", "thread_pool.h", "system_stats.h",
-      "apple_block.h", "apple_platform.h", "win_com.h",
+      "apple_block.h", "apple_platform.h", "render_gate.h", "win_class.h", "win_com.h",
     ],
   },
   {

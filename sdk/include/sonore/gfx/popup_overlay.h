@@ -31,7 +31,10 @@
 // the router captured it before the menu existed -- so the bar forwards the
 // drag and the release here (trackPointer, releasePointer). A release over
 // nothing leaves the menu open, which is what turns the same press into a
-// click-to-open.
+// click-to-open. So does one on the anchor, what the menu was opened against: a
+// menu taller than the room it has lies over that, with an item under the
+// pointer that nobody pointed at. The owner says that it opens the menu from a
+// press with beginPress.
 #pragma once
 
 #include <functional>
@@ -57,6 +60,30 @@ inline bool overlayTreeContains(const Component* root, const Component* target) 
   for (const Component* c : root->children())
     if (overlayTreeContains(c, target)) return true;
   return false;
+}
+
+} // namespace detail
+
+namespace detail {
+
+/** `c` in small letters: Latin, Greek and Cyrillic, which are the alphabets
+ *  with two cases that keyboards type. */
+inline uint32_t menuLetterLower(uint32_t c) {
+  if ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) ||
+      (c >= 0x410 && c <= 0x42F))
+    return c + 32;
+  if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if ((c >= 0x100 && c <= 0x12F) || (c >= 0x132 && c <= 0x137) || (c >= 0x14A && c <= 0x177))
+    return c | 1;
+  if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return (c & 1) ? c + 1 : c;
+  return c;
+}
+
+/** The letter at `at`, in small letters, for a key to be compared with; 0 past
+ *  the end. The whole letter: by its first byte, no key was ever a match for
+ *  one that is not ASCII. */
+inline uint32_t menuLetterAt(const std::string& text, size_t at) {
+  return at < text.size() ? menuLetterLower(Font::nextCodepoint(text, at)) : 0;
 }
 
 } // namespace detail
@@ -135,11 +162,21 @@ public:
 
     const Point topLeft = owner.localToRoot({anchor.x, anchor.y});
     anchor_ = Rect(topLeft.x, topLeft.y, anchor.w, anchor.h);
+    pressStill_ = pressHeld_; // a press that slid here has yet to leave this one
     placeMenu(placement);
     if (highlightFirst) moveHighlight(+1, -1);
     setVisible(true);
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    // Last: the field that loses the keyboard commits what was typed, which is
+    // its owner's code and may take the page, and this, away.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
+  }
+
+  /** The editor changed size under an open menu: closed, with 0. What it was
+   *  opened against is somewhere else now. */
+  void parentSizeChanged() override {
+    const Component* p = parent();
+    if (isOpen() && !hasBounds({0.0f, 0.0f, p->bounds().w, p->bounds().h})) dismiss(0);
   }
 
   /** Between show() and dismiss(): shown, and attached to the owner's root. */
@@ -149,6 +186,7 @@ public:
    *  already closed. */
   void dismiss(int id) {
     if (!isVisible()) return;
+    pressHeld_ = pressStill_ = false;
     // Asked BEFORE hiding, which takes the keyboard away from the menu.
     MouseRouter* router = routerFor(this);
     const bool hadFocus = router && router->focused() == this;
@@ -169,7 +207,7 @@ public:
       // owner can outlive it, and a pointer to a destroyed owner is not one
       // to call wantsKeyboardFocus on.
       const Component* top = host->root();
-      if (owner && detail::overlayTreeContains(top, owner) && owner->wantsKeyboardFocus())
+      if (owner && detail::overlayTreeContains(top, owner) && owner->takesKeyboardFocus())
         router->setFocus(owner);
       else if (before != this && detail::overlayTreeContains(top, before))
         router->setFocus(before);
@@ -227,18 +265,28 @@ public:
    *  used it; a bar opens the neighbouring menu. */
   std::function<bool(int direction)> onSideKey;
 
+  /** The owner opens this from a press at `rootPos`: called before show(), and
+   *  followed by releasePointer. Until the pointer has left the anchor the press
+   *  lights and chooses nothing, and so again on the anchor of a menu shown
+   *  while it is held. */
+  void beginPress(Point rootPos) {
+    pressAt_ = rootPos;
+    pressHeld_ = pressStill_ = true;
+  }
+
   /** The owner's press, still held, moving: lights whatever is under it. */
   void trackPointer(Point rootPos) {
-    if (!isOpen()) return;
+    if (!isOpen() || isStillPress(rootPos)) return;
     const int over = itemAt(rootPos);
     if (over >= 0 || menuBounds_.contains(rootPos)) setHighlighted(over);
     else if (onMoveOutside) onMoveOutside(rootPos);
   }
 
   /** The owner's press let go. Over an item, that item is chosen; anywhere
-   *  else the menu stays open, which is a click-to-open. */
+   *  else, or after beginPress without having left the anchor, the menu stays
+   *  open, which is a click-to-open. */
   void releasePointer(Point rootPos) {
-    if (!isOpen()) return;
+    if (endPress(rootPos) || !isOpen()) return;
     const int over = itemAt(rootPos);
     if (over >= 0) dismiss(menu_.itemAt(over).id);
   }
@@ -273,19 +321,30 @@ public:
 
   /** A drag over the list lights the item under the pointer. */
   void mouseDrag(const MouseEvent& e) override {
+    if (isStillPress(e.position)) return;
     if (menuBounds_.contains(e.position)) setHighlighted(itemAt(e.position));
   }
 
   /** In the list: lights the item, which the release chooses. Outside it:
    *  offered to onPressOutside, and the menu closes with 0 unless that
-   *  returns true. */
+   *  returns true. The second press of a double click on what opened the menu
+   *  does neither: the menu stays open. */
   void mouseDown(const MouseEvent& e) override {
+    // With no room beside the anchor the list lies over it, and this press was
+    // aimed at the name under it and not at an item: a double click on a
+    // preset's name chose Save.
+    if (e.clickCount >= 2 && anchor_.contains(e.position)) {
+      setHighlighted(-1);
+      beginPress(e.position);
+      return;
+    }
     if (menuBounds_.contains(e.position)) {
       // Lit on the press, chosen on the release -- a press that slides off
       // the item before letting go is a change of mind.
       setHighlighted(itemAt(e.position));
       return;
     }
+    beginPress(e.position); // which the owner may open another menu from
     if (onPressOutside && onPressOutside(e.position)) return;
     dismiss(0);
   }
@@ -293,7 +352,7 @@ public:
   /** Chooses the item under the pointer when it is the lit one; any other
    *  release leaves the menu open. */
   void mouseUp(const MouseEvent& e) override {
-    if (!isOpen()) return;
+    if (endPress(e.position) || !isOpen()) return;
     const int over = itemAt(e.position);
     if (over >= 0 && over == highlighted_) dismiss(menu_.itemAt(over).id);
   }
@@ -344,6 +403,21 @@ public:
   }
 
 private:
+  /** Whether the press is still on the anchor, or where it began give or take a
+   *  hand's shake. Once it has left it is a drag, wherever it goes. */
+  bool isStillPress(Point rootPos) {
+    const float dx = rootPos.x - pressAt_.x, dy = rootPos.y - pressAt_.y;
+    if (!anchor_.contains(rootPos) && dx * dx + dy * dy > kPressSlop * kPressSlop) pressStill_ = false;
+    return pressStill_;
+  }
+
+  /** The press let go: whether it was a click, which chooses nothing. */
+  bool endPress(Point rootPos) {
+    const bool click = isStillPress(rootPos);
+    pressHeld_ = pressStill_ = false;
+    return click;
+  }
+
   bool isChoosable(int index) const {
     const PopupItem& item = menu_.itemAt(index);
     return !item.isSeparator && !item.isHeader && item.enabled;
@@ -374,13 +448,13 @@ private:
   /** The next item whose text starts with this letter, after the lit one --
    *  so pressing it again walks through every item with that initial. */
   void typeAhead(uint32_t c) {
-    auto lower = [](uint32_t ch) { return (ch >= 'A' && ch <= 'Z') ? ch - 'A' + 'a' : ch; };
+    const uint32_t wanted = detail::menuLetterLower(c);
     const int n = menu_.numItems();
     for (int step = 1; step <= n; ++step) {
       const int i = ((highlighted_ < 0 ? -1 : highlighted_) + step + n) % n;
       const std::string& text = menu_.itemAt(i).text;
       if (!isChoosable(i) || text.empty()) continue;
-      if (lower((uint32_t) (unsigned char) text[0]) == lower(c)) {
+      if (detail::menuLetterAt(text, 0) == wanted) {
         setHighlighted(i);
         return;
       }
@@ -430,6 +504,8 @@ private:
     clampScroll();
   }
 
+  static constexpr float kPressSlop = 4.0f;
+
   PopupMenu menu_;
   std::function<void(int)> onChosen_;
   Component* owner_ = nullptr;
@@ -438,6 +514,8 @@ private:
   Rect menuBounds_;
   int highlighted_ = -1;
   float scroll_ = 0.0f;
+  Point pressAt_;
+  bool pressHeld_ = false, pressStill_ = false;
 };
 
 } // namespace gfx

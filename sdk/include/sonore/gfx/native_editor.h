@@ -30,6 +30,9 @@
 // session genuinely has no Xlib -- and both name themselves differently.
 #pragma once
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <memory>
 
 #include "../plugin.h"
@@ -68,6 +71,10 @@
 #define SONORE_HAS_NATIVE_WINDOW_BACKEND 1
 #endif
 
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+#include "animated_position.h"
+#endif
+
 namespace sonore {
 namespace gfx {
 
@@ -88,6 +95,49 @@ using PlatformWindow = NativeWindowAndroid;
 #elif defined(__linux__) && defined(SONORE_X11_HEADERS)
 using PlatformWindow = NativeWindowX11;
 #endif
+
+namespace detail {
+/** The screens as they are now, for whoever is about to place a window by
+ *  them: the list was last read when a window opened, and a monitor may have
+ *  come or gone since. On Android and iOS a menu is part of what the editor is
+ *  in, so that is their one screen: the app's surface, or the window of
+ *  `owner`, the editor's handle() -- less what the system draws over it. */
+inline void refreshDisplays(void* owner) {
+#if defined(__ANDROID__)
+  (void) owner;
+  const AndroidSurface& surface = AndroidSurface::instance();
+  if (surface.width() <= 0 || surface.height() <= 0) return;
+  Display screen;
+  screen.bounds = Rect(0.0f, 0.0f, (float) surface.width(), (float) surface.height());
+  screen.workArea = Rect((float) surface.insetLeft(), (float) surface.insetTop(),
+                         (float) surface.contentWidth(), (float) surface.contentHeight());
+  screen.scale = surface.densityScale();
+  screen.isMain = true;
+  Displays::set({screen});
+#elif defined(__APPLE__) && defined(SONORE_IOS)
+  PlatformWindow::refreshDisplays(owner);
+#else
+  (void) owner;
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+  PlatformWindow::refreshDisplays();
+#endif
+#endif
+}
+
+/** Where row `row` of the list somebody was shown is in the list there is now:
+ *  the same place while nothing has changed, else the item that says the same
+ *  -- the second of two that do, if it was the second -- or -1 when that has
+ *  gone. */
+inline int rowNow(const std::vector<std::string>& shown, int row, const std::vector<std::string>& now) {
+  if (row < 0 || (size_t) row >= shown.size()) return -1;
+  if (now == shown) return row;
+  const std::string& picked = shown[(size_t) row];
+  auto before = std::count(shown.begin(), shown.begin() + row, picked);
+  for (size_t i = 0; i < now.size(); ++i)
+    if (now[i] == picked && before-- == 0) return (int) i;
+  return -1;
+}
+} // namespace detail
 
 /**
  * A popup menu with a window under it.
@@ -121,6 +171,12 @@ public:
 #endif
   }
 
+  /** The editor the menu belongs to, by its window's handle(), or null. iOS
+   *  opens the menu in that editor's window and, without it, in the newest
+   *  editor's; elsewhere a menu is a window of the desktop's. A NativeEditor
+   *  says so for its popup(). */
+  void setOwner(void* handle) { owner_ = handle; }
+
   /**
    * Show `menu` with its top-left corner placed against the anchor.
    *
@@ -139,7 +195,7 @@ public:
     menu_ = std::move(menu);
     onChosen_ = std::move(onChosen);
     const float w = menu_.preferredWidth(font);
-    const float h = menu_.preferredHeight();
+    float h = menu_.preferredHeight();
     // The anchor is in device pixels; so must the size be that it is fitted
     // against the screen with. The window is then opened at the editor's own
     // scale (Windows, X11), so the menu is the size of the control that
@@ -151,17 +207,25 @@ public:
     // screen it was actually on.
     (void) screenW;
     (void) screenH;
+    detail::refreshDisplays(owner_);
+    // One that is taller than the screen is as tall as the screen, and scrolls.
+    const float room = std::floor(Displays::containing({anchorX, anchorY}).workArea.h / s);
+    if (room > PopupMenu::kItemHeight * 3.0f && h > room) h = room;
     const Point at = PopupMenu::placeOnScreen(anchorX, anchorY, anchorHeight, w * s, h * s);
+    const int across = (int) std::ceil(w), down = (int) std::ceil(h);
 
     content_ = std::unique_ptr<PopupContent>(new PopupContent(menu_, font));
     content_->onDismiss = [this](int id) { finish(id); };
     window_.onDismissedOutside = [this]() { finish(0); };
 
 #if !defined(__APPLE__)
-    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, (int) w, (int) h,
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down,
                                           /*grabMouse=*/true, s);
+#elif defined(SONORE_IOS)
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down,
+                                          /*grabMouse=*/true, /*scale=*/0.0f, owner_);
 #else
-    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, (int) w, (int) h);
+    const bool opened = window_.openPopup(*content_, (int) at.x, (int) at.y, across, down);
 #endif
     if (!opened) {
       content_.reset();
@@ -181,6 +245,19 @@ public:
    *  next tick() does. */
   bool isOpen() const { return open_; }
 
+  /** A key that came to the window the menu was opened from. On Windows and X11
+   *  the keyboard stays there, so that the host's does; give the menu the first
+   *  look at each, and true means that it was the menu's. */
+  bool keyPressed(const KeyPress& key) {
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+    // What it leads to may destroy this, so nothing is looked at afterwards.
+    return open_ && !done_ && content_ && content_->keyPressed(key);
+#else
+    (void) key;
+    return false;
+#endif
+  }
+
   /** Drain input, and tear the window down once something has been chosen.
    *
    *  Separate from the choice itself on purpose: finish() runs inside the
@@ -189,14 +266,18 @@ public:
   void tick() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!open_) return;
+    // Pumping is where the choice is made on X11, and what it leads to may
+    // destroy this.
+    const std::weak_ptr<char> still = life_;
     pump();
+    if (still.expired()) return;
     if (done_) close();
 #endif
   }
 
   /** Take the window down now and drop onChosen without calling it. Safe when
-   *  nothing is open. Not for use inside onChosen, which runs inside the
-   *  window's own event handling: tick() closes after a choice. */
+   *  nothing is open. onChosen has no need of it -- tick() closes after a
+   *  choice -- but may, or show the next menu, or destroy this object. */
   void close() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     window_.close();
@@ -237,14 +318,19 @@ private:
   void finish(int id) {
     if (done_) return;
     done_ = true;
-    if (onChosen_) onChosen_(id);
+    // Last, and out of here first: it may show another menu in this same object.
+    const std::function<void(int)> chosen = std::move(onChosen_);
+    onChosen_ = nullptr;
+    if (chosen) chosen(id);
   }
 
   PlatformWindow window_;
+  std::shared_ptr<char> life_ = std::make_shared<char>();
 #endif
   PopupMenu menu_;
   std::unique_ptr<PopupContent> content_;
   std::function<void(int)> onChosen_;
+  void* owner_ = nullptr;
   bool open_ = false;
   bool done_ = false;
 };
@@ -269,6 +355,9 @@ public:
   /** Closes the window if it is showing. */
   ~TooltipWindow() { close(); }
 
+  /** The editor it belongs to, as PopupWindow::setOwner. */
+  void setOwner(void* handle) { owner_ = handle; }
+
   /**
    * Show `content` in a frameless window at (screenX, screenY) on the desktop,
    * `width` by `height` logical units at `scale`, that takes no mouse and no
@@ -285,6 +374,10 @@ public:
     if (width <= 0 || height <= 0) return false;
 #if !defined(__APPLE__)
     if (!window_.openPopup(content, screenX, screenY, width, height, /*grabMouse=*/false, scale))
+      return false;
+#elif defined(SONORE_IOS)
+    (void) scale;
+    if (!window_.openPopup(content, screenX, screenY, width, height, /*grabMouse=*/false, /*scale=*/0.0f, owner_))
       return false;
 #else
     (void) scale;
@@ -323,6 +416,7 @@ private:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   PlatformWindow window_;
 #endif
+  void* owner_ = nullptr;
   bool open_ = false;
 };
 
@@ -425,6 +519,7 @@ public:
       if (!custom_->font().isValid()) custom_->setFont(font);
       custom_->setBounds({0.0f, 0.0f, (float) width, (float) height});
       custom_->onOpenComboMenu = [this](ComboBox& box) { openMenuFor(box); };
+      custom_->onNativeWindow = [this]() -> void* { return window_.isOpen() ? window_.handle() : nullptr; };
     } else {
       editor_ = std::unique_ptr<GenericEditor>(new GenericEditor(params, numParams, host, font));
 
@@ -455,6 +550,13 @@ public:
       viewport_->setBounds({0.0f, top, (float) width, (float) height - top - dockHeight()});
       editor_->setSize((float) width - ScrollBar::kThickness, editor_->preferredHeight());
       viewport_->setViewedComponent(editor_.get());
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      // A finger has no wheel: it scrolls by dragging what it wants moved. Not
+      // by a slider, whose drags are its own.
+      scroller_ = std::unique_ptr<ViewportDragScroller>(new ViewportDragScroller(*viewport_));
+      scroller_->setTicksFromVBlank(false); // the window's clock is one here
+      for (int i = 0; i < numParams; ++i) scroller_->setIgnoresDragsFrom(editor_->slider(i));
+#endif
       placeDock((float) width, (float) height);
     }
 
@@ -478,17 +580,9 @@ public:
     border_ = std::unique_ptr<ResizableBorder>(new ResizableBorder());
     naturalWidth_ = (float) width;
     naturalHeight_ = (float) height;
-    border_->constrainer = constrainerFor(limits_, naturalWidth_, naturalHeight_);
-    // Left and top off: a plugin editor cannot move its own frame, so those
-    // two edges could only grow the window the wrong way. See resizer.h.
-    border_->setDraggableEdges(false, false, true, true);
     border_->setCurrentSize((float) width, (float) height);
     border_->setBounds({0.0f, 0.0f, (float) width, (float) height});
-    // A fixed-size plugin gets no border at all rather than a dead one, so
-    // there is no edge that shows a resize cursor and then does nothing.
-    if (!limits_.resizableHorizontally && !limits_.resizableVertically) {
-      border_->setVisible(false);
-    }
+    applyResizeLimits();
     root_->addChild(border_.get());
 
     ResizableBorder* border = border_.get();
@@ -498,8 +592,13 @@ public:
       // another. If the host agrees it calls back through setSize, and that
       // is the only thing that actually changes anything here.
       border->setCurrentSize(w, h);
-      if (onRequestResize) onRequestResize((int) w, (int) h);
+      if (onRequestResize) onRequestResize((int) (w + 0.5f), (int) (h + 0.5f));
     };
+
+    // A window resized from outside -- a host stretching its view, an AU's or a
+    // standalone's on macOS -- grew the picture and left every control where it
+    // was: only setSize laid out, and those hosts do not call it.
+    window_.onResized = [this] { layOutContent(); };
 
     // SUBSCRIBED, not merely available. The window has carried a 33 ms clock
     // since it was written and nothing was listening to it: tick() existed and
@@ -517,9 +616,13 @@ public:
       // that needed a time -- so when the editor's sections started animating
       // there was no clock to give them, and a second counter would have been
       // a second answer to "what time is it" drifting against the first.
-      const double now = (double) (++tickCount_) * kTickSeconds;
+      const double now = nextFrame();
+      // What the plugin does in here, or on a choice from the menu, may destroy
+      // all of this: a "Close" in a menu, or a host that hears of the change.
+      const std::weak_ptr<char> still = life_;
 
       if (custom_) custom_->editorTick(now);
+      if (still.expired()) return;
       if (editor_) {
         editor_->sync();
         // Sections opening and closing. Re-ask the height only when something
@@ -527,15 +630,24 @@ public:
         // frame of a still editor would be work for nothing.
         if (editor_->tickAnimations(now) && viewport_) {
           editor_->setSize(editor_->bounds().w, editor_->preferredHeight());
-          viewport_->setViewedComponent(editor_.get());
+          // Not setViewedComponent, which has nothing to do for the component it
+          // already has: the bar stayed when a section closed, and did not come
+          // when one opened, with the rows past the edge out of reach.
+          viewport_->contentResized();
         }
       }
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      if (scroller_ && scroller_->isCoasting())
+        scroller_->tick(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
       if (presetBar_) presetBar_->tick();
       updateTooltip(now);
       // The menu rides the editor's clock rather than one of its own. It is a
       // separate window with separate input, and something has to pump it or a
       // drop-down opens and then ignores the mouse.
       popup_.tick();
+      if (still.expired()) return;
+      if (onClock) onClock();
     };
 
     // A stepped parameter drops down a real menu, ticked at the current
@@ -551,12 +663,31 @@ public:
       presetBar_.reset();
       root_.reset();
       border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+      scroller_.reset();
+#endif
       viewport_.reset();
+      keyboardDock_.reset();
       editor_.reset();
       custom_.reset();
       return false;
     }
-    if (MouseRouter* router = window_.router()) router->onUnhandledKey = commandsRouterHook_;
+    popup_.setOwner(window_.handle());
+    tooltipWindow_.setOwner(window_.handle());
+    if (MouseRouter* router = window_.router()) {
+      router->onUnhandledKey = commandsRouterHook_;
+      router->onKeyFirst = [this](const KeyPress& key) { return popup_.keyPressed(key); };
+      if (onControlPressed) {
+        router->onPressFirst = [this](Component* target) {
+          for (const Component* c = target; c; c = c->parent())
+            if (c->parameterIndex() >= 0) {
+              const std::function<bool(int)> pressed = onControlPressed;
+              return pressed(c->parameterIndex());
+            }
+          return false;
+        };
+      }
+    }
     return true;
 #else
     (void) parent; (void) params; (void) numParams; (void) host; (void) width; (void) height;
@@ -584,6 +715,8 @@ public:
     // desktop unable to click on anything.
     popup_.close();
     tooltipWindow_.close();
+    popup_.setOwner(nullptr);
+    tooltipWindow_.setOwner(nullptr);
     tooltips_.clear();
     // Then the window: its procedure paints the content, and freeing the
     // content while a WM_PAINT can still arrive is the same bug in the other
@@ -597,6 +730,9 @@ public:
     presetBar_.reset();
     root_.reset();
     border_.reset();
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    scroller_.reset();
+#endif
     viewport_.reset();
     // Before the editor, which owns the keyboard this strip holds.
     keyboardDock_.reset();
@@ -664,9 +800,10 @@ public:
   /**
    * What one logical unit is worth on this display.
    *
-   * The host's answer, when it has one -- it may be compositing our view into a
-   * surface it scales itself, which is a thing only it can know. Otherwise the
-   * peer has already asked the screen and this is never called.
+   * The host's answer -- it may be compositing our view into a surface it
+   * scales itself, which is a thing only it can know -- or, from a host that
+   * gives none, the scale of the size it was told. Until this is called the
+   * editor is drawn at what the peer asked the screen.
    *
    * The window keeps its LOGICAL size across the change, which is the point: the
    * editor stays the same physical size on the desk and gains pixels.
@@ -692,6 +829,17 @@ public:
 #else
     return 1.0f;
 #endif
+  }
+
+  /** [main-thread] The parameter whose control is at (x, y), measured from the
+   *  editor's corner in LOGICAL units, or -1. See Component::parameterIndexAt. */
+  int parameterAt(float x, float y) {
+#if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
+    if (isOpen() && root_) return root_->parameterIndexAt({x, y});
+#else
+    (void) x; (void) y;
+#endif
+    return -1;
   }
 
   /** The docked keyboard's strip: the keys and padding above and below. */
@@ -742,12 +890,17 @@ public:
    *
    * Sync first. Repainting before syncing draws the frame BEFORE the
    * automation that arrived, which is a whole frame of lag for free.
+   *
+   * For a frame out of turn: an open window has a clock of its own, and with
+   * this as well the plugin's editor is ticked twice.
    */
   void tick() {
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
     if (!isOpen()) return;
-    if (custom_) custom_->editorTick((double) tickCount_ * kTickSeconds);
+    const std::weak_ptr<char> still = life_; // as in open(): it may close, or destroy, all of this
+    if (custom_) custom_->editorTick(clock_);
     else editor_->sync();
+    if (still.expired()) return;
     window_.renderIfDirty();
 #endif
   }
@@ -785,6 +938,14 @@ public:
     // being asked. Calling it anyway is what lets a wrapper have one path.
   }
 
+  /** pumpEvents() without the editor's clock, for a wrapper that has a timer
+   *  keeping that. */
+  void pumpInput() {
+#if defined(__linux__) && defined(SONORE_X11_HEADERS)
+    if (isOpen()) window_.processInput();
+#endif
+  }
+
   /** Open now, for a test that wants to look at one. */
   PopupWindow& popup() { return popup_; }
 
@@ -801,7 +962,7 @@ public:
    */
   void setResizeLimits(const EditorConstraints& limits) {
     limits_ = limits;
-    if (border_) border_->constrainer = constrainerFor(limits, naturalWidth_, naturalHeight_);
+    if (border_) applyResizeLimits();
   }
 
   /**
@@ -813,6 +974,16 @@ public:
    * the correct behaviour for a format with no way to ask.
    */
   std::function<void(int width, int height)> onRequestResize;
+
+  /** The left button on the control of parameter `index`, before the control
+   *  hears of it, for the wrapper of a host with shortcuts of its own there:
+   *  Pro Tools. True means that the host took the press. Set before open(). */
+  std::function<bool(int index)> onControlPressed;
+
+  /** After each tick of the open editor's clock, about 30 a second, on the
+   *  main thread. For the wrapper of a format that gives a plugin no other
+   *  main-thread call to report to its host from: Audio Units. */
+  std::function<void()> onClock;
 
   /** For tests and for the standalone, which drive components without a host.
    *  Null while a plugin's own editor is showing -- see customContent(). */
@@ -857,12 +1028,30 @@ public:
 private:
 #if defined(SONORE_HAS_NATIVE_WINDOW_BACKEND)
   /**
+   * The editor's time, one frame further. A phone's peer calls once for every
+   * frame of its screen, 60 or 120 a second, so there the time that has passed
+   * is measured; counted as 33 ms each, everything moved two to four times as
+   * fast. A pause -- the screen was off -- is not made up for in one frame.
+   */
+  double nextFrame() {
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    const double at = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    clock_ += lastFrame_ > 0.0 ? (std::min)(at - lastFrame_, 0.1) : kTickSeconds;
+    lastFrame_ = at;
+#else
+    clock_ = (double) (++tickCount_) * kTickSeconds;
+#endif
+    return clock_;
+  }
+
+  /**
    * One tooltip frame.
    *
-   * The clock is counted in TICKS rather than read from a system call. The peer
-   * ticks at 33 ms, so this advances at real speed and TooltipManager stays a
-   * pure function of the time it is handed -- which is what makes every one of
-   * its rules an exact test instead of a sleep.
+   * The clock is counted in TICKS on a desktop rather than read from a system
+   * call. The peer ticks at 33 ms there, so this advances at real speed and
+   * TooltipManager stays a pure function of the time it is handed -- which is
+   * what makes every one of its rules an exact test instead of a sleep. A
+   * phone's peer ticks with its screen: see nextFrame().
    *
    * The counting now happens in onTick and the time arrives as an argument,
    * because the tooltip stopped being the only thing in a frame that needs to
@@ -892,6 +1081,7 @@ private:
 
     int originX = 0, originY = 0;
     desktopOriginOfWindow(&originX, &originY);
+    detail::refreshDisplays(window_.handle());
     // The pointer and the box are logical; the origin and the screen are
     // device pixels (Windows). Added unconverted, a tooltip at 200% landed at
     // half the pointer's distance from the editor's corner.
@@ -970,9 +1160,13 @@ private:
     // The watch goes with the callback, when the menu closes.
     std::shared_ptr<detail::DeletionWatch> alive(new detail::DeletionWatch(target));
     const float s = editorScale();
+    // What the menu shows goes with it too: a box filled again meanwhile, as a
+    // list of devices is when one is unplugged, has something else at that row.
     popup_.show(std::move(menu), contentFont(), screenX, screenY,
-                box.bounds().h * s, screenW, screenH, [target, alive](int id) {
-                  if (id > 0 && !alive->deleted) target->setSelectedIndex(id - 1);
+                box.bounds().h * s, screenW, screenH, [target, alive, shown = items](int id) {
+                  if (id <= 0 || alive->deleted) return;
+                  const int row = detail::rowNow(shown, id - 1, target->items());
+                  if (row >= 0) target->setSelectedIndex(row);
                 }, s);
   }
 
@@ -1027,21 +1221,49 @@ private:
   std::unique_ptr<AudioProcessorEditor> custom_;
   ContentFactory contentFactory_;
   std::unique_ptr<Component> root_;
+  /** The border, told what the plugin declared. */
+  void applyResizeLimits() {
+    border_->constrainer = constrainerFor(limits_, naturalWidth_, naturalHeight_);
+    // Left and top off: a plugin editor cannot move its own frame, so those
+    // two edges could only grow the window the wrong way. See resizer.h. And an
+    // edge along a fixed axis is off with them: there must be none that shows a
+    // resize cursor and then does nothing.
+    border_->setDraggableEdges(false, false, limits_.resizableHorizontally,
+                               limits_.resizableVertically);
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+    // Nothing there is resized by an edge that cannot be seen, and a finger
+    // shows no cursor to find it by: it took hold of this one in place of the
+    // scroll bar under it.
+    border_->setVisible(false);
+#else
+    border_->setVisible(limits_.resizableHorizontally || limits_.resizableVertically);
+#endif
+  }
+
   std::unique_ptr<PresetBar> presetBar_;
   std::unique_ptr<ResizableBorder> border_;
   EditorConstraints limits_;
   /** The size the editor opened at: where a fixed axis is pinned. */
   float naturalWidth_ = 0.0f, naturalHeight_ = 0.0f;
   std::unique_ptr<Viewport> viewport_;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  std::unique_ptr<ViewportDragScroller> scroller_;
+#endif
   /** An instrument's keyboard, docked along the bottom; null otherwise. */
   std::unique_ptr<detail::KeyboardDock> keyboardDock_;
   PopupWindow popup_;
   TooltipManager tooltips_;
   TooltipWindow tooltipWindow_;
   std::unique_ptr<Label> tooltipLabel_;
-  /** What the peers tick at. Named because two things now divide by it. */
+  /** What a desktop's peers tick at. */
   static constexpr double kTickSeconds = 0.033;
+#if defined(__ANDROID__) || defined(SONORE_IOS)
+  double lastFrame_ = 0.0;
+#else
   uint64_t tickCount_ = 0;
+#endif
+  double clock_ = 0.0;
+  std::shared_ptr<char> life_ = std::make_shared<char>();
   bool hasFont_ = false;
   CommandManager commands_;
   std::function<bool(const KeyPress&)> commandsRouterHook_;

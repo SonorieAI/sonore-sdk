@@ -47,8 +47,8 @@ namespace gfx {
  * header -- the reference's ConcertinaPanel. The file comment says why the
  * heights animate and why several may be open by default.
  *
- * Section contents are NOT owned and must outlive the panel. The panel has no
- * clock: whoever owns it calls setInputClock(now) and tick(now) on every
+ * Section contents are NOT owned; one that is destroyed first leaves its
+ * section empty. The panel has no clock: whoever owns it calls setInputClock(now) and tick(now) on every
  * frame. Without tick an animated section never finishes opening; without
  * setInputClock a click animates from time zero and jumps. preferredHeight()
  * changes during a transition, so a panel inside a Viewport wants its size
@@ -72,10 +72,16 @@ public:
     section.contentHeight = contentHeight > 0.0f ? contentHeight : 0.0f;
     section.open = open;
     section.currentHeight = open ? section.contentHeight : 0.0f;
+    if (open) section.openedAt = ++openCounter_;
     sections_.push_back(std::move(section));
     if (content) addChild(content);
+    const int index = (int) sections_.size() - 1;
+    std::vector<int> closed;
+    if (open) closed = enforceLimit(index, false, 0.0);
+    detail::DeletionWatch here(this); // see resized()
     resized();
-    return (int) sections_.size() - 1;
+    if (!here.deleted) tellClosed(closed);
+    return index;
   }
 
   /** How many sections have been added. */
@@ -84,6 +90,13 @@ public:
   /** Whether section `index` is open (or opening); false out of range. */
   bool isSectionOpen(int index) const {
     return index >= 0 && index < (int) sections_.size() && sections_[(size_t) index].open;
+  }
+
+  /** The section of content that is destroyed, or taken elsewhere, stays, with
+   *  nothing in it. */
+  void childRemoved(Component* child) override {
+    for (Section& section : sections_)
+      if (section.content == child) section.content = nullptr;
   }
 
   /** The height a section's content is CURRENTLY given -- mid-animation this is
@@ -103,40 +116,51 @@ public:
    */
   void setMaximumOpen(int count) {
     maximumOpen_ = count < 0 ? 0 : count;
-    enforceLimit(-1, 0.0);
+    const std::vector<int> closed = enforceLimit(-1, false, 0.0);
+    repaint();
+    detail::DeletionWatch here(this); // see resized()
+    resized();
+    if (!here.deleted) tellClosed(closed);
   }
 
   /**
    * Open or close section `index`; ignored out of range or when it is already
    * so. Animated over kOpenSeconds from `now` -- the clock tick() is given --
    * unless `animated` is false. Opening past setMaximumOpen closes the least
-   * recently opened. onSectionToggled is called either way.
+   * recently opened. onSectionToggled is called either way, once everything is
+   * where it goes: first for the one that was closed to make room.
    */
   void setSectionOpen(int index, bool open, bool animated = true, double now = 0.0) {
     if (index < 0 || index >= (int) sections_.size()) return;
     Section& section = sections_[(size_t) index];
     if (section.open == open) return;
     section.open = open;
+    std::vector<int> closed;
     if (open) {
       section.openedAt = ++openCounter_;
-      enforceLimit(index, now);
+      closed = enforceLimit(index, animated, now);
     }
     applyHeight(index, animated, now);
+    detail::DeletionWatch here(this); // see resized()
     resized();
-    if (onSectionToggled) onSectionToggled(index, open);
+    if (here.deleted || !tellClosed(closed)) return;
+    const auto told = onSectionToggled;
+    if (told) told(index, open);
   }
 
   /** A section opened or closed -- by a click, a key, setSectionOpen, or the
    *  open limit closing the least recently opened -- with its 0-based index and
-   *  its new state. */
+   *  its new state. It may change the panel or delete it. */
   std::function<void(int index, bool open)> onSectionToggled;
 
   /** Drive the transitions. Called from the editor's clock; returns whether
    *  anything moved, so a still panel costs no repaint. */
   bool tick(double now) {
+    detail::DeletionWatch here(this); // see resized()
     if (!animator_.tick(now)) return false;
-    resized();
+    if (here.deleted) return true;
     repaint();
+    resized();
     return true;
   }
 
@@ -160,17 +184,22 @@ public:
   void resized() override {
     float y = 0.0f;
     const float width = localBounds().w;
-    for (Section& section : sections_) {
+    detail::DeletionWatch here(this);
+    // By index: that same field's owner may add a section, which moves them all.
+    for (size_t i = 0; i < sections_.size(); ++i) {
       y += headerHeight_;
-      if (section.content) {
-        section.content->setBounds({0.0f, y, width, section.currentHeight});
+      if (Component* content = sections_[i].content) {
+        content->setBounds({0.0f, y, width, sections_[i].currentHeight});
         // Hidden when it has no height at all. A zero-height component still
         // takes hit tests and still appears in the accessible tree, and a
         // reader announcing the contents of a closed section is a reader
         // reading the whole plugin.
-        section.content->setVisible(section.currentHeight > 0.5f);
+        content->setVisible(sections_[i].currentHeight > 0.5f);
+        // A field in there commits what was typed as it loses the keyboard,
+        // and whoever hears of that may delete this panel.
+        if (here.deleted) return;
       }
-      y += section.currentHeight;
+      y += sections_[i].currentHeight;
     }
   }
 
@@ -192,16 +221,34 @@ public:
                            headerHeight_),
                    section.title, font(), Justify::Left, stateFor(false));
 
+      // Which one Return would open. The ring went round the whole panel, and the
+      // arrow keys moved something nobody could see.
+      if (hasKeyboardFocus() && (int) i == focusedSection_)
+        lf.drawFocusRing(g, header);
+
       y += headerHeight_ + section.currentHeight;
     }
-    paintFocusRing(g);
   }
 
   void mouseDown(const MouseEvent& e) override {
+    touchedSection_ = -1;
     if (!isEnabled()) return;
     const int index = headerAt(e.position.y);
     if (index < 0) return;
     focusedSection_ = index;
+    // A finger or a pen may be about to scroll what this is in: it has tapped
+    // the header if it is still on it when it lifts.
+    if (e.sourceType != MouseInputSourceType::Mouse) {
+      touchedSection_ = index;
+      return;
+    }
+    setSectionOpen(index, !sections_[(size_t) index].open, true, clockForInput_);
+  }
+
+  void mouseUp(const MouseEvent& e) override {
+    const int index = touchedSection_;
+    touchedSection_ = -1;
+    if (index < 0 || !isEnabled() || !localBounds().contains(e.position) || headerAt(e.position.y) != index) return;
     setSectionOpen(index, !sections_[(size_t) index].open, true, clockForInput_);
   }
 
@@ -215,8 +262,14 @@ public:
    */
   void setInputClock(double now) { clockForInput_ = now; }
 
+  void focusGained() override {
+    if (focusedSection_ < 0) focusedSection_ = 0; // somewhere for the arrows to start
+  }
+
   bool keyPressed(const KeyPress& key) override {
-    if (!isEnabled() || sections_.empty()) return false;
+    // Only its own. What a knob inside has no use for comes by here on the way up,
+    // and Space, which starts the DAW, closed the section it was in.
+    if (!isEnabled() || sections_.empty() || !hasKeyboardFocus()) return false;
     if (key.is(KeyPress::Down)) {
       focusedSection_ = focusedSection_ + 1 >= (int) sections_.size() ? 0 : focusedSection_ + 1;
       repaint();
@@ -289,16 +342,18 @@ private:
         [this, index](double value) {
           if (index >= (int) sections_.size()) return;
           sections_[(size_t) index].currentHeight = (float) value;
-          resized();
           repaint();
+          resized();
         },
         section.currentHeight, target, kOpenSeconds, now, Easing::Out);
   }
 
   /** Close the least recently opened until the limit is met. `keep` is the one
-   *  just opened, which must survive. */
-  void enforceLimit(int keep, double now) {
-    if (maximumOpen_ <= 0) return;
+   *  just opened, which must survive. Answers with those it closed, for
+   *  tellClosed() when the caller has finished with the panel. */
+  std::vector<int> enforceLimit(int keep, bool animated, double now) {
+    std::vector<int> closed;
+    if (maximumOpen_ <= 0) return closed;
     for (;;) {
       int openCount = 0, oldest = -1;
       long oldestAt = 0;
@@ -311,11 +366,22 @@ private:
           oldestAt = sections_[i].openedAt;
         }
       }
-      if (openCount <= maximumOpen_ || oldest < 0) return;
+      if (openCount <= maximumOpen_ || oldest < 0) return closed;
       sections_[(size_t) oldest].open = false;
-      applyHeight(oldest, true, now);
-      if (onSectionToggled) onSectionToggled(oldest, false);
+      applyHeight(oldest, animated, now);
+      closed.push_back(oldest);
     }
+  }
+
+  /** False when the panel was deleted on being told. */
+  bool tellClosed(const std::vector<int>& closed) {
+    detail::DeletionWatch here(this);
+    for (const int index : closed) {
+      const auto told = onSectionToggled;
+      if (told) told(index, false);
+      if (here.deleted) return false;
+    }
+    return true;
   }
 
   int headerAt(float y) const {
@@ -353,6 +419,8 @@ private:
   float headerHeight_ = 24.0f;
   int maximumOpen_ = 0;
   int focusedSection_ = -1;
+  /** The header a finger or a pen went down on, until it lifts; else -1. */
+  int touchedSection_ = -1;
   long openCounter_ = 0;
   double clockForInput_ = 0.0;
 };

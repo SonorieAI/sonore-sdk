@@ -112,7 +112,7 @@ public:
   /** Unlight every key, the one under the mouse included. The host's lights
    *  go out silently; a note the MOUSE is holding is ended with onNoteOff,
    *  because the owner sent its note-on and is waiting for the off. */
-  void allNotesOff() {
+  virtual void allNotesOff() {
     bool any = false;
     for (size_t i = 0; i < held_.size(); ++i) {
       if (held_[i]) any = true;
@@ -205,6 +205,7 @@ public:
 
   void mouseDown(const MouseEvent& e) override {
     if (!isEnabled()) return;
+    down_ = true;
     playFrom(e.position);
   }
 
@@ -215,18 +216,27 @@ public:
     // be played the way anybody actually plays one.
     const int note = noteAt(e.position);
     if (note == mouseNote_) return;
+    detail::DeletionWatch here(this);
     releaseMouseNote();
-    if (note >= 0) startNote(note, velocityAt(e.position, note));
+    // Unless being told of that took the keyboard away: the release that would
+    // end the next note has been already.
+    if (here.deleted) return;
+    if (note >= 0 && down_) startNote(note, velocityAt(e.position, note));
   }
 
-  void mouseUp(const MouseEvent&) override { releaseMouseNote(); }
+  void mouseUp(const MouseEvent&) override {
+    down_ = false;
+    releaseMouseNote();
+  }
 
   /** The pointer leaving with the button down ends the note. A keyboard that
    *  kept it sounding would leave a stuck note the user has no way to stop.
    *  And it takes the hover highlight with it, which stayed on the last key
    *  crossed on the way out. */
   void mouseExit(const MouseEvent&) override {
+    detail::DeletionWatch here(this);
     releaseMouseNote();
+    if (here.deleted) return;
     if (hoverNote_ >= 0) {
       hoverNote_ = -1;
       repaint();
@@ -277,14 +287,18 @@ private:
   void playFrom(Point p) {
     const int note = noteAt(p);
     if (note < 0) return;
+    detail::DeletionWatch here(this);
     releaseMouseNote();
-    startNote(note, velocityAt(p, note));
+    if (here.deleted) return;
+    if (down_) startNote(note, velocityAt(p, note));
   }
 
   void startNote(int note, float velocity) {
     mouseNote_ = note; // lit through isNoteHeld, not the host's flags
     repaint();
-    if (onNoteOn) onNoteOn(note, velocity);
+    // A copy: the callback may delete this keyboard, and itself with it.
+    const std::function<void(int, float)> told = onNoteOn;
+    if (told) told(note, velocity);
   }
 
   void releaseMouseNote() {
@@ -295,7 +309,8 @@ private:
     // controller. Only the mouse's own light goes out here; the host's flag
     // is setNoteHeld's alone, so a note the DSP is still sounding stays lit.
     repaint();
-    if (onNoteOff) onNoteOff(note);
+    const std::function<void(int)> told = onNoteOff; // see startNote
+    if (told) told(note);
   }
 
   /** Where each black key sits relative to the white key boundary, as a
@@ -319,6 +334,7 @@ private:
 
   int lowest_ = 48, highest_ = 84;
   int mouseNote_ = -1;
+  bool down_ = false;
   int hoverNote_ = -1;
   std::vector<bool> held_ = std::vector<bool>(128, false);
 };

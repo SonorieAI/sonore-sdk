@@ -31,7 +31,8 @@
 // LINEAR PHASE. On request the same curve is realised as a symmetric FIR
 // (the composite magnitude, inverse-Fourier-summed and Kaiser-windowed),
 // with the latency half the kernel and reported. Designed offline, because
-// a 2047-tap design is milliseconds of work: prepare() or a message thread.
+// a 2047-tap design is milliseconds of work, and it replaces the kernel
+// process() reads: from prepare(), or while process() cannot be running.
 //
 // Included by dsp.h.
 #pragma once
@@ -136,7 +137,8 @@ inline bool matchedCoefficients(Shape shape, double hz, double q, double gainDb,
   const double sDc = std::sqrt(N0), sNy = std::sqrt(N0 + N1 + N2);
   const double W = 0.5 * (sDc + sNy);
   const double disc = W * W - N2 / 4.0;
-  if (disc < 0.0) return false;
+  // Written so that a NaN fails: at a tiny Q and past 145 dB the cosh above is infinite.
+  if (!(disc >= 0.0)) return false;
   const double B0 = 0.5 * (W + std::sqrt(disc));
   const double B2 = W - B0;
   const double B1 = 0.5 * (sDc - sNy);
@@ -212,43 +214,114 @@ inline double biquadMag2(double b0, double b1, double b2, double a1, double a2, 
   return d > 0.0 ? n / d : 0.0;
 }
 
-/** How far each of two designs strays from the analogue prototype: the worst
- *  power ratio, either way up, at a few frequencies around w0 and below 0.9 of
- *  Nyquist. Ratios rather than dB, so no logarithm in a function that runs
- *  every 16 samples while a band moves. */
-inline void worstMisses(Shape shape, double w0, double q, double gain, const double m[5],
-                        const double c[5], double& missM, double& missC) {
+/** A section turned upside down: 1/H, whose curve is the same in dB with the
+ *  sign changed. False where the result would not be stable. */
+inline bool reciprocalCoefficients(const double c[5], double r[5]) {
+  if (!(std::fabs(c[0]) > 1e-300)) return false;
+  const double g = 1.0 / c[0];
+  r[0] = g; r[1] = c[3] * g; r[2] = c[4] * g; r[3] = c[1] * g; r[4] = c[2] * g;
+  return std::fabs(r[4]) < 1.0 && std::fabs(r[3]) < 1.0 + r[4];
+}
+
+/** How far each of `count` designs strays from the analogue prototype: the
+ *  worst power ratio, either way up, at a few frequencies around w0 and below
+ *  0.9 of Nyquist. Ratios rather than dB, so no logarithm in a function that
+ *  runs every 16 samples while a band moves.
+ *
+ *  A shelf is measured at its own corners too, and wherever a design's zeros or
+ *  poles turn its curve: a dip between two fixed points went unseen, and the
+ *  worse design was the one used. */
+inline void worstMisses(Shape shape, double w0, double q, double gain, const double designs[][5], int count,
+                        double misses[]) {
   static const double kRatios[] = {0.125, 0.25, 0.5, 0.71, 1.0, 1.41, 2.0, 4.0};
   const double pi = 3.14159265358979323846;
-  missM = missC = 1.0;
-  for (double r : kRatios) {
+  for (int i = 0; i < count; ++i) misses[i] = 1.0;
+  auto measure = [&](double r) {
     const double w = r * w0;
-    if (w >= 0.9 * pi) break;
+    if (!(w < 0.9 * pi)) return;
     const double s = std::sin(0.5 * w);
     const double t = prototypeMag2(shape, r, q, gain);
-    if (!(t > 1e-12)) continue;
-    const double hm = biquadMag2(m[0], m[1], m[2], m[3], m[4], s * s);
-    const double hc = biquadMag2(c[0], c[1], c[2], c[3], c[4], s * s);
-    const double em = hm > 1e-300 ? (hm > t ? hm / t : t / hm) : 1e300;
-    const double ec = hc > 1e-300 ? (hc > t ? hc / t : t / hc) : 1e300;
-    if (em > missM) missM = em;
-    if (ec > missC) missC = ec;
+    if (!(t > 1e-12)) return;
+    for (int i = 0; i < count; ++i) {
+      const double* c = designs[i];
+      const double h = biquadMag2(c[0], c[1], c[2], c[3], c[4], s * s);
+      const double miss = h > 1e-300 ? (h > t ? h / t : t / h) : 1e300;
+      if (miss > misses[i]) misses[i] = miss;
+    }
+  };
+  for (double r : kRatios) measure(r);
+  if (shape != Shape::LowShelf && shape != Shape::HighShelf) return;
+  const double corner = std::sqrt(std::sqrt(gain));
+  measure(corner);
+  measure(1.0 / corner);
+  // The turning point of 1 + p1 z^-1 + p2 z^-2, squared, in sin²(w/2).
+  auto turn = [&](double p0, double p1, double p2) {
+    const double phi = (p0 * p1 + p1 * p2 + 4.0 * p0 * p2) / (8.0 * p0 * p2);
+    if (phi > 0.0 && phi < 1.0) measure(2.0 * std::asin(std::sqrt(phi)) / w0);
+  };
+  for (int i = 0; i < count; ++i) {
+    turn(designs[i][0], designs[i][1], designs[i][2]);
+    turn(1.0, designs[i][3], designs[i][4]);
+  }
+}
+
+/** A shelf from the three designs there are for it: the matched one, the
+ *  matched one of the opposite gain turned upside down, and the cookbook's.
+ *  High up, each is off by decibels where another is close, and which is which
+ *  changes with the gain. The closest is used; those within half a dB of it
+ *  share in it, so a gain that moves the choice moves the curve and does not
+ *  jump it. A mix of stable sections is stable: their a1 and a2 fill a
+ *  triangle. */
+inline void shelfCoefficients(Shape shape, double hz, double q, double gainDb, double fs, double c[5]) {
+  const double w0 = 2.0 * 3.14159265358979323846 * hz / fs, gain = std::pow(10.0, gainDb / 20.0);
+  double designs[3][5], opposite[5], misses[3], weights[3];
+  int count = 0;
+  if (matchedCoefficients(shape, hz, q, gainDb, fs, designs[0])) {
+    count = 1;
+    worstMisses(shape, w0, q, gain, designs, 1, misses);
+    if (misses[0] < 1.023) { // within a tenth of a dB, as most are: no need to look further
+      for (int k = 0; k < 5; ++k) c[k] = designs[0][k];
+      return;
+    }
+  }
+  const int measured = count;
+  if (matchedCoefficients(shape, hz, q, -gainDb, fs, opposite) && reciprocalCoefficients(opposite, designs[count]))
+    ++count;
+  cookbookCoefficients(shape, hz, q, gainDb, fs, designs[count++]);
+  worstMisses(shape, w0, q, gain, designs + measured, count - measured, misses + measured);
+  double least = misses[0], sum = 0.0;
+  for (int i = 1; i < count; ++i)
+    if (misses[i] < least) least = misses[i];
+  for (int i = 0; i < count; ++i) {
+    const double w = 1.0 - (misses[i] / least - 1.0) / 0.12; // 1.12 in power: half a dB
+    weights[i] = w > 0.0 ? w : 0.0;
+    sum += weights[i];
+  }
+  for (int k = 0; k < 5; ++k) {
+    c[k] = 0.0;
+    for (int i = 0; i < count; ++i) c[k] += weights[i] / sum * designs[i][k];
   }
 }
 
 /**
  * One band into one biquad: the matched design where it has a solution AND
- * is the closer of the two, the cookbook otherwise, with the frequency and Q
- * held where both stay finite.
+ * is the closest there is, another otherwise, with the frequency and Q held
+ * where all stay finite.
  *
  * A solution is not the same as a good one. The three-point fit lands
  * exactly on DC, w0 and Nyquist and can wander between them: a 15 kHz +12 dB
  * high shelf at 44.1 kHz read -5.45 dB at 8 kHz where the analogue shelf is
  * +1.1 (the cookbook: +0.2), a Q 2 shelf strayed 3 dB at 5 kHz, and a -12 dB
- * Q 2 bell at 18 kHz missed by 16 dB. For the gain shapes both designs are
+ * Q 2 bell at 18 kHz missed by 16 dB. For the gain shapes the designs are
  * measured against the prototype and the closer one is used -- which is the
- * matched design across almost all of the band, as before. ParametricEq and DynamicEq share it, so the two cannot disagree
- * about what a band IS.
+ * matched design across almost all of the band, as before. ParametricEq and
+ * DynamicEq share it, so the two cannot disagree about what a band IS.
+ *
+ * A bell's cut is its boost turned upside down, as the prototype's is. Fitted
+ * on its own, a deep high cut had its zeros a little below w0, between the
+ * frequencies it was measured at: 14 kHz Q 3 -18 dB at 48 kHz played -31 dB at
+ * 13.2 kHz where the analogue bell is -15, and a gain moved by 0.1 dB past the
+ * point where the choice changed jumped 24 dB there.
  *
  * DynamicEq used to have its own copy without the fallback, installing a
  * UNITY filter whenever matched() said no -- and matched() says no to every
@@ -259,21 +332,35 @@ inline void worstMisses(Shape shape, double w0, double q, double gain, const dou
 inline void designCoefficients(Shape shape, float hz, float q, float gainDb, float sr, bool useMatched,
                                double c[5]) {
   const double f = (double) clampf(hz, 10.0f, sr * 0.45f);
-  const double qq = q < 0.05f ? 0.05 : (double) q;
-  double m[5];
-  if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, m)) {
-    if (shape == Shape::Bell || shape == Shape::LowShelf || shape == Shape::HighShelf) {
-      double k[5];
-      cookbookCoefficients(shape, f, qq, gainDb, sr, k);
-      double missM = 1.0, missC = 1.0;
+  // A Q that is not a number to the least, as clampf sends a NaN frequency,
+  // and a gain that is not one to 0 dB; a finite one held to +-200 dB. Past
+  // about 6000 dB the linear gain is no double, and a NaN or infinite gain or
+  // a NaN Q put NaN in every coefficient -- the band silent until set again.
+  // An infinite Q did so to a shelf at some gains, its prototype's peak having
+  // no height to measure a design by: held to 1e6, where that is finite.
+  const double qq = q >= 0.05f ? (q < 1e6f ? (double) q : 1e6) : 0.05;
+  if (!std::isfinite(gainDb)) gainDb = 0.0f;
+  gainDb = clampf(gainDb, -200.0f, 200.0f);
+  if (useMatched && (shape == Shape::LowShelf || shape == Shape::HighShelf)) {
+    shelfCoefficients(shape, f, qq, gainDb, sr, c);
+    return;
+  }
+  if (useMatched && shape == Shape::Bell && gainDb < 0.0f) {
+    double boost[5];
+    designCoefficients(shape, hz, q, -gainDb, sr, true, boost);
+    if (reciprocalCoefficients(boost, c)) return;
+  }
+  double d[2][5];
+  if (useMatched && matchedCoefficients(shape, f, qq, gainDb, sr, d[0])) {
+    int use = 0;
+    if (shape == Shape::Bell) {
+      cookbookCoefficients(shape, f, qq, gainDb, sr, d[1]);
+      double misses[2];
       worstMisses(shape, 2.0 * 3.14159265358979323846 * f / (double) sr, qq,
-                  std::pow(10.0, (double) gainDb / 20.0), m, k, missM, missC);
-      if (missC < missM) {
-        for (int i = 0; i < 5; ++i) c[i] = k[i];
-        return;
-      }
+                  std::pow(10.0, (double) gainDb / 20.0), d, 2, misses);
+      if (misses[1] < misses[0]) use = 1;
     }
-    for (int i = 0; i < 5; ++i) c[i] = m[i];
+    for (int i = 0; i < 5; ++i) c[i] = d[use][i];
     return;
   }
   cookbookCoefficients(shape, f, qq, gainDb, sr, c);
@@ -290,12 +377,13 @@ inline void designBand(IirSection& filter, Shape shape, float hz, float q, float
   filter.setCoefficients(c[0], c[1], c[2], c[3], c[4]);
 }
 
-/** ...and into a float Biquad, for a caller that holds one. */
+/** ...and into a Biquad, for a caller that holds one: in double, which is
+ *  how a Biquad keeps them. */
 inline void designBand(Biquad& filter, Shape shape, float hz, float q, float gainDb, float sr,
                        bool useMatched = true) {
   double c[5];
   designCoefficients(shape, hz, q, gainDb, sr, useMatched, c);
-  filter.setCoefficients((float) c[0], (float) c[1], (float) c[2], (float) c[3], (float) c[4]);
+  filter.setCoefficientsDouble(c[0], c[1], c[2], c[3], c[4]);
 }
 
 } // namespace eqdetail
@@ -321,8 +409,8 @@ public:
     Shape shape = Shape::Bell; ///< the response; changing it redesigns the band without a glide
     /** Centre (bell, notch, bandpass) or corner (shelves, passes) frequency in
      *  Hz, held to 10 Hz .. 0.45 of the rate when the band is designed. */
-    float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, 0.05 at the least; 0.7071 is a Butterworth pass
-    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb()
+    float hz = 1000.0f, gainDb = 0.0f, q = 0.7071f; ///< Q, held to 0.05 .. 1e6; 0.7071 is a Butterworth pass
+    bool enabled = false; ///< off by default; a disabled band is skipped by process() and magnitudeDb(), and fades in and out over 10 ms
     /** \var gainDb
      *  Gain in dB, for the bell and the shelves; the other shapes ignore it. */
   };
@@ -336,7 +424,7 @@ public:
    *  every band at the wrong frequency: a 1 kHz bell designed at 48 kHz sat
    *  at 2 kHz at 96. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (int i = 0; i < Bands; ++i) {
       filter_[i].setSampleRate(sr_);
       // The smoothers step once per coefficient update, not once per sample,
@@ -345,14 +433,18 @@ public:
       hzSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       gainSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
       qSmooth_[i].setup(sr_ / (float) kUpdateEvery, kSmoothMs);
+      in_[i].setSampleRate(sr_);
+      in_[i].snap();
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
     }
     counter_ = 0;
     if (linearTaps_ > 0) setLinearPhase(linearTaps_);
   }
-  /** Set a band. The change is smoothed in; with `snapNow` it lands at once
-   *  and the coefficients are designed here, so magnitudeDb() is current. */
+  /** Set a band. The change is smoothed in. Before audio runs, or on a band
+   *  that is off, the settings land at once; a band switched on or off while it
+   *  runs fades over 10 ms. With `snapNow` all of it lands at once. A band that
+   *  lands is designed here, so magnitudeDb() is current. */
   void setBand(int i, const Band& band, bool snapNow = false) {
     if (i < 0 || i >= Bands) return;
     // The same band again is not a movement. A plugin sets every band from
@@ -362,10 +454,21 @@ public:
     if (!snapNow && band.shape == band_[i].shape && band.hz == band_[i].hz &&
         band.gainDb == band_[i].gainDb && band.q == band_[i].q && band.enabled == band_[i].enabled)
       return;
+    // One that was off was not run: what it was playing when it went off is not
+    // what it plays when it comes back. One still fading out is running yet.
+    if (band.enabled && in_[i].now == 0.0f) filter_[i].reset();
+    // Nor does it glide there from where it last stood, and neither does one set
+    // before the first sample: a 40 Hz highpass came down from the default
+    // 1 kHz, and took the first 50 ms of the bass with it.
+    const bool land = snapNow || !in_[i].running || in_[i].now == 0.0f;
     band_[i] = band;
-    if (snapNow) {
+    in_[i].set(band.enabled ? 1.0f : 0.0f);
+    // 1e38 dB is infinity as a gain, and the band played it for ever.
+    band_[i].gainDb = std::isfinite(band.gainDb) ? clampf(band.gainDb, -200.0f, 200.0f) : 0.0f;
+    if (snapNow) in_[i].snap();
+    if (land) {
       snap(i);
-      design(i, band.hz, band.gainDb, band.q);
+      design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
       moving_[i] = false;
       return;
     }
@@ -377,12 +480,30 @@ public:
   /** Vicanek's matched design (default) or the cookbook's bilinear one. */
   void setMatched(bool on) {
     matched_ = on;
-    for (int i = 0; i < Bands; ++i) moving_[i] = true;
+    for (int i = 0; i < Bands; ++i) {
+      moving_[i] = in_[i].running;
+      // Before audio runs, now: the first samples played the other design.
+      if (!moving_[i]) {
+        snap(i);
+        design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
+      }
+    }
   }
-  /** Clears every band's filter state and the linear-phase FIR's history.
-   *  The settings, and where each glide has got to, are kept. */
+  /** Clears every band's filter state and the linear-phase FIR's history,
+   *  and lands the glides on their settings, as every other effect's reset
+   *  does. Left gliding, a band set just before the reset swept in at the
+   *  start of one render and not of the next, and two bounces did not null. */
   void reset() {
-    for (int i = 0; i < Bands; ++i) filter_[i].reset();
+    for (int i = 0; i < Bands; ++i) {
+      if (moving_[i]) {
+        snap(i);
+        design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
+        moving_[i] = false;
+      }
+      in_[i].snap();
+      filter_[i].reset();
+    }
+    counter_ = 0;
     fir_.reset();
   }
 
@@ -390,7 +511,7 @@ public:
    *  linear-phase FIR when that is on; bands still gliding are redesigned
    *  every 16 samples. No allocation. The FIR plays the curve as it was when
    *  setLinearPhase() ran: band changes since move magnitudeDb() but are not
-   *  heard until it is called again. */
+   *  heard until it is called again, with process() stopped. */
   inline float process(float x) {
     if (++counter_ >= kUpdateEvery) {
       counter_ = 0;
@@ -398,8 +519,13 @@ public:
         if (moving_[i]) update(i);
     }
     if (linearTaps_ > 0) return fir_.process(x);
-    for (int i = 0; i < Bands; ++i)
-      if (band_[i].enabled) x = filter_[i].process(x);
+    for (int i = 0; i < Bands; ++i) {
+      // In or out, or on the way: switched in one sample, a 12 dB band was a
+      // click 16 dB under full scale.
+      const float in = in_[i].next();
+      if (in == 1.0f) x = filter_[i].process(x);
+      else if (in != 0.0f) x += in * (filter_[i].process(x) - x);
+    }
     return x;
   }
 
@@ -412,13 +538,24 @@ public:
   }
 
   /** Realise the current curve as a linear-phase FIR of `taps` (odd, up to
-   *  4095; 0 returns to the minimum-phase biquads). OFFLINE: allocates and
-   *  costs milliseconds; call from prepare() or a message thread, never from
-   *  process(). The latency is latencySamples(). */
+   *  4095; 0 returns to the minimum-phase biquads, which start from silence).
+   *
+   *  Call it from prepare(), or at any time process() cannot be running: it
+   *  allocates, costs milliseconds and replaces the kernel process() reads.
+   *  There is no hand-over, so a call from the message thread while audio runs
+   *  has process() read freed memory; 0 is no exception. It changes
+   *  latencySamples() as well, which the host has to be told in any case. */
   void setLinearPhase(int taps) {
+    const bool wasLinear = linearTaps_ > 0;
     linearTaps_ = taps <= 0 ? 0 : (taps | 1);
     if (linearTaps_ > 4095) linearTaps_ = 4095;
-    if (linearTaps_ == 0) return;
+    if (linearTaps_ == 0) {
+      // The bands stood still while the kernel played: what they held when it
+      // took over is not what they play now, and came out as a burst.
+      if (wasLinear)
+        for (int i = 0; i < Bands; ++i) filter_[i].reset();
+      return;
+    }
     for (int i = 0; i < Bands; ++i) {
       snap(i);
       design(i, band_[i].hz, band_[i].gainDb, band_[i].q);
@@ -458,8 +595,11 @@ public:
     const double wRef = ((double) reference + 0.5) * dw;
     double realised = 0.0;
     for (int k = 0; k < n; ++k) realised += (double) h[k] * std::cos(wRef * (double) (k - centre));
-    if (std::fabs(realised) > 1e-12)
-      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * target[reference] / realised);
+    // And only where a trim is all it is: a deep shelf narrower than the taps
+    // can draw is off by decibels there, and took everything above it along.
+    const double by = std::fabs(realised) > 1e-12 ? target[reference] / realised : 1.0;
+    if (by > 0.95 && by < 1.05)
+      for (int k = 0; k < n; ++k) h[k] = (float) ((double) h[k] * by);
     fir_.setCoefficients(h, (size_t) n);
   }
   /** Samples of latency to report: half the linear-phase kernel, or 0 while
@@ -476,11 +616,15 @@ private:
     qSmooth_[i].snap(band_[i].q);
   }
   void update(int i) {
+    const float gainWas = gainSmooth_[i].value(), qWas = qSmooth_[i].value();
     const float hz = hzSmooth_[i].next(band_[i].hz);
     const float gainDb = gainSmooth_[i].next(band_[i].gainDb);
     const float q = qSmooth_[i].next(band_[i].q);
-    const bool settled = std::fabs(hz - band_[i].hz) < 1e-3f * band_[i].hz && std::fabs(gainDb - band_[i].gainDb) < 1e-3f &&
-                         std::fabs(q - band_[i].q) < 1e-4f;
+    // Close, or as close as a float shows: at a high rate the last of a glide to
+    // Q 10 moves by less than its last place, further off than this.
+    const bool settled = std::fabs(hz - band_[i].hz) < 1e-3f * band_[i].hz &&
+                         (std::fabs(gainDb - band_[i].gainDb) < 1e-3f || gainDb == gainWas) &&
+                         (std::fabs(q - band_[i].q) < 1e-4f || q == qWas);
     // Once settled, the target is designed and the glide's last step is not:
     // it was designed first and thrown away, two designs where one lands.
     // The smoothers land with it. Left where "settled" caught them -- up to
@@ -503,6 +647,7 @@ private:
   Band band_[Bands];
   LogSmooth hzSmooth_[Bands];
   Smooth gainSmooth_[Bands], qSmooth_[Bands];
+  Glide in_[Bands]; // each band's share of the sound: 0 off, 1 on
   bool moving_[Bands] = {};
   FirFilter fir_;
   float kernel_[4095]{};

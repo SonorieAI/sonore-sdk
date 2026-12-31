@@ -21,6 +21,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -360,10 +361,17 @@ inline std::vector<uint8_t> encode(const Message& message) {
 /** Decode one message. Returns false on anything malformed rather than
  *  guessing: a datagram from the network is untrusted input. */
 inline bool decodeMessage(const uint8_t* data, size_t size, Message* out) {
-  if (!data || !out || size < 8) return false;
+  if (!data || !out || size < 4) return false;
   size_t pos = 0;
   if (!detail::readString(data, size, pos, &out->address)) return false;
   if (out->address.empty() || out->address[0] != '/') return false;
+  // Nothing after the address: a message with no arguments, from one of the
+  // older senders that leave the type tags out. The specification asks a
+  // receiver to be ready for them.
+  if (pos == size) {
+    out->arguments.clear();
+    return true;
+  }
 
   std::string tags;
   if (!detail::readString(data, size, pos, &tags)) return false;
@@ -371,6 +379,10 @@ inline bool decodeMessage(const uint8_t* data, size_t size, Message* out) {
 
   out->arguments.clear();
   for (size_t i = 1; i < tags.size(); ++i) {
+    // An array's brackets carry no data: what is between them is read as
+    // arguments in order. A message with one, which liblo and Max send, was
+    // refused whole.
+    if (tags[i] == '[' || tags[i] == ']') continue;
     Argument a;
     switch (tags[i]) {
       case 'i': {
@@ -465,8 +477,8 @@ const int kMaxBundleDepth = 32;
  *  above it: 1600 levels around 2700 messages, one datagram, took 190 ms --
  *  twelve seconds of the UI thread for the 64 datagrams a poll reads. */
 inline bool decodePacketAt(const uint8_t* data, size_t size, std::vector<Message>* out, int depth) {
-  if (size < 8) return false;
-  if (std::memcmp(data, "#bundle", 7) == 0) {
+  if (size < 4) return false;
+  if (size >= 8 && std::memcmp(data, "#bundle", 7) == 0) {
     if (depth >= kMaxBundleDepth) return false;
     size_t pos = 16; // "#bundle\0" plus the 8-byte time tag
     while (pos + 4 <= size) {
@@ -776,25 +788,55 @@ public:
   /** Called with each message that reaches its address. */
   using Handler = std::function<void(const Message&)>;
 
+  /** No listeners. */
+  Dispatcher() = default;
+  /** The same handlers at the same addresses, added to and removed from
+   *  separately from then on. */
+  Dispatcher(const Dispatcher& other) { copyFrom(other); }
+  /** As the copy constructor, in place of the handlers this had. */
+  Dispatcher& operator=(const Dispatcher& other) {
+    if (this != &other) {
+      clear();
+      copyFrom(other);
+    }
+    return *this;
+  }
+  /** Drops every handler; safe from inside one. */
+  ~Dispatcher() { clear(); }
+
   /** Listen at `address`, a plain address (patterns are what senders
    *  write). False, and nothing added, if it is not a valid one. */
   bool addListener(const std::string& address, Handler handler) {
     if (!handler || !isValidAddress(address)) return false;
-    listeners_[address].push_back(std::move(handler));
+    auto listener = std::make_shared<Listener>();
+    listener->handler = std::move(handler);
+    listeners_[address].push_back(std::move(listener));
     return true;
   }
 
   /** Drop every handler at `address`; nothing happens for one with none. */
-  void removeListeners(const std::string& address) { listeners_.erase(address); }
+  void removeListeners(const std::string& address) {
+    const auto it = listeners_.find(address);
+    if (it == listeners_.end()) return;
+    for (const auto& listener : it->second) listener->removed = true;
+    listeners_.erase(it);
+  }
   /** Drop every handler. */
-  void clear() { listeners_.clear(); }
+  void clear() {
+    for (const auto& entry : listeners_)
+      for (const auto& listener : entry.second) listener->removed = true;
+    listeners_.clear();
+  }
   /** How many addresses have a handler. */
   size_t numAddresses() const { return listeners_.size(); }
 
   /** Deliver one message. Returns how many handlers ran. A handler may add
-   *  or remove listeners: the ones to call are chosen before any is called. */
+   *  or remove listeners, and may destroy the dispatcher: one it adds waits
+   *  for the next message, and one it removes is not called. (It was: a
+   *  handler that closed a panel had that panel's other handlers called
+   *  after it, on the panel that was gone.) */
   int dispatch(const Message& message) const {
-    std::vector<Handler> chosen;
+    std::vector<std::shared_ptr<Listener>> chosen;
     const OSCAddressPattern pattern(message.address);
     if (!pattern.isValid()) return 0;
     if (!pattern.containsWildcards()) {
@@ -806,20 +848,43 @@ public:
         if (pattern.matches(entry.first))
           chosen.insert(chosen.end(), entry.second.begin(), entry.second.end());
     }
-    for (const Handler& h : chosen) h(message);
-    return (int) chosen.size();
+    int calls = 0;
+    for (const auto& listener : chosen) {
+      if (listener->removed) continue;
+      ++calls;
+      listener->handler(message);
+    }
+    return calls;
   }
 
   /** Each message in turn, as poll() returns them. Returns how many
-   *  handlers ran in all. */
+   *  handlers ran in all. The rest are dropped once a handler has destroyed
+   *  the dispatcher. */
   int dispatch(const std::vector<Message>& messages) const {
+    const std::weak_ptr<char> alive = lifetime_;
     int calls = 0;
-    for (const Message& m : messages) calls += dispatch(m);
+    for (const Message& m : messages) {
+      calls += dispatch(m);
+      if (alive.expired()) break;
+    }
     return calls;
   }
 
 private:
-  std::map<std::string, std::vector<Handler>> listeners_;
+  /** One handler, kept by a dispatch() in progress past its removal. */
+  struct Listener {
+    Handler handler;
+    bool removed = false;
+  };
+
+  void copyFrom(const Dispatcher& other) {
+    for (const auto& entry : other.listeners_)
+      for (const auto& listener : entry.second) addListener(entry.first, listener->handler);
+  }
+
+  std::map<std::string, std::vector<std::shared_ptr<Listener>>> listeners_;
+  /** Gone with this object: how a batch knows a handler destroyed it. */
+  std::shared_ptr<char> lifetime_ = std::make_shared<char>('\0');
 };
 
 // ── UDP transport ────────────────────────────────────────────────────────────

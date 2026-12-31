@@ -236,6 +236,9 @@ public:
   /** Parses, or returns null with `errorOut` set. */
   static JsonValue parse(const std::string& text, std::string* errorOut = nullptr) {
     Parser parser(text);
+    // Past a byte order mark: Notepad and PowerShell write one in front of a
+    // file a user saves with them, and the whole of it was refused.
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) parser.at = 3;
     JsonValue value = parser.parseValue(0);
     if (!parser.error.empty()) {
       if (errorOut) *errorOut = parser.error;

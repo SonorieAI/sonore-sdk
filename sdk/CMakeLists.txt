@@ -16,6 +16,21 @@ cmake_minimum_required(VERSION 3.21)
 # only framework behind a shipping product since 2026-08-25, validated by the
 # industry tools on every format it claims; a 0.x would be false modesty on a
 # library that people are already selling plugins built with.
+#
+# Built by itself, the example plugins load on other computers than this one:
+# the C++ runtime inside them on Windows, and macOS 11 or later on a Mac (for
+# this Mac's processor: CI has one of each to build on). The project
+# sonore_new_plugin.cmake writes does the same. A project that adds this folder
+# keeps its own settings.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+  if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" AND NOT CMAKE_SYSTEM_NAME AND NOT CMAKE_TOOLCHAIN_FILE
+     AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "The oldest macOS the plugins load on")
+  endif()
+endif()
 project(SonoreSDK VERSION 1.0.0 LANGUAGES CXX)
 # Threads::Threads rather than a literal -lpthread: on Android the threads
 # are in libc, and there is no libpthread to find.
@@ -23,6 +38,15 @@ find_package(Threads REQUIRED)
 
 # ── The SDK itself: header-only, so an INTERFACE target ──────────────────────
 set(SONORE_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "Sonore SDK root")
+# Where the headers are installed (see "Installing" below), which whoever
+# packages the SDK may choose: the target said "include" whatever they did.
+# Only the SDK's own build installs; a project that adds this folder does not
+# get those cache entries.
+set(_sonore_installed_headers include)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  include(GNUInstallDirs)
+  set(_sonore_installed_headers "${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
 add_library(sonore_sdk INTERFACE)
 # BUILD_INTERFACE / INSTALL_INTERFACE: a source-tree path baked into an
 # exported target is a configure error at install(EXPORT), and rightly: a
@@ -31,8 +55,17 @@ add_library(sonore_sdk INTERFACE)
 target_include_directories(sonore_sdk INTERFACE
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include>"
-  "$<INSTALL_INTERFACE:include>")
+  "$<INSTALL_INTERFACE:${_sonore_installed_headers}>")
 target_compile_features(sonore_sdk INTERFACE cxx_std_17)
+
+# The headers start threads (host.h, thread_pool.h, net.h), and before glibc
+# 2.34 those are in a library of their own: on Debian 11 or RHEL 8 a program
+# that hosts plugins did not link. Empty where the C library has them. By name
+# rather than Threads::Threads, which only this folder and those below it can
+# see; and SonoreSDKConfig.cmake asks again on the consumer's system.
+if(UNIX AND NOT APPLE AND CMAKE_THREAD_LIBS_INIT)
+  target_link_libraries(sonore_sdk INTERFACE "$<BUILD_INTERFACE:${CMAKE_THREAD_LIBS_INIT}>")
+endif()
 
 # MSVC mangles UTF-8 literals without /utf-8, and sellers build with stock MSVC.
 #
@@ -131,12 +164,19 @@ elseif(SONORE_GUI AND UNIX)
 elseif(SONORE_GUI)
   message(STATUS "Sonore GUI: no webview backend for this platform yet: "
                  "plugins build headless (hosts show generic controls)")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # system_font.h asks fontconfig at run time, with or without a webview.
+  target_link_libraries(sonore_sdk INTERFACE ${CMAKE_DL_LIBS})
 endif()
 if(ANDROID)
   # AAudio for the standalone's audio, the NDK's native window, input and
   # activity for its window, and the log for what a phone has instead of a
   # terminal. System libraries every device has from Android 9 on.
   target_link_libraries(sonore_sdk INTERFACE aaudio android log)
+  # Segments that a phone with 16 KB pages can map. NDK r28 and later link them
+  # so by themselves; r27 and older align them to 4 KB, which such a phone runs
+  # with a warning at best and Google Play no longer takes.
+  target_link_options(sonore_sdk INTERFACE "LINKER:-z,max-page-size=16384" "LINKER:-z,common-page-size=16384")
 endif()
 if(APPLE)
   # The audio and MIDI headers call CoreAudio, AudioToolbox and CoreMIDI
@@ -181,12 +221,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_plugin(SonoreSaturator SOURCES examples/saturator/plugin.cpp
     CLAP SonoreSaturator VST3 SonoreSaturatorVST3 AU SonoreSaturatorAU LV2 SonoreSaturatorLV2
     AAX SonoreSaturatorAAX AUV3 SonoreSaturatorAUv3
-    AU_SUBTYPE "Sat1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Sat3"
+    AU_NAME "Sonore Saturator" AU_SUBTYPE "Sat1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Sat3"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Sat1")
   sonore_add_plugin(SonoreSynth SOURCES examples/synth/plugin.cpp
     CLAP SonoreSynth VST3 SonoreSynthVST3 AU SonoreSynthAU LV2 SonoreSynthLV2
     AAX SonoreSynthAAX AUV3 SonoreSynthAUv3
-    AU_SUBTYPE "Syn1" AU_TYPE "aumu" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Syn3"
+    AU_NAME "Sonore Synth" AU_SUBTYPE "Syn1" AU_TYPE "aumu" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie" AUV3_SUBTYPE "Syn3"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Syn1")
   sonore_add_clap(SonoreDucker SOURCES examples/ducker/plugin.cpp)
   sonore_add_clap(SonoreTrim SOURCES examples/trim/plugin.cpp)
@@ -219,7 +259,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_plugin(SonoreShowcase SOURCES examples/showcase/plugin.cpp
     CLAP SonoreShowcase VST3 SonoreShowcaseVST3 AU SonoreShowcaseAU LV2 SonoreShowcaseLV2
     AAX SonoreShowcaseAAX
-    AU_SUBTYPE "Shw1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie"
+    AU_NAME "Sonore Showcase" AU_SUBTYPE "Shw1" AU_MANUFACTURER "Sonr" AU_VENDOR "Sonorie"
     AAX_MANUFACTURER "Sonr" AAX_PRODUCT "Shw1")
   # The AAX paths the three above do not reach: the key input, MIDI out, and
   # aux output stems. Only with the SDK, so a build without it says "skipped"
@@ -245,6 +285,23 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
 
   enable_testing()
+
+  # The AAX wrapper's data model, against Avid's own library.
+  if(TARGET sonore_aax_library)
+    add_executable(aax_test tests/aax_test.cpp)
+    target_link_libraries(aax_test PRIVATE sonore_sdk sonore_aax_library)
+    add_test(NAME aax COMMAND aax_test)
+    add_executable(aax_layout_test tests/aax_layout_test.cpp)
+    target_link_libraries(aax_layout_test PRIVATE sonore_sdk sonore_aax_library)
+    add_test(NAME aax_layout COMMAND aax_layout_test)
+    # Its editors, in a window: the native one, and the page.
+    foreach(_kind native page)
+      add_executable(aax_window_${_kind}_test tests/aax_window_test.cpp)
+      target_link_libraries(aax_window_${_kind}_test PRIVATE sonore_sdk sonore_aax_library)
+      add_test(NAME aax_window_${_kind} COMMAND aax_window_${_kind}_test)
+    endforeach()
+    target_compile_definitions(aax_window_page_test PRIVATE SONORE_TEST_PAGE=1)
+  endif()
 
   # The guides' code (sdk/docs/guides), built -- and run where a block says
   # so -- with the tests, so a guide whose code stopped compiling fails here.
@@ -299,7 +356,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    "-DPLUGIN=${CMAKE_CURRENT_SOURCE_DIR}/examples/trim/plugin.cpp"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_consume.cmake")
-  set_tests_properties(install_consume PROPERTIES TIMEOUT 900)
+  set_tests_properties(install_consume PROPERTIES TIMEOUT 1800)
   # cmake/sonore_new_plugin.cmake, run as a new user runs it, and its project
   # built and tested.
   add_test(NAME new_plugin
@@ -309,6 +366,30 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
                    "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/new_plugin.cmake")
   set_tests_properties(new_plugin PROPERTIES TIMEOUT 900)
+  # sonore_add_ui() on a folder with every kind of name in it.
+  add_test(NAME embed_ui
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/embed_ui" "-DCONFIG=$<CONFIG>"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/embed_ui.cmake")
+  set_tests_properties(embed_ui PROPERTIES TIMEOUT 300)
+  # What the helpers make for Android and for a Mac, read back from here.
+  add_test(NAME helper_targets
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/helper_targets"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper_targets.cmake")
+  set_tests_properties(helper_targets PROPERTIES TIMEOUT 300)
+  # Two forms of process() of which only one would be called do not build.
+  add_test(NAME process_forms
+           COMMAND "${CMAKE_COMMAND}" "-DSDK=${CMAKE_CURRENT_SOURCE_DIR}"
+                   "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/process_forms"
+                   "-DGEN=${CMAKE_GENERATOR}" "-DPLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+                   "-DTOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+                   -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/process_forms.cmake")
+  set_tests_properties(process_forms PROPERTIES TIMEOUT 600)
   # The widgets with RTTI off, which a dynamic_cast once made throw.
   add_executable(no_rtti_test tests/no_rtti_test.cpp)
   target_link_libraries(no_rtti_test PRIVATE sonore_sdk)
@@ -318,11 +399,41 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # start threads and processes, or talk to the OS, so they stay out of
   # sdk_tests. Each prints its checks and fails on any.
   find_package(Threads REQUIRED)
-  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl mac_input javascript app_infra app_windows mac_host)
+  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl metal mac_input javascript app_infra app_windows mac_host standalone_shell)
     add_executable(${_area}_test tests/${_area}_test.cpp)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
   endforeach()
+  # A header must not warn in a user's build: what gcc said of these at -Wall
+  # -Wextra. The first is new in gcc 12, and says it only when it optimises.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+    target_compile_options(gui_infra_test PRIVATE -Werror=dangling-pointer)
+    target_compile_options(app_infra_test PRIVATE -Werror=ignored-qualifiers)
+    target_compile_options(core_data_test PRIVATE -Werror=comment)
+  endif()
+  if(WIN32)
+    # A library that needs another in its folder, for DynamicLibrary: a folder of
+    # their own, or the test's would be searched and the second always found.
+    foreach(_library SonoreLibraryBeside SonoreLibraryFixture)
+      add_library(${_library} SHARED tests/library_fixture.cpp)
+      set_target_properties(${_library} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/fixtures/library>")
+    endforeach()
+    target_compile_definitions(SonoreLibraryBeside PRIVATE SONORE_FIXTURE_BESIDE=1)
+    target_link_libraries(SonoreLibraryFixture PRIVATE SonoreLibraryBeside)
+    target_compile_definitions(system_test PRIVATE
+      SONORE_TEST_LIBRARY="$<TARGET_FILE:SonoreLibraryFixture>")
+    add_dependencies(system_test SonoreLibraryFixture)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # A libcurl by its own name (libcurl.so.4), in a folder nothing looks in.
+    add_library(SonoreCurlFixture SHARED tests/curl_fixture.cpp)
+    set_target_properties(SonoreCurlFixture PROPERTIES OUTPUT_NAME curl VERSION 4 SOVERSION 4
+      LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/fixtures/curl>")
+    target_compile_definitions(system_test PRIVATE
+      SONORE_TEST_CURL="$<TARGET_FILE:SonoreCurlFixture>")
+    add_dependencies(system_test SonoreCurlFixture)
+    target_link_libraries(system_test PRIVATE ${CMAKE_DL_LIBS})
+  endif()
   # dsp_options decodes the audio fixtures from memory against the files.
   target_compile_definitions(dsp_options_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   # images reads its fixtures from tests/data; code_editor shares sdk_tests'
@@ -331,13 +442,43 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(images_test PRIVATE sonore_sdk Threads::Threads)
   target_compile_definitions(images_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   add_test(NAME images COMMAND images_test)
+
+  # Every file reader, with each of its allocations failing in turn.
+  add_executable(low_memory_test tests/low_memory_test.cpp)
+  target_link_libraries(low_memory_test PRIVATE sonore_sdk)
+  target_compile_definitions(low_memory_test PRIVATE SONORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+  add_test(NAME low_memory COMMAND low_memory_test)
   add_executable(code_editor_test tests/code_editor_test.cpp)
   target_link_libraries(code_editor_test PRIVATE sonore_sdk Threads::Threads)
   target_include_directories(code_editor_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
   add_test(NAME code_editor COMMAND code_editor_test)
   set_tests_properties(opengl PROPERTIES TIMEOUT 300)
   if(UNIX AND NOT APPLE)
+    # Mesa's software renderer: the same picture on every machine, and a test
+    # run leaves whatever GPU there is alone.
+    set_tests_properties(opengl PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1")
+  endif()
+  if(UNIX AND NOT APPLE)
     target_link_libraries(opengl_test PRIVATE dl)
+    find_package(X11)
+    if(X11_FOUND) # without it the GL half is skipped
+      target_link_libraries(opengl_test PRIVATE ${X11_X11_LIB})
+      target_include_directories(opengl_test PRIVATE ${X11_X11_INCLUDE_PATH})
+      target_compile_definitions(opengl_test PRIVATE TEST_LINKS_X11=1)
+      # Two plugins' worth of it, each with statics of its own and unloadable.
+      foreach(_module A B)
+        add_library(SonoreGlModule${_module} MODULE tests/gl_module_fixture.cpp)
+        target_link_libraries(SonoreGlModule${_module} PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+        target_include_directories(SonoreGlModule${_module} PRIVATE ${X11_X11_INCLUDE_PATH})
+        set_target_properties(SonoreGlModule${_module} PROPERTIES PREFIX ""
+          CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+          LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+        _sonore_plugin_exports(SonoreGlModule${_module} gl_module_open gl_module_close)
+        target_compile_definitions(opengl_test PRIVATE
+          SONORE_TEST_GL_MODULE_${_module}="$<TARGET_FILE:SonoreGlModule${_module}>")
+        add_dependencies(opengl_test SonoreGlModule${_module})
+      endforeach()
+    endif()
   endif()
   # Box2DRenderer against a Box2D the user points at: nothing is vendored.
   set(SONORE_BOX2D_DIR "" CACHE PATH "A Box2D source tree (3.1+ or 2.4) for box2d_renderer_test")
@@ -365,12 +506,27 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(mac_host_test PRIVATE "-framework AppKit" objc)
     # Run on a Mac, in a GUI session: what the AU host, the workgroups, the
     # accessibility bridge and the input methods find there. Never run here.
+    # MIDI in and out through the Mac's own server, between ports of its own.
+    add_executable(core_midi_test tests/core_midi_test.cpp)
+    target_link_libraries(core_midi_test PRIVATE sonore_sdk "-framework CoreMIDI" "-framework CoreAudio"
+                          "-framework AudioToolbox" "-framework CoreFoundation")
+    add_test(NAME core_midi COMMAND core_midi_test)
     add_executable(mac_host_selftest tests/mac_host_selftest.cpp)
     target_link_libraries(mac_host_selftest PRIVATE sonore_sdk "-framework AudioToolbox"
                           "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" objc)
     add_test(NAME mac_host_selftest COMMAND mac_host_selftest)
     add_executable(mac_input_selftest tests/mac_input_selftest.cpp)
     target_link_libraries(mac_input_selftest PRIVATE sonore_sdk)
+    add_test(NAME mac_input_selftest COMMAND mac_input_selftest)
+    # What a page's folder serves and which keys get past the page, in the
+    # system's own WebKit.
+    if(SONORE_GUI)
+      add_executable(webview_mac_selftest tests/webview_mac_selftest.mm)
+      target_link_libraries(webview_mac_selftest PRIVATE sonore_sdk)
+      target_compile_options(webview_mac_selftest PRIVATE -fno-objc-arc)
+      add_test(NAME webview_mac_selftest COMMAND webview_mac_selftest)
+      set_tests_properties(webview_mac_selftest PROPERTIES TIMEOUT 900)
+    endif()
   elseif(UNIX)
     target_link_libraries(mac_host_test PRIVATE dl)
   endif()
@@ -380,13 +536,38 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # they do not get sonore_sdk's C++17, and AppleClang's default is C++98: the
   # first macOS build stopped at the first constexpr. Each asks for it itself.
   target_compile_features(ladspa_gain_plugin PRIVATE cxx_std_17)
-  target_include_directories(ladspa_gain_plugin PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_include_directories(ladspa_gain_plugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${SONORE_SDK_DIR}/third_party/clap/include")
   add_executable(plugin_state_test tests/plugin_state_test.cpp)
   target_link_libraries(plugin_state_test PRIVATE sonore_sdk Threads::Threads)
   add_test(NAME plugin_state COMMAND plugin_state_test $<TARGET_FILE:ladspa_gain_plugin>)
   if(UNIX AND NOT APPLE)
     target_link_libraries(plugin_state_test PRIVATE dl)
   endif()
+  # One header first and the rest after it, an order at a time: building is the test.
+  foreach(order RANGE 1 5)
+    add_library(sonore_include_order_${order} OBJECT tests/include_order.cpp)
+    target_link_libraries(sonore_include_order_${order} PRIVATE sonore_sdk)
+    target_compile_definitions(sonore_include_order_${order} PRIVATE SONORE_INCLUDE_ORDER=${order})
+  endforeach()
+  # And every public header, a plugin's in three formats and the application's
+  # among them, after the five words Qt's headers define as macros. Not those of
+  # one system or one build alone, which formats.h includes where they belong.
+  file(GLOB _headers RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include" CONFIGURE_DEPENDS
+       include/sonore/*.h include/sonore/gfx/*.h)
+  list(FILTER _headers EXCLUDE REGEX "_wrapper[.]h|/(au_view|wasm_abi|window_win32|standalone(_android|_ios)?)[.]h")
+  list(TRANSFORM _headers REPLACE "(.+)" "#include <\\1>")
+  string(JOIN "\n" _headers ${_headers})
+  file(CONFIGURE OUTPUT qt_keywords/every_header.h CONTENT "${_headers}\n" @ONLY)
+  add_library(sonore_qt_keywords OBJECT tests/qt_keywords.cpp)
+  target_link_libraries(sonore_qt_keywords PRIVATE sonore_sdk)
+  target_compile_definitions(sonore_qt_keywords PRIVATE
+    SONORE_BUILD_VST3=1 SONORE_BUILD_LV2=1 SONORE_BUILD_STANDALONE=1)
+  target_include_directories(sonore_qt_keywords PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/qt_keywords"
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+  # And a plugin that includes none of the toolkit.
+  add_library(sonore_audio_only_plugin OBJECT tests/audio_only_plugin.cpp)
+  target_link_libraries(sonore_audio_only_plugin PRIVATE sonore_sdk)
   if(WIN32)
     # windows.h first, min and max left as macros, then the SDK.
     add_executable(windows_minmax_test tests/windows_minmax_test.cpp)
@@ -403,11 +584,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   endif()
   if(MSVC)
     # The macOS build of a plugin (every format, the Cocoa editor, au_view.h)
-    # and of the standalone, compiled here on every build: macOS CI is not
-    # running, and the headers that choose a platform take _WIN32 first, so
-    # nothing else here reads their Mac halves. __APPLE__ defined, _WIN32
-    # undefined, Apple's declarations from tests/au_shim. Compile-only; see
-    # tests/mac_syntax_plugin.cpp for what it does and does not prove.
+    # and of the standalone, compiled here on every build, for a change to be
+    # caught before macOS CI sees it: the headers that choose a platform take
+    # _WIN32 first, so nothing else here reads their Mac halves. __APPLE__
+    # defined, _WIN32 undefined, Apple's declarations from tests/au_shim.
+    # Compile-only; see tests/mac_syntax_plugin.cpp for what it does and does
+    # not prove.
     # One target each: both define the plugin's exports, and a library made
     # of the two objects warned of the duplicates (LNK4006).
     foreach(_mac plugin standalone audio_io modules opengl app_infra app_windows mac_input mac_host showcase player auv3 auv3_host)
@@ -535,9 +717,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME fuzz_state COMMAND fuzz_state)
   # Every order of calls the CLAP specification allows, walked at random --
   # rates, block sizes down to zero, resets, flushes and state loads at any
-  # point -- against three examples that between them have notes, a sidechain
-  # and aux outputs.
-  foreach(fx synth ducker splitter)
+  # point -- against the examples that between them have notes, a sidechain,
+  # aux outputs, MIDI out (arp), sample voices (sampler), a channel count the
+  # host picks (trim) and a convolver's latency (reverb). Only the first
+  # three were walked here; the rest were walked by hand, and a regression in
+  # what only they do would have shipped.
+  foreach(fx synth ducker splitter arp sampler trim reverb)
     add_executable(fuzz_calls_${fx} tests/fuzz_calls.cpp)
     target_link_libraries(fuzz_calls_${fx} PRIVATE sonore_sdk)
     target_compile_definitions(fuzz_calls_${fx} PRIVATE
@@ -547,6 +732,35 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     endif()
     add_test(NAME fuzz_calls_${fx} COMMAND fuzz_calls_${fx} --steps $<IF:$<CONFIG:Debug>,2000,20000>)
   endforeach()
+  # Every processor handed one sample that is not audio -- NaN, either
+  # infinity, and 1e38 -- and one setting that is not a number, against an
+  # unspoilt twin a second later; and a reset that leaves nothing behind. In
+  # parts because a fuzz pedal solved four times a sample is not quick, and
+  # ctest -j is.
+  add_executable(bad_audio_test tests/bad_audio_test.cpp)
+  target_link_libraries(bad_audio_test PRIVATE sonore_sdk)
+  foreach(_part 0 1 2 3)
+    add_test(NAME bad_audio_${_part} COMMAND bad_audio_test ${_part} 4)
+  endforeach()
+  # The README's plugin, cut out of README.md: the first C++ block. It is what
+  # people copy, so it is built and listened to like the examples. (The
+  # guides' blocks are tests/doc_snippets.cmake's; the README is not a guide,
+  # and its block is checked for what it does, not only that it compiles.)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS README.md)
+  file(READ README.md _readme)
+  string(FIND "${_readme}" "```cpp" _begin)
+  math(EXPR _begin "${_begin} + 6")
+  string(SUBSTRING "${_readme}" ${_begin} -1 _readme)
+  string(FIND "${_readme}" "```" _length)
+  string(SUBSTRING "${_readme}" 0 ${_length} _readme)
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/readme/readme_example.cpp" CONTENT "${_readme}")
+  add_executable(readme_example_test tests/readme_example_test.cpp)
+  target_include_directories(readme_example_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/readme")
+  target_link_libraries(readme_example_test PRIVATE sonore_sdk)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(readme_example_test PRIVATE dl Threads::Threads)
+  endif()
+  add_test(NAME readme_example COMMAND readme_example_test)
   # The native generic editor under random hands: mouse, wheel, keys and
   # resizes through the MouseRouter a window uses, every kind of row.
   add_executable(fuzz_ui tests/fuzz_ui.cpp)
@@ -597,6 +811,87 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME fuzz_user_presets COMMAND fuzz_user_presets)
   if(UNIX AND NOT APPLE)
     target_link_libraries(fuzz_user_presets PRIVATE dl)
+  endif()
+  # Every widget, pressed and dragged and typed at while the plugin changes it,
+  # and the window as it was drawn a piece at a time held to all of it drawn anew.
+  add_executable(widget_monkey_test tests/widget_monkey_test.cpp)
+  target_link_libraries(widget_monkey_test PRIVATE sonore_sdk Threads::Threads)
+  foreach(_seed 1 2)
+    add_test(NAME widget_monkey_${_seed} COMMAND widget_monkey_test ${_seed} $<IF:$<CONFIG:Debug>,5000,30000>)
+  endforeach()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The sound card and the MIDI port, against stand-ins for the two libraries
+    # the SDK dlopens: what a real one cannot be asked for on demand.
+    foreach(_lib jack:0 asound:2)
+      string(REPLACE ":" ";" _lib "${_lib}")
+      list(GET _lib 0 _name)
+      list(GET _lib 1 _version)
+      add_library(fake_${_name} SHARED tests/linux_audio_fakes.cpp)
+      target_compile_features(fake_${_name} PRIVATE cxx_std_17)
+      set_target_properties(fake_${_name} PROPERTIES OUTPUT_NAME ${_name} SOVERSION ${_version}
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fakes")
+    endforeach()
+    add_executable(linux_audio_test tests/linux_audio_test.cpp)
+    target_link_libraries(linux_audio_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(linux_audio_test fake_jack fake_asound)
+    add_test(NAME linux_audio COMMAND linux_audio_test)
+    # And the standalone, on a machine whose sound card comes and goes.
+    add_executable(standalone_device_test tests/standalone_device_test.cpp)
+    target_link_libraries(standalone_device_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(standalone_device_test fake_jack fake_asound)
+    add_test(NAME standalone_device COMMAND standalone_device_test)
+    set_tests_properties(linux_audio standalone_device PROPERTIES
+      ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/fakes")
+
+    # Android's MIDI input, over stand-ins for Java and libamidi.
+    add_executable(android_midi_test tests/android_midi_test.cpp)
+    target_link_libraries(android_midi_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_midi_test PRIVATE tests/android_shim)
+    add_test(NAME android_midi COMMAND android_midi_test)
+    # And the app an APK is, through its activity's life, over the same.
+    add_executable(android_app_test tests/android_app_test.cpp)
+    target_link_libraries(android_app_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+    target_include_directories(android_app_test PRIVATE tests/android_shim)
+    add_test(NAME android_app COMMAND android_app_test)
+
+    # Two iOS editors in one process, on a runtime of the test's own: the UIKit
+    # window as the iOS syntax checks read it, and run. And the standalone app,
+    # taken through UIKit's life cycle.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+      add_executable(uikit_window_test tests/uikit_window_test.cpp)
+      target_link_libraries(uikit_window_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+      target_include_directories(uikit_window_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/au_shim")
+      target_compile_options(uikit_window_test PRIVATE -U__linux__)
+      target_compile_definitions(uikit_window_test PRIVATE __APPLE__=1
+        SONORE_APPLE_SYNTAX_CHECK=1 SONORE_IOS_SYNTAX_CHECK=1
+        SONORE_TEST_IOS_PLIST="${CMAKE_CURRENT_SOURCE_DIR}/cmake/iOS-App-Info.plist.in")
+      # The window looks CoreGraphics up in the program by name.
+      set_target_properties(uikit_window_test PROPERTIES ENABLE_EXPORTS ON)
+      add_test(NAME uikit_window COMMAND uikit_window_test)
+    endif()
+
+    # A plugin's window in a host's, on a real display server: they skip where
+    # there is none. X11 is linked by the tests, which are the host; the SDK
+    # opens it by itself.
+    find_package(X11)
+    if(X11_FOUND)
+      foreach(_test clap_x11_editor clap_editor_clock vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
+        add_executable(${_test}_test tests/${_test}_test.cpp)
+        target_link_libraries(${_test}_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+        target_include_directories(${_test}_test PRIVATE ${X11_X11_INCLUDE_PATH}
+          "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+      endforeach()
+      add_test(NAME clap_editor_clock COMMAND clap_editor_clock_test)
+      add_test(NAME clap_x11_editor COMMAND clap_x11_editor_test $<TARGET_FILE:SonoreSynth>)
+      add_test(NAME vst3_x11_editor COMMAND vst3_x11_editor_test $<TARGET_FILE:SonoreSynthVST3>)
+      add_test(NAME lv2_x11_ui COMMAND lv2_x11_ui_test
+               "$<TARGET_FILE_DIR:SonoreSynthLV2>/SonoreSynthLV2.lv2" $<TARGET_FILE:SonoreSynthLV2>
+               --expect-keys)
+      add_test(NAME host_x11_editor COMMAND host_x11_editor_test $<TARGET_FILE_DIR:SonoreSynth>)
+      add_test(NAME xembed COMMAND xembed_test)
+      add_test(NAME x11_window COMMAND x11_window_test)
+      add_test(NAME desktop_window_x11 COMMAND desktop_window_x11_test)
+    endif()
   endif()
   add_executable(fuzz_gui_widgets tests/fuzz_gui_widgets.cpp)
   target_link_libraries(fuzz_gui_widgets PRIVATE sonore_sdk Threads::Threads)
@@ -675,7 +970,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # rejects wrong email/product/machine/expired. If it fails, the plugin and the
   # server have drifted and licensed plugins would reject valid keys.
   add_executable(license_test tests/license_test.cpp)
-  target_link_libraries(license_test PRIVATE sonore_sdk)
+  target_link_libraries(license_test PRIVATE sonore_sdk Threads::Threads) # eight at once
   add_test(NAME license COMMAND license_test)
 
   # Loads a BUILT .clap the way a DAW does, so what is tested is the shipped
@@ -741,6 +1036,23 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(instances_test PRIVATE sonore_sdk)
   sonore_enable_hosting(instances_test)
   add_test(NAME instances COMMAND instances_test "${SONORE_PLUGIN_DIR}")
+  # A song is the same sound in any block size, in either format, played again
+  # from the top and out of a saved project, and as loud at every sample rate.
+  add_executable(same_sound_test tests/same_sound_test.cpp)
+  target_link_libraries(same_sound_test PRIVATE sonore_sdk)
+  sonore_enable_hosting(same_sound_test)
+  foreach(_plugin Saturator Ducker Splitter Reverb Trim Synth Sampler Arp Showcase)
+    add_test(NAME same_sound_${_plugin} COMMAND same_sound_test
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}.clap"
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}VST3.vst3")
+  endforeach()
+  # Projects saved by the plugins of an earlier release, as that release wrote
+  # them, open here on the same values.
+  add_executable(saved_sessions_test tests/saved_sessions_test.cpp)
+  target_link_libraries(saved_sessions_test PRIVATE sonore_sdk)
+  sonore_enable_hosting(saved_sessions_test)
+  add_test(NAME saved_sessions COMMAND saved_sessions_test "${SONORE_PLUGIN_DIR}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/sessions/sdk_1_0_0.txt")
   # Every plugin built here, in every format, walked at random through every
   # order of calls the host allows: prepare and release at any rate, block
   # size and width, blocks with MIDI, resets, parameters, state, restarts.
@@ -749,6 +1061,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_enable_hosting(fuzz_hosted)
   add_test(NAME fuzz_hosted COMMAND fuzz_hosted "${SONORE_PLUGIN_DIR}" --steps $<IF:$<CONFIG:Debug>,300,3000>)
   set_tests_properties(fuzz_parsers fuzz_state fuzz_calls_synth fuzz_calls_ducker fuzz_calls_splitter
+                       fuzz_calls_arp fuzz_calls_sampler fuzz_calls_trim fuzz_calls_reverb
                        fuzz_ui fuzz_widgets fuzz_graphics fuzz_hosted fuzz_midi_osc
                        fuzz_core_crypto fuzz_audio_io fuzz_core_data fuzz_plugin_state fuzz_user_presets
                        fuzz_gui_widgets fuzz_images fuzz_gui_infra fuzz_code_editor fuzz_system fuzz_modules
@@ -771,23 +1084,38 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
       "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
     add_test(NAME webview_fallback COMMAND webview_fallback_test "${SONORE_PLUGIN_DIR}")
 
-    # What a web editor's page may do on a real WebView2: stay put, open no
-    # windows, and come up at all past what NavigateToString takes.
-    add_executable(webview_page_test tests/webview_page_test.cpp)
-    target_link_libraries(webview_page_test PRIVATE sonore_sdk)
-    add_test(NAME webview_page COMMAND webview_page_test)
+    # These want a real page, which a build without WebView2 cannot show.
+    if(SONORE_GUI)
+      # What a web editor's page may do on a real WebView2: stay put, open no
+      # windows, and come up at all past what NavigateToString takes.
+      add_executable(webview_page_test tests/webview_page_test.cpp)
+      target_link_libraries(webview_page_test PRIVATE sonore_sdk)
+      target_compile_definitions(webview_page_test PRIVATE
+        SONORE_WEB_EDITOR_GUIDE="${CMAKE_CURRENT_SOURCE_DIR}/docs/guides/web-editor.md")
+      add_test(NAME webview_page COMMAND webview_page_test)
 
-    # A licensed build that is not activated shows its activation overlay --
-    # the only place to enter a code -- on every open of its web editor.
-    add_executable(licence_overlay_test tests/licence_overlay_test.cpp)
-    target_link_libraries(licence_overlay_test PRIVATE sonore_sdk)
-    add_test(NAME licence_overlay COMMAND licence_overlay_test)
+      # The page's process, and the browser's, ended under an open editor.
+      add_executable(webview_crash_test tests/webview_crash_test.cpp)
+      target_link_libraries(webview_crash_test PRIVATE sonore_sdk)
+      add_test(NAME webview_crash COMMAND webview_crash_test)
+
+      # A licensed build that is not activated shows its activation overlay --
+      # the only place to enter a code -- on every open of its web editor.
+      add_executable(licence_overlay_test tests/licence_overlay_test.cpp)
+      target_link_libraries(licence_overlay_test PRIVATE sonore_sdk)
+      add_test(NAME licence_overlay COMMAND licence_overlay_test)
+    endif()
 
     # A WASAPI stream whose device is unplugged reports it and stops, driven
     # through a fake client that fails the way an invalidated one does.
     add_executable(wasapi_lost_test tests/wasapi_lost_test.cpp)
     target_link_libraries(wasapi_lost_test PRIVATE sonore_sdk)
     add_test(NAME wasapi_lost COMMAND wasapi_lost_test)
+
+    # A video asks its device whether it is gone, against a stand-in for it.
+    add_executable(video_device_lost_test tests/video_device_lost_test.cpp)
+    target_link_libraries(video_device_lost_test PRIVATE sonore_sdk)
+    add_test(NAME video_device_lost COMMAND video_device_lost_test)
   endif()
 
   # What every built plugin EXPORTS, read from the binary: the entry points
@@ -798,6 +1126,61 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(exports_test tests/exports_test.cpp)
   target_compile_features(exports_test PRIVATE cxx_std_17)
   add_test(NAME exported_symbols COMMAND exports_test "${SONORE_PLUGIN_DIR}")
+  # It looks in every folder, the one new_plugin is building in among them.
+  if(TEST new_plugin)
+    set_tests_properties(exported_symbols PROPERTIES DEPENDS new_plugin)
+  endif()
+
+  # A hosted plugin with its audio on one thread and its knobs on another.
+  add_executable(host_threads_test tests/host_threads_test.cpp)
+  target_link_libraries(host_threads_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(host_threads_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME host_threads COMMAND host_threads_test "${SONORE_PLUGIN_DIR}")
+
+  # Hosting a plugin that is not ours: one module for all three formats, written
+  # on the raw interfaces, that does what the specifications allow and ours do
+  # not. Not in the plugin folder, where the tests above would take it for one of
+  # ours.
+  add_library(stranger_plugin MODULE tests/stranger_plugin.cpp)
+  target_compile_features(stranger_plugin PRIVATE cxx_std_17)
+  set_target_properties(stranger_plugin PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stranger"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stranger")
+  target_include_directories(stranger_plugin PRIVATE
+    "${SONORE_SDK_DIR}/third_party/clap/include" "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_executable(host_stranger_test tests/host_stranger_test.cpp)
+  target_link_libraries(host_stranger_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(host_stranger_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_dependencies(host_stranger_test stranger_plugin)
+  set(_needy)
+  if(WIN32)
+    # One that brings a library along, in a folder this test is not run from.
+    add_library(companion SHARED tests/companion.cpp)
+    target_compile_definitions(companion PRIVATE SONORE_TEST_COMPANION)
+    add_library(needy_plugin MODULE tests/companion.cpp)
+    target_link_libraries(needy_plugin PRIVATE companion)
+    set_target_properties(companion needy_plugin PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/companion"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/companion")
+    add_dependencies(host_stranger_test needy_plugin)
+    set(_needy $<TARGET_FILE:needy_plugin>)
+  endif()
+  add_test(NAME host_strangers COMMAND host_stranger_test $<TARGET_FILE:stranger_plugin> ${_needy})
+
+  # What a DSP is told each channel is, in VST3, and what the matrix does with it.
+  add_executable(vst3_layout_test tests/vst3_layout_test.cpp)
+  target_link_libraries(vst3_layout_test PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+  target_include_directories(vst3_layout_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_layouts COMMAND vst3_layout_test)
+
+  # The text of an LV2 bundle, with awkward names in it.
+  add_executable(lv2_bundle_test tests/lv2_bundle_test.cpp)
+  target_link_libraries(lv2_bundle_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(lv2_bundle_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_bundle COMMAND lv2_bundle_test)
 
   # The editor opened and closed until a leak would show. WebView2's COM
   # objects leaked on every open once, found by reading; this measures the
@@ -808,7 +1191,13 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_include_directories(editor_soak_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vst3)
   if(WIN32)
     target_link_libraries(editor_soak_test PRIVATE psapi)
-    add_test(NAME editor_soak COMMAND editor_soak_test "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap" 12)
+    if(SONORE_GUI) # SonoreGuiProbe is a page
+      add_test(NAME editor_soak COMMAND editor_soak_test "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap" 12)
+      # A native editor and a page, each added and removed past the 64 names a
+      # window class of ours can have.
+      add_test(NAME editor_reload COMMAND editor_soak_test --reload
+               "${SONORE_PLUGIN_DIR}/SonoreTrim.clap" "${SONORE_PLUGIN_DIR}/SonoreGuiProbe.clap")
+    endif()
   endif()
 
   # Render a file through a plugin with our own host: the reference half of
@@ -822,7 +1211,8 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # and the delay compensation that is the whole reason it is a graph.
   add_executable(graph_test tests/graph_test.cpp)
   target_link_libraries(graph_test PRIVATE sonore_sdk)
-  target_include_directories(graph_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  target_include_directories(graph_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include"
+                                                "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME graph COMMAND graph_test "${SONORE_PLUGIN_DIR}")
   set_tests_properties(hosting PROPERTIES DEPENDS "clap_effect")
 
@@ -869,11 +1259,79 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_events_test PRIVATE sonore_sdk)
   target_include_directories(vst3_events_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_events COMMAND vst3_events_test)
+  # A bus the host has switched off, whose channels are null.
+  add_executable(switched_off_bus_test tests/switched_off_bus_test.cpp)
+  target_link_libraries(switched_off_bus_test PRIVATE sonore_sdk)
+  target_include_directories(switched_off_bus_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME switched_off_bus COMMAND switched_off_bus_test)
+  # A host's fade is the two ends of a line, and is followed between them.
+  add_executable(vst3_curve_test tests/vst3_curve_test.cpp)
+  target_link_libraries(vst3_curve_test PRIVATE sonore_sdk)
+  target_include_directories(vst3_curve_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_curve COMMAND vst3_curve_test)
+  # What VST3 promises a host that no example would show to be broken.
+  add_executable(vst3_contract_test tests/vst3_contract_test.cpp)
+  target_link_libraries(vst3_contract_test PRIVATE sonore_sdk)
+  target_include_directories(vst3_contract_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME vst3_contract COMMAND vst3_contract_test)
+  # What a player does, as each host says it and as the DSP hears it.
+  add_executable(midi_in_test tests/midi_in_test.cpp)
+  target_link_libraries(midi_in_test PRIVATE sonore_sdk)
+  target_include_directories(midi_in_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME midi_in COMMAND midi_in_test)
+  # What a DSP asks of its wrapper: the alignment of its members, its tail.
+  add_executable(dsp_contract_test tests/dsp_contract_test.cpp)
+  target_link_libraries(dsp_contract_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(dsp_contract_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(APPLE)
+    target_link_libraries(dsp_contract_test PRIVATE "-framework AudioToolbox" "-framework CoreMIDI"
+      "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" "-framework WebKit" objc)
+  endif()
+  add_test(NAME dsp_contract COMMAND dsp_contract_test)
+  # One that throws where a host has called it, which is not to end the host.
+  add_executable(throwing_dsp_test tests/throwing_dsp_test.cpp)
+  target_link_libraries(throwing_dsp_test PRIVATE sonore_sdk Threads::Threads ${CMAKE_DL_LIBS})
+  target_include_directories(throwing_dsp_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(APPLE)
+    target_link_libraries(throwing_dsp_test PRIVATE "-framework AudioToolbox" "-framework CoreMIDI"
+      "-framework CoreAudio" "-framework CoreFoundation" "-framework AppKit" "-framework WebKit" objc)
+  endif()
+  add_test(NAME throwing_dsp COMMAND throwing_dsp_test)
+  # The crossfade every format bypasses through, pressed at any moment.
+  add_executable(bypass_test tests/bypass_test.cpp)
+  target_link_libraries(bypass_test PRIVATE sonore_sdk)
+  add_test(NAME bypass COMMAND bypass_test)
+  # Which knobs of a hardware controller move what.
+  add_executable(remote_controls_test tests/remote_controls_test.cpp)
+  target_link_libraries(remote_controls_test PRIVATE sonore_sdk)
+  add_test(NAME remote_controls COMMAND remote_controls_test)
+  add_test(NAME remote_controls_groups COMMAND remote_controls_test groups)
   # A DSP that reports its own state changes, in both precisions.
   add_executable(vst3_dirty_test tests/vst3_dirty_test.cpp)
   target_link_libraries(vst3_dirty_test PRIVATE sonore_sdk Threads::Threads)
   target_include_directories(vst3_dirty_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_dirty COMMAND vst3_dirty_test)
+  # The plugin removed while its file dialog is up.
+  add_executable(closed_in_dialog_test tests/closed_in_dialog_test.cpp)
+  target_link_libraries(closed_in_dialog_test PRIVATE sonore_sdk)
+  target_include_directories(closed_in_dialog_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME closed_in_dialog COMMAND closed_in_dialog_test)
+  # The user's presets on a plugin's own page, in the formats that share a
+  # process with the plugin and in LV2, and by a real page where there is one.
+  add_executable(page_presets_test tests/page_presets_test.cpp)
+  target_link_libraries(page_presets_test PRIVATE sonore_sdk)
+  target_include_directories(page_presets_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3"
+    "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND) # the window its page opens in
+    target_compile_definitions(page_presets_test PRIVATE SONORE_TEST_X11=1)
+    target_link_libraries(page_presets_test PRIVATE ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+    target_include_directories(page_presets_test PRIVATE ${X11_X11_INCLUDE_PATH})
+  endif()
+  add_test(NAME page_presets COMMAND page_presets_test)
   # A note effect emitting every kind of MIDI message.
   add_executable(vst3_midiout_test tests/vst3_midiout_test.cpp)
   target_link_libraries(vst3_midiout_test PRIVATE sonore_sdk)
@@ -884,6 +1342,32 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(vst3_tuning_test PRIVATE sonore_sdk)
   target_include_directories(vst3_tuning_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
   add_test(NAME vst3_tuning COMMAND vst3_tuning_test)
+  # The names of a drum kit's keys, in both formats that have a place for them.
+  add_executable(note_names_test tests/note_names_test.cpp)
+  target_link_libraries(note_names_test PRIVATE sonore_sdk)
+  target_include_directories(note_names_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME note_names COMMAND note_names_test)
+  add_executable(param_indication_test tests/param_indication_test.cpp)
+  target_link_libraries(param_indication_test PRIVATE sonore_sdk)
+  add_test(NAME param_indication COMMAND param_indication_test)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Fonts in a folder no list of paths knows, found through fontconfig.
+    add_executable(desktop_fonts_test tests/desktop_fonts_test.cpp)
+    target_link_libraries(desktop_fonts_test PRIVATE sonore_sdk Threads::Threads)
+    add_test(NAME desktop_fonts COMMAND desktop_fonts_test)
+  endif()
+  # Where a host finds what is installed, in folders the test makes.
+  add_executable(plugin_folders_test tests/plugin_folders_test.cpp)
+  target_link_libraries(plugin_folders_test PRIVATE sonore_sdk ${CMAKE_DL_LIBS})
+  if(NOT WIN32)
+    target_link_libraries(plugin_folders_test PRIVATE Threads::Threads)
+  endif()
+  add_test(NAME plugin_folders COMMAND plugin_folders_test)
+  # Wheels and MPE from an editor, native or a page, to the DSP.
+  add_executable(editor_midi_test tests/editor_midi_test.cpp)
+  target_link_libraries(editor_midi_test PRIVATE sonore_sdk)
+  target_include_directories(editor_midi_test PRIVATE "${SONORE_SDK_DIR}/third_party/vst3")
+  add_test(NAME editor_midi COMMAND editor_midi_test)
   # The MIDI stack's portable half against the inputs a review broke it with.
   add_executable(midi_stack_test tests/midi_stack_test.cpp)
   target_link_libraries(midi_stack_test PRIVATE sonore_sdk)
@@ -897,6 +1381,28 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(midi_stack_test PRIVATE winmm)
   endif()
   add_test(NAME midi_stack COMMAND midi_stack_test)
+  # Application as real processes: one instance, its lock, its signals.
+  if(UNIX AND NOT APPLE)
+    add_executable(application_linux_test tests/application_linux_test.cpp)
+    target_link_libraries(application_linux_test PRIVATE sonore_sdk dl Threads::Threads)
+    add_test(NAME application_linux COMMAND application_linux_test)
+    add_executable(message_box_test tests/message_box_test.cpp)
+    target_link_libraries(message_box_test PRIVATE sonore_sdk dl Threads::Threads)
+    add_test(NAME message_box COMMAND message_box_test)
+    add_executable(file_dialog_test tests/file_dialog_test.cpp)
+    target_link_libraries(file_dialog_test PRIVATE sonore_sdk dl Threads::Threads)
+    add_test(NAME file_dialog COMMAND file_dialog_test)
+    add_executable(notification_linux_test tests/notification_linux_test.cpp)
+    target_link_libraries(notification_linux_test PRIVATE sonore_sdk dl Threads::Threads)
+    add_test(NAME notification_linux COMMAND notification_linux_test)
+  elseif(APPLE)
+    add_executable(application_mac_test tests/application_mac_test.cpp)
+    target_link_libraries(application_mac_test PRIVATE sonore_sdk "-framework AppKit" objc)
+    add_test(NAME application_mac COMMAND application_mac_test)
+    add_executable(message_box_test tests/message_box_test.cpp)
+    target_link_libraries(message_box_test PRIVATE sonore_sdk "-framework AppKit" objc)
+    add_test(NAME message_box COMMAND message_box_test)
+  endif()
   # PluginGraph against in-memory nodes whose latency the test moves.
   add_executable(graph_unit_test tests/graph_unit_test.cpp)
   target_link_libraries(graph_unit_test PRIVATE sonore_sdk)
@@ -927,20 +1433,141 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   sonore_add_vst3(SonoreReverbVST3 SOURCES examples/reverb/plugin.cpp)
 
   # macOS only; built and auval-validated by the SDK workflow on a Mac.
-  sonore_add_au(SonoreDuckerAU SUBTYPE "Duk1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/ducker/plugin.cpp)
-  sonore_add_au(SonoreTrimAU SUBTYPE "Trm1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/trim/plugin.cpp)
-  sonore_add_au(SonoreSplitterAU SUBTYPE "Spl1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/splitter/plugin.cpp)
-  sonore_add_au(SonoreArpAU SUBTYPE "Arp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/arp/plugin.cpp)
-  sonore_add_au(SonoreSamplerAU SUBTYPE "Smp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/sampler/plugin.cpp)
-  sonore_add_au(SonoreReverbAU SUBTYPE "Rvb1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aufx" SOURCES examples/reverb/plugin.cpp)
+  sonore_add_au(SonoreDuckerAU NAME "Sonore Ducker" SUBTYPE "Duk1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/ducker/plugin.cpp)
+  sonore_add_au(SonoreTrimAU NAME "Sonore Trim" SUBTYPE "Trm1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/trim/plugin.cpp)
+  sonore_add_au(SonoreSplitterAU NAME "Sonore Splitter" SUBTYPE "Spl1" MANUFACTURER "Sonr" VENDOR "Sonorie" SOURCES examples/splitter/plugin.cpp)
+  sonore_add_au(SonoreArpAU NAME "Sonore Arp" SUBTYPE "Arp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/arp/plugin.cpp)
+  sonore_add_au(SonoreSamplerAU NAME "Sonore Sampler" SUBTYPE "Smp1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu" SOURCES examples/sampler/plugin.cpp)
+  sonore_add_au(SonoreReverbAU NAME "Sonore Reverb" SUBTYPE "Rvb1" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aufx" SOURCES examples/reverb/plugin.cpp)
   # The note effect as an AUv3: MIDI in, MIDI out through the host's block.
-  sonore_add_auv3(SonoreArpAUv3 SUBTYPE "Arp3" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu"
+  sonore_add_auv3(SonoreArpAUv3 NAME "Sonore Arp" SUBTYPE "Arp3" MANUFACTURER "Sonr" VENDOR "Sonorie" TYPE "aumu"
     SOURCES examples/arp/plugin.cpp)
   # The AUv3 wrapper driven in process as a host drives it (tests/
   # auv3_selftest.cpp): an effect, an instrument and a note effect. auval
   # checks the built extensions on CI's Mac as well, across the process
   # boundary these cannot reach.
   if(APPLE)
+    # The Audio Unit wrapper called as a host calls it, against Apple's own
+    # frameworks; elsewhere sdk-verify only parses the file.
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+      add_executable(au_calls_test tests/au_syntax.cpp)
+      target_link_libraries(au_calls_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreFoundation" "-framework AppKit" objc)
+      add_test(NAME au_calls COMMAND au_calls_test)
+      # Its editors, as a host's AUEventListener hears them.
+      add_executable(au_edits_test tests/au_edits_test.cpp)
+      target_link_libraries(au_edits_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_edits COMMAND au_edits_test)
+      # What it is fed, told and asked, by Apple's own dispatcher.
+      add_executable(au_host_test tests/au_host_test.cpp)
+      target_link_libraries(au_host_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_host COMMAND au_host_test)
+      # Which speaker it is told each channel is.
+      add_executable(au_layout_test tests/au_layout_test.cpp)
+      target_link_libraries(au_layout_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_layout COMMAND au_layout_test)
+      # Its parameters renamed while host_au.h holds it.
+      add_executable(au_rename_test tests/au_rename_test.cpp)
+      target_link_libraries(au_rename_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_rename COMMAND au_rename_test)
+      # And what it plays, SysEx included.
+      add_executable(au_midi_out_test tests/au_midi_out_test.cpp)
+      target_link_libraries(au_midi_out_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      add_test(NAME au_midi_out COMMAND au_midi_out_test)
+      # Where the song is, told to an Audio Unit by host_au.h.
+      add_executable(au_transport_test tests/host_transport_test.cpp)
+      target_compile_definitions(au_transport_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_transport_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_transport_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_transport COMMAND au_transport_test)
+      add_executable(au_automation_test tests/host_automation_test.cpp)
+      target_compile_definitions(au_automation_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_automation_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_automation_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_automation COMMAND au_automation_test)
+      add_executable(au_state_test tests/host_state_test.cpp)
+      target_compile_definitions(au_state_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_state_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_state_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_state COMMAND au_state_test)
+      # The built plugins' editors, opened the way a DAW opens them and by
+      # Apple's own hosting, and the units from three threads at once.
+      add_executable(mac_editor_test tests/mac_editor_test.cpp)
+      target_link_libraries(mac_editor_test PRIVATE sonore_sdk "-framework AudioToolbox" "-framework CoreFoundation" objc)
+      target_include_directories(mac_editor_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_dependencies(mac_editor_test SonoreSynth SonoreSynthVST3 SonoreSynthAU
+        SonoreSaturator SonoreSaturatorVST3 SonoreSaturatorAU)
+      add_test(NAME mac_editors COMMAND mac_editor_test "${SONORE_PLUGIN_DIR}")
+      add_test(NAME mac_editors_au COMMAND mac_editor_test "${SONORE_PLUGIN_DIR}" au)
+      add_executable(mac_threads_test tests/mac_threads_test.cpp)
+      target_link_libraries(mac_threads_test PRIVATE sonore_sdk "-framework AudioToolbox" "-framework CoreFoundation")
+      add_dependencies(mac_threads_test SonoreSynthAU SonoreSaturatorAU)
+      add_test(NAME mac_threads COMMAND mac_threads_test "${SONORE_PLUGIN_DIR}")
+      # The default device, opened and run: silence, in real time.
+      add_executable(core_audio_test tests/core_audio_test.cpp)
+      target_link_libraries(core_audio_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework AudioUnit" "-framework CoreAudio" "-framework CoreFoundation")
+      add_test(NAME core_audio COMMAND core_audio_test)
+      # And its sidechain and extra outputs.
+      add_executable(au_side_bus_test tests/host_side_bus_test.cpp)
+      target_compile_definitions(au_side_bus_test PRIVATE SONORE_BUILD_AU)
+      target_link_libraries(au_side_bus_test PRIVATE sonore_sdk
+        "-framework AudioToolbox" "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation"
+        "-framework AppKit" "-framework WebKit" objc)
+      target_include_directories(au_side_bus_test PRIVATE
+        "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+      add_test(NAME au_side_bus COMMAND au_side_bus_test)
+      # The AUv3's, its corner dragged, as a host watching its size hears it.
+      add_executable(auv3_editor_test tests/auv3_editor_test.cpp)
+      target_link_libraries(auv3_editor_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_editor_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_editor COMMAND auv3_editor_test)
+      # Its second output, its key and its ramps, and a reset while it plays.
+      add_executable(auv3_host_test tests/auv3_host_test.cpp)
+      target_link_libraries(auv3_host_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_host_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_host COMMAND auv3_host_test)
+      # Which speaker it is told each channel is.
+      add_executable(auv3_layout_test tests/au_layout_test.cpp)
+      target_link_libraries(auv3_layout_test PRIVATE sonore_sdk
+        "-framework Foundation" "-framework AudioToolbox" "-framework AVFoundation" "-framework CoreAudioKit"
+        "-framework CoreMIDI" "-framework CoreAudio" "-framework CoreFoundation" "-framework WebKit"
+        "-framework AppKit" objc)
+      target_compile_definitions(auv3_layout_test PRIVATE SONORE_BUILD_AUV3=1)
+      add_test(NAME auv3_layout COMMAND auv3_layout_test)
+    endif()
+    # The page's process ended under an open web editor (Windows' half of the
+    # same test is built with the WebView2 ones).
+    add_executable(webview_crash_test tests/webview_crash_test.cpp)
+    target_link_libraries(webview_crash_test PRIVATE sonore_sdk
+      "-framework WebKit" "-framework Cocoa" "-framework CoreFoundation" objc)
+    add_test(NAME webview_crash COMMAND webview_crash_test)
     foreach(_ex saturator synth arp)
       add_executable(auv3_selftest_${_ex} tests/auv3_selftest.cpp examples/${_ex}/plugin.cpp)
       target_link_libraries(auv3_selftest_${_ex} PRIVATE sonore_sdk
@@ -1046,8 +1673,17 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   if(UNIX AND NOT APPLE)
     target_link_libraries(host_flush_test PRIVATE dl Threads::Threads)
   endif()
+  # On a Mac a plugin is its bundle: the file inside is nothing a host opens.
+  set(_double_fixture)
+  if(TARGET SonoreDoubleFixture)
+    if(APPLE)
+      set(_double_fixture "$<TARGET_BUNDLE_DIR:SonoreDoubleFixture>")
+    else()
+      set(_double_fixture "$<TARGET_FILE:SonoreDoubleFixture>")
+    endif()
+  endif()
   add_test(NAME host_flush
-           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>")
+           COMMAND host_flush_test "$<TARGET_FILE:SonoreFlushFixture>" ${_double_fixture})
 
   # Two CLAP plugins in one file, 250 and 4000 parameters, each reporting
   # every parameter every block: the host's id-to-position lookup must not
@@ -1210,6 +1846,12 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME standalone_instrument COMMAND SonoreSynthApp --verify)
   add_test(NAME standalone_midi_out COMMAND SonoreArpApp --verify)
   sonore_add_standalone(SonoreShowcaseApp SOURCES examples/showcase/plugin.cpp)
+  if(UNIX)
+    # The standalone's window round a plugin's own editor; Windows' is driven
+    # by hand. On Linux it wants a display, and says SKIP without one.
+    sonore_add_standalone(standalone_editor_test SOURCES tests/standalone_editor_test.cpp)
+    add_test(NAME standalone_editor COMMAND standalone_editor_test)
+  endif()
   add_test(NAME standalone_showcase COMMAND SonoreShowcaseApp --verify)
   # The showcase compiled into a test, as rt_safety does it: its DSP, its curve
   # compiler, and its editor rendered into a Bitmap and driven -- menus, the
@@ -1237,6 +1879,38 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SonoreSaturatorApp>"
                    "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/render_seconds.wav"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/render_seconds.cmake")
+  # A keyboard that is pulled out, against a stand-in for the library that knows
+  # of it. In a folder of its own: beside the other tests they would find it too.
+  if(WIN32)
+    add_library(fake_winmm SHARED tests/fake_winmm.cpp)
+    target_compile_features(fake_winmm PRIVATE cxx_std_17)
+    sonore_add_standalone(windows_midi_test SOURCES tests/windows_midi_test.cpp)
+    add_dependencies(windows_midi_test fake_winmm)
+    set_target_properties(fake_winmm PROPERTIES PREFIX "" OUTPUT_NAME winmm)
+    set_target_properties(fake_winmm windows_midi_test PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/winmidi"
+      ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/winmidi")
+    add_test(NAME windows_midi COMMAND windows_midi_test)
+  endif()
+
+  # What a plugin is told of the song a MIDI file is.
+  sonore_add_standalone(standalone_clock_test SOURCES tests/standalone_clock_test.cpp)
+  add_test(NAME standalone_clock COMMAND standalone_clock_test)
+  # "System default" stays the default: plays silence through the real one.
+  if(WIN32 OR APPLE)
+    sonore_add_standalone(default_output_test SOURCES tests/default_output_test.cpp)
+    add_test(NAME default_output COMMAND default_output_test)
+  endif()
+  # An ASIO interface with one input, one that says its rate, one switched off:
+  # a stand-in driver, none need be installed.
+  if(WIN32)
+    sonore_add_standalone(asio_app_test SOURCES tests/asio_app_test.cpp)
+    add_test(NAME asio_app COMMAND asio_app_test)
+  endif()
+  # A build that asks for a licence, on a machine that has none: nothing else
+  # compiles one, and its standalone played as if it had been bought.
+  sonore_add_standalone(licensed_build_test SOURCES tests/licensed_build_test.cpp)
+  add_test(NAME licensed_build COMMAND licensed_build_test)
   add_test(NAME standalone_options
            COMMAND "${CMAKE_COMMAND}" "-DAPP=$<TARGET_FILE:SonoreSynthApp>"
                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/standalone_options.cmake")
@@ -1306,21 +1980,85 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_test(NAME lv2_midi_out COMMAND lv2_host_test
                                      $<TARGET_FILE_DIR:SonoreArpLV2>/SonoreArpLV2.lv2
                                      --expect-midi-out)
+  # And the same sound as the CLAP build of it.
+  foreach(_plugin Saturator Ducker Splitter Reverb Synth Sampler Arp Showcase)
+    add_test(NAME same_sound_lv2_${_plugin} COMMAND same_sound_test
+             "${SONORE_PLUGIN_DIR}/Sonore${_plugin}.clap"
+             "$<TARGET_FILE_DIR:Sonore${_plugin}LV2>/Sonore${_plugin}LV2.lv2")
+  endforeach()
   # The LV2 interface, embedded in a real window and driven by a real message
   # loop -- the same shape as the CLAP and VST3 GUI bridge tests.
   add_executable(lv2_ui_test tests/lv2_ui_test.cpp)
   target_link_libraries(lv2_ui_test PRIVATE sonore_sdk)
-  add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
-                                      $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  # On Windows without WebView2 the bundle has no interface, and says so.
+  if(SONORE_GUI OR NOT WIN32)
+    add_test(NAME lv2_ui_bridge COMMAND lv2_ui_test
+                                        $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2)
+  endif()
+
+  # A plugin that is paid for asks for its code in every format, with a page of
+  # its own and with a native editor. In a folder of its own: it is a demo, and
+  # the tests that scan expect the same sound twice.
+  if(SONORE_GUI AND (WIN32 OR APPLE OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND)))
+    add_executable(licensed_editor_test tests/licensed_editor_test.cpp)
+    target_link_libraries(licensed_editor_test PRIVATE sonore_sdk)
+    target_include_directories(licensed_editor_test PRIVATE
+      "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+    set(_licensed_args)
+    foreach(_kind Probe Native)
+      set(_name SonoreLicensed${_kind})
+      sonore_add_clap(${_name} SOURCES tests/licensed_probe.cpp)
+      sonore_add_vst3(${_name}VST3 SOURCES tests/licensed_probe.cpp)
+      set(_targets ${_name} ${_name}VST3)
+      if(APPLE)
+        sonore_add_au(${_name}AU SUBTYPE "Lic1" MANUFACTURER "SnTs" VENDOR "Sonorie"
+          SOURCES tests/licensed_probe.cpp)
+        list(APPEND _targets ${_name}AU)
+      endif()
+      # An LV2 interface is a page on Windows, whatever the plugin asked for,
+      # and there is none on a Mac.
+      if(NOT APPLE AND NOT (WIN32 AND _kind STREQUAL "Native"))
+        sonore_add_lv2(${_name}LV2 SOURCES tests/licensed_probe.cpp)
+        list(APPEND _targets ${_name}LV2)
+      endif()
+      set_target_properties(${_targets} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licensed"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/licensed")
+      if(_kind STREQUAL "Native")
+        list(APPEND _licensed_args --native)
+        foreach(_target ${_targets})
+          target_compile_definitions(${_target} PRIVATE SONORE_PROBE_NATIVE)
+        endforeach()
+      endif()
+      foreach(_target ${_targets})
+        if(APPLE) # a host is pointed at the folder, where a plugin is one
+          list(APPEND _licensed_args $<TARGET_BUNDLE_DIR:${_target}>)
+        elseif(_target MATCHES "LV2$")
+          list(APPEND _licensed_args $<TARGET_FILE_DIR:${_target}>/${_target}.lv2)
+        else()
+          list(APPEND _licensed_args $<TARGET_FILE:${_target}>)
+        endif()
+      endforeach()
+      add_dependencies(licensed_editor_test ${_targets})
+    endforeach()
+    if(APPLE)
+      target_link_libraries(licensed_editor_test PRIVATE "-framework AudioToolbox"
+        "-framework CoreFoundation" "-framework AppKit" objc)
+    elseif(UNIX)
+      target_link_libraries(licensed_editor_test PRIVATE ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+      target_include_directories(licensed_editor_test PRIVATE ${X11_X11_INCLUDE_PATH})
+    endif()
+    add_test(NAME licensed_editor COMMAND licensed_editor_test ${_licensed_args})
+  endif()
 
   add_test(NAME lv2_freewheel COMMAND lv2_host_test
                                       $<TARGET_FILE_DIR:SonoreGuiProbeLV2>/SonoreGuiProbeLV2.lv2
                                       --expect-probe)
 
-  # Effects that are ONLY one width -- mono, and quad -- because every example
+  # Effects that are ONLY one width -- mono, quad and 5.1 -- because every example
   # is stereo-capable and the port wiring had only ever run at two. At width
   # 1 the output port was mistaken for a right input and never connected.
-  foreach(_w 1 4)
+  foreach(_w 1 4 6)
     sonore_add_lv2(SonoreWidth${_w}LV2 SOURCES tests/width_fixture.cpp)
     target_compile_definitions(SonoreWidth${_w}LV2 PRIVATE SONORE_FIXTURE_WIDTH=${_w})
     target_compile_definitions(SonoreWidth${_w}LV2_ttlgen PRIVATE SONORE_FIXTURE_WIDTH=${_w})
@@ -1340,6 +2078,115 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     target_link_libraries(lv2_worker_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME lv2_worker COMMAND lv2_worker_test)
+  # The same the other way round: host.h telling a plugin where the song is,
+  # in each format, and an LV2 plugin that is not ours.
+  sonore_add_clap(SonoreTransportFixture SOURCES tests/transport_fixture.cpp)
+  sonore_add_vst3(SonoreTransportFixtureVST3 SOURCES tests/transport_fixture.cpp)
+  sonore_add_lv2(SonoreTransportFixtureLV2 SOURCES tests/transport_fixture.cpp)
+  # Out of the folder fuzz_hosted scans: what it puts out is numbers, not sound.
+  set_target_properties(SonoreTransportFixture SonoreTransportFixtureVST3 SonoreTransportFixtureLV2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  set(_lv2_time_bundle "${CMAKE_CURRENT_BINARY_DIR}/fixtures/SonoreTimeFixture.lv2")
+  add_library(SonoreTimeFixture MODULE tests/lv2_time_fixture.cpp)
+  target_compile_features(SonoreTimeFixture PRIVATE cxx_std_17)
+  target_include_directories(SonoreTimeFixture PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  set_target_properties(SonoreTimeFixture PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${_lv2_time_bundle}>")
+  _sonore_plugin_exports(SonoreTimeFixture lv2_descriptor)
+  file(GENERATE OUTPUT "${_lv2_time_bundle}/manifest.ttl" CONTENT
+"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<urn:sonore:test:lv2-time> a lv2:Plugin ;
+  lv2:binary <$<TARGET_FILE_NAME:SonoreTimeFixture>> ;
+  rdfs:seeAlso <time.ttl> .
+")
+  file(WRITE "${_lv2_time_bundle}/time.ttl"
+"@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-time> a lv2:Plugin ;
+  doap:name \"Sonore LV2 Time Fixture\" ;
+  lv2:port [ a atom:AtomPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol \"events\" ; lv2:name \"Events\" ;
+      atom:bufferType atom:Sequence ;
+      atom:supports <http://lv2plug.in/ns/ext/midi#MidiEvent> , <http://lv2plug.in/ns/ext/time#Position> ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol \"out\" ; lv2:name \"Out\" ] .
+")
+  add_executable(host_transport_test tests/host_transport_test.cpp)
+  target_link_libraries(host_transport_test PRIVATE sonore_sdk)
+  target_include_directories(host_transport_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_transport_test PRIVATE dl)
+  endif()
+  add_dependencies(host_transport_test SonoreTransportFixture SonoreTransportFixtureVST3
+    SonoreTransportFixtureLV2 SonoreTimeFixture)
+  # On a Mac a plugin is its bundle, and TARGET_FILE is the binary inside it.
+  set(_as_hosted FILE)
+  if(APPLE)
+    set(_as_hosted BUNDLE_DIR)
+  endif()
+  add_test(NAME host_transport COMMAND host_transport_test
+           "$<TARGET_${_as_hosted}:SonoreTransportFixture>" "$<TARGET_${_as_hosted}:SonoreTransportFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreTransportFixtureLV2>/SonoreTransportFixtureLV2.lv2"
+           "${_lv2_time_bundle}")
+  # A parameter moved within a block, in each format.
+  sonore_add_clap(SonoreAutomationFixture SOURCES tests/automation_fixture.cpp)
+  sonore_add_vst3(SonoreAutomationFixtureVST3 SOURCES tests/automation_fixture.cpp)
+  sonore_add_lv2(SonoreAutomationFixtureLV2 SOURCES tests/automation_fixture.cpp)
+  # Out of the folder fuzz_hosted scans: what it puts out is numbers, not sound.
+  set_target_properties(SonoreAutomationFixture SonoreAutomationFixtureVST3 SonoreAutomationFixtureLV2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  add_executable(host_automation_test tests/host_automation_test.cpp)
+  target_link_libraries(host_automation_test PRIVATE sonore_sdk)
+  target_include_directories(host_automation_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_automation_test PRIVATE dl)
+  endif()
+  add_dependencies(host_automation_test SonoreAutomationFixture SonoreAutomationFixtureVST3
+    SonoreAutomationFixtureLV2 ladspa_gain_plugin)
+  add_test(NAME host_automation COMMAND host_automation_test
+           "$<TARGET_${_as_hosted}:SonoreAutomationFixture>" "$<TARGET_${_as_hosted}:SonoreAutomationFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2"
+           "$<TARGET_FILE:ladspa_gain_plugin>")
+  # What was set is what is saved, whenever that is.
+  add_executable(host_state_test tests/host_state_test.cpp)
+  target_link_libraries(host_state_test PRIVATE sonore_sdk Threads::Threads)
+  target_include_directories(host_state_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_state_test PRIVATE dl)
+  endif()
+  add_dependencies(host_state_test SonoreAutomationFixture SonoreAutomationFixtureVST3
+    SonoreAutomationFixtureLV2 SonoreSaturator SonoreSaturatorVST3 SonoreSaturatorLV2)
+  add_test(NAME host_state COMMAND host_state_test
+           "$<TARGET_${_as_hosted}:SonoreAutomationFixture>" "$<TARGET_${_as_hosted}:SonoreAutomationFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreAutomationFixtureLV2>/SonoreAutomationFixtureLV2.lv2"
+           "$<TARGET_${_as_hosted}:SonoreSaturator>" "$<TARGET_${_as_hosted}:SonoreSaturatorVST3>"
+           "$<TARGET_FILE_DIR:SonoreSaturatorLV2>/SonoreSaturatorLV2.lv2")
+  # A hosted plugin's sidechain and its extra outputs, in each format.
+  sonore_add_clap(SonoreBusEchoFixture SOURCES tests/bus_echo_fixture.cpp)
+  sonore_add_vst3(SonoreBusEchoFixtureVST3 SOURCES tests/bus_echo_fixture.cpp)
+  sonore_add_lv2(SonoreBusEchoFixtureLV2 SOURCES tests/bus_echo_fixture.cpp)
+  # Out of the folder fuzz_hosted scans: what it puts out is numbers, not sound.
+  set_target_properties(SonoreBusEchoFixture SonoreBusEchoFixtureVST3 SonoreBusEchoFixtureLV2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  add_executable(host_side_bus_test tests/host_side_bus_test.cpp)
+  target_link_libraries(host_side_bus_test PRIVATE sonore_sdk)
+  target_include_directories(host_side_bus_test PRIVATE
+    "${SONORE_SDK_DIR}/third_party/lv2/include" "${SONORE_SDK_DIR}/third_party/vst3")
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(host_side_bus_test PRIVATE dl)
+  endif()
+  add_dependencies(host_side_bus_test SonoreBusEchoFixture SonoreBusEchoFixtureVST3
+    SonoreBusEchoFixtureLV2)
+  add_test(NAME host_side_bus COMMAND host_side_bus_test
+           "$<TARGET_${_as_hosted}:SonoreBusEchoFixture>" "$<TARGET_${_as_hosted}:SonoreBusEchoFixtureVST3>"
+           "$<TARGET_FILE_DIR:SonoreBusEchoFixtureLV2>/SonoreBusEchoFixtureLV2.lv2")
   # The host's timeline into a DSP that takes the transport: time:Position.
   add_executable(lv2_transport_test tests/lv2_transport_test.cpp)
   target_link_libraries(lv2_transport_test PRIVATE sonore_sdk)
@@ -1355,12 +2202,60 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   target_link_libraries(lv2_bypass_test PRIVATE sonore_sdk)
   target_include_directories(lv2_bypass_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
   add_test(NAME lv2_bypass COMMAND lv2_bypass_test)
+  # A page's half of an LV2 interface, with no window.
+  add_executable(lv2_page_test tests/lv2_page_test.cpp)
+  target_link_libraries(lv2_page_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_page_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  if(UNIX)
+    target_link_libraries(lv2_page_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  add_test(NAME lv2_page COMMAND lv2_page_test)
+  # Inputs a host put in the memory of outputs, which LV2 lets it.
+  add_executable(lv2_shared_buffers_test tests/lv2_shared_buffers_test.cpp)
+  target_link_libraries(lv2_shared_buffers_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_shared_buffers_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_shared_buffers COMMAND lv2_shared_buffers_test)
+  # A session opened where the sample's folder is not.
+  add_executable(lv2_state_files_test tests/lv2_state_files_test.cpp)
+  target_link_libraries(lv2_state_files_test PRIVATE sonore_sdk)
+  target_include_directories(lv2_state_files_test PRIVATE "${SONORE_SDK_DIR}/third_party/lv2/include")
+  add_test(NAME lv2_state_files COMMAND lv2_state_files_test)
   add_test(NAME lv2_midi_effect COMMAND lv2_host_test
            "$<TARGET_FILE_DIR:SonoreMidiGateLV2>/SonoreMidiGateLV2.lv2" --expect-midi-in)
 
   # The GUI probe's page drives a parameter on load, so this test fails unless
   # the ENTIRE bridge works: a silently blank webview passes every contract
-  # check but not this one. Windows only for now: it is the only backend.
+  # check but not this one. Windows here, and Linux below on an X server.
+  if(SONORE_GUI AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND X11_FOUND)
+    # In a folder of its own: the tests that scan are counting examples.
+    sonore_add_clap(SonoreWebProbe SOURCES examples/guiprobe/plugin.cpp)
+    sonore_add_vst3(SonoreWebProbeVST3 SOURCES examples/guiprobe/plugin.cpp)
+    sonore_add_lv2(SonoreWebProbeLV2 SOURCES examples/guiprobe/plugin.cpp)
+    set_target_properties(SonoreWebProbe SonoreWebProbeVST3 SonoreWebProbeLV2 PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web"
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web")
+    add_executable(web_editor_x11_test tests/web_editor_x11_test.cpp)
+    target_link_libraries(web_editor_x11_test PRIVATE sonore_sdk ${X11_X11_LIB} ${CMAKE_DL_LIBS})
+    target_include_directories(web_editor_x11_test PRIVATE ${X11_X11_INCLUDE_PATH}
+      "${SONORE_SDK_DIR}/third_party/vst3" "${SONORE_SDK_DIR}/third_party/lv2/include")
+    add_test(NAME web_editor_x11 COMMAND web_editor_x11_test
+             $<TARGET_FILE:SonoreWebProbe> $<TARGET_FILE:SonoreWebProbeVST3>
+             $<TARGET_FILE_DIR:SonoreWebProbeLV2>/SonoreWebProbeLV2.lv2
+             $<TARGET_FILE:SonoreWebFolderOne> $<TARGET_FILE:SonoreWebFolderTwo>)
+    # Two plugins whose page is a folder, for one host to open both.
+    foreach(_n One Two)
+      sonore_add_clap(SonoreWebFolder${_n} SOURCES tests/web_folder_fixture.cpp)
+      sonore_add_ui(SonoreWebFolder${_n} DIR tests/data/ui_served ENTRY index.html)
+      set_target_properties(SonoreWebFolder${_n} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/web")
+    endforeach()
+    target_compile_definitions(SonoreWebFolderTwo PRIVATE SONORE_TEST_SECOND=1)
+    # And the page a program of its own shows.
+    sonore_add_standalone(standalone_page_x11_test SOURCES tests/standalone_page_x11_test.cpp)
+    target_link_libraries(standalone_page_x11_test PRIVATE ${X11_X11_LIB})
+    target_include_directories(standalone_page_x11_test PRIVATE ${X11_X11_INCLUDE_PATH})
+    add_test(NAME standalone_page COMMAND standalone_page_x11_test)
+  endif()
   if(SONORE_GUI AND WIN32)
     sonore_add_clap(SonoreGuiProbe SOURCES examples/guiprobe/plugin.cpp)
     add_test(NAME clap_gui_bridge
@@ -1413,6 +2308,29 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     add_executable(native_window_test tests/native_window_test.cpp)
     target_link_libraries(native_window_test PRIVATE sonore_sdk gdi32 user32 shell32)
     add_test(NAME native_window COMMAND native_window_test)
+  endif()
+
+  # Its mirror on a Mac: AppKit's own events, handed to a view in a window that
+  # is never put on the screen. It skips loudly where there is no desktop.
+  if(APPLE AND NOT IOS)
+    add_executable(cocoa_window_test tests/cocoa_window_test.cpp)
+    target_link_libraries(cocoa_window_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME cocoa_window COMMAND cocoa_window_test)
+    add_executable(opengl_mac_test tests/opengl_mac_test.cpp)
+    target_link_libraries(opengl_mac_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME opengl_mac COMMAND opengl_mac_test)
+    add_executable(nsview_embed_test tests/nsview_embed_test.cpp)
+    target_link_libraries(nsview_embed_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME nsview_embed COMMAND nsview_embed_test)
+    add_executable(desktop_window_cocoa_test tests/desktop_window_cocoa_test.cpp)
+    target_link_libraries(desktop_window_cocoa_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME desktop_window_cocoa COMMAND desktop_window_cocoa_test)
+    # A bundle, since only one has notifications.
+    add_executable(tray_cocoa_test MACOSX_BUNDLE tests/tray_cocoa_test.cpp)
+    set_target_properties(tray_cocoa_test PROPERTIES
+      MACOSX_BUNDLE_GUI_IDENTIFIER com.sonore.test.tray MACOSX_BUNDLE_BUNDLE_NAME SonoreTrayTest)
+    target_link_libraries(tray_cocoa_test PRIVATE sonore_sdk "-framework Cocoa")
+    add_test(NAME tray_cocoa COMMAND tray_cocoa_test)
   endif()
 
   # ── Warning-clean at the level a seller's project may build at ────────────
@@ -1479,10 +2397,28 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # tests starved them of the CPU they were measuring and failed them while
   # alone they passed every time: RUN_SERIAL keeps ctest from starting
   # anything else beside them.
-  foreach(_serial audio_sources gui_infra modules editor_soak lv2_ui_bridge wasapi_lost
-                  licence_overlay webview_page webview_fallback)
+  foreach(_serial audio_sources gui_infra modules editor_soak editor_reload lv2_ui_bridge wasapi_lost
+                  video_device_lost
+                  licence_overlay licensed_editor webview_page webview_crash webview_fallback
+                  # These share one X screen, and a window over another is in
+                  # its picture and takes its clicks.
+                  clap_x11_editor clap_editor_clock vst3_x11_editor host_x11_editor lv2_x11_ui xembed x11_window desktop_window_x11)
     if(TEST ${_serial})
       set_tests_properties(${_serial} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+  endforeach()
+  # These open windows on that screen too, and only need to take turns: what
+  # else runs beside them has none.
+  # midi_stack writes to the machine's first MIDI port, which on a Mac is the
+  # one core_midi has just made and is reading.
+  foreach(_midi midi_stack core_midi)
+    if(TEST ${_midi})
+      set_tests_properties(${_midi} PROPERTIES RESOURCE_LOCK midi)
+    endif()
+  endforeach()
+  foreach(_windowed web_editor_x11 opengl page_presets standalone_editor standalone_page)
+    if(TEST ${_windowed})
+      set_tests_properties(${_windowed} PROPERTIES RESOURCE_LOCK screen)
     endif()
   endforeach()
 endif()
@@ -1526,7 +2462,6 @@ endif()
 # to use the SDK was a git checkout beside your own code, which is how the
 # build farm uses it and is not how a stranger expects a library to arrive.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
   install(TARGETS sonore_sdk EXPORT SonoreSDKTargets)
   install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")

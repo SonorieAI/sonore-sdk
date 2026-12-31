@@ -168,8 +168,8 @@ public:
     if (!thumbnails_.loadThumb(next->thumbnail, key)) {
       // Straight from the decoded samples, interleaved as they came: pulling
       // them apart into a vector per channel first was most of the cost.
-      next->thumbnail.buildInterleaved(next->data.samples.data(), next->data.numChannels,
-                                       next->data.numFrames(), 2048);
+      next->thumbnail.buildFromInterleaved(next->data.samples.data(), next->data.numFrames(),
+                                           next->data.numChannels, 2048);
       thumbnails_.storeThumb(next->thumbnail, key);
     }
 
@@ -373,7 +373,7 @@ private:
   void browse() {
     const std::string folder = settings_ ? settings_->getValue("lastFolder") : std::string();
     const std::vector<sonore::FileFilter> filters = {
-        {"Audio files", "*.wav;*.aiff;*.aif;*.flac;*.mp3;*.ogg;*.m4a;*.aac;*.wma"}, {"All files", "*.*"}};
+        {"Audio files", "*.wav;*.w64;*.aiff;*.aif;*.caf;*.flac;*.mp3;*.ogg;*.m4a;*.aac;*.wma"}, {"All files", "*.*"}};
     void* window = nullptr;
     if (gfx::TopLevelWindow* top = gfx::TopLevelWindow::findTopLevelWindowFor(this))
       window = top->getWindowHandle();

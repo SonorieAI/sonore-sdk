@@ -199,18 +199,52 @@ int main() {
     if (sized) sized->destroy(sized);
   }
 
+  // The menu the host opens for a page, where the click was: in the window's
+  // pixels, which above 100% are not the page's.
+  {
+    static int menuX = -1, menuY = -1;
+    static const clap_host_context_menu_t kMenu = {
+        [](const clap_host_t*, const clap_context_menu_target_t*, const clap_context_menu_builder_t*) { return true; },
+        [](const clap_host_t*, const clap_context_menu_target_t*, clap_id) { return true; },
+        [](const clap_host_t*) { return true; },
+        [](const clap_host_t*, const clap_context_menu_target_t*, int32_t, int32_t x, int32_t y) {
+          menuX = x;
+          menuY = y;
+          return true;
+        }};
+    clap_host_t menuHost = kHost;
+    menuHost.get_extension = [](const clap_host_t*, const char* id) -> const void* {
+      return std::strcmp(id, CLAP_EXT_CONTEXT_MENU) == 0 ? &kMenu : nullptr;
+    };
+    const clap_plugin_t* shown = factory->create_plugin(factory, &menuHost, desc->id);
+    shown->init(shown);
+    sonore::clapwrap::Instance* face = sonore::clapwrap::self(shown);
+    face->guiScale = 1.5;
+    sonore::BridgeMessage message;
+    message.kind = sonore::BridgeMessage::Kind::ContextMenu;
+    message.index = 0;
+    message.x = 400;
+    message.y = 200;
+    sonore::clapwrap::guiOnMessage(face, message);
+    std::snprintf(line, sizeof(line), "a page's menu at 400, 200 opens at 600, 300 of a window at 150%% (%d, %d)", menuX, menuY);
+    check(menuX == 600 && menuY == 300, line);
+    shown->destroy(shown);
+  }
+
   // What every instance of every plugin holds before its DSP: the trim's DSP
   // is one smoother, so this is the wrapper's own Instance. Its two
   // MidiBuffers were 37 KB of the 66 while a MidiMessage was three ints; a
   // bound with room to spare, so it fails on a regrowth and not on a field.
   // 60 KB since the host's notes joined it -- their names in and out
   // (NoteIdBuffer), their modulation (ParamModBuffer) and its totals, about
-  // 5 KB in all -- with the same room left for the next field.
+  // 5 KB in all -- with the same room left for the next field. 68 KB since
+  // the MPE decoder keeps where each key's bend was when it came up under a
+  // pedal (4 KB) and a block has the host's chokes beside its names (1.7 KB).
   {
     char sized[160];
-    std::snprintf(sized, sizeof(sized), "the wrapper's Instance is %zu bytes (MidiBuffer %zu), under 60 KB",
+    std::snprintf(sized, sizeof(sized), "the wrapper's Instance is %zu bytes (MidiBuffer %zu), under 68 KB",
                   sizeof(sonore::clapwrap::Instance), sizeof(sonore::MidiBuffer));
-    check(sizeof(sonore::clapwrap::Instance) < 60 * 1024 && sizeof(sonore::MidiBuffer::Entry) == 8,
+    check(sizeof(sonore::clapwrap::Instance) < 68 * 1024 && sizeof(sonore::MidiBuffer::Entry) == 8,
           sized);
   }
   clap_entry.deinit();

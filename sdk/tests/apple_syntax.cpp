@@ -24,5 +24,7 @@ int main() {
   auto outs = sonore::standalone::CoreAudioOutput::listDevices();
   auto ins = sonore::midiin::Device::listDevices();
   auto midiOuts = sonore::midiout::Device::enumerate();
-  return (int) (outs.size() + ins.size() + midiOuts.size());
+  sonore::midiout::Device midiOut;
+  const uint8_t sysex[3] = {0xF0, 1, 0xF7};
+  return (int) midiOut.sendSysex(sysex, 3, 0.0) + (int) (outs.size() + ins.size() + midiOuts.size());
 }

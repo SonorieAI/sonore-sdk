@@ -51,6 +51,8 @@
 // else.
 #pragma once
 
+#include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "bitmap.h"
@@ -60,6 +62,22 @@
 
 namespace sonore {
 namespace gfx {
+
+/**
+ * What one open window delivers input through, and whether it is still open.
+ *
+ * Everything a window is told ends in the plugin's code, and that code may close
+ * the window: a Close button, a key, a menu choice that rebuilds the editor. The
+ * router is then in the middle of the very call that did it. So a peer holds
+ * this while it delivers something, which keeps the router until the call is
+ * back, and looks at `open` before touching anything of its own -- the peer may
+ * have been destroyed with the window.
+ */
+struct WindowSession {
+  explicit WindowSession(Component& root) : router(root) {}
+  MouseRouter router;
+  bool open = true;
+};
 
 /**
  * A window peer's backing store: the device-pixel bitmap, the scale, and the
@@ -240,18 +258,21 @@ public:
     if (!content_ || bitmap_.isEmpty()) return changed_;
 
     if (fullRepaintNeeded_) {
+      // Forgotten before anything paints, not after: a component that asks
+      // for its next frame while it draws this one means the next one.
+      fullRepaintNeeded_ = false;
+      content_->clearDamage();
       Graphics g(bitmap_);
       g.fillAll(ground_);
       g.addTransform(Transform::scaling(scale_, scale_));
       content_->paintTree(g);
-      fullRepaintNeeded_ = false;
-      content_->clearDamage();
       changed_.push_back(bitmap_.bounds());
       return changed_;
     }
 
     const RectangleList damage = content_->damage();
     if (damage.isEmpty()) return changed_;
+    content_->clearDamage(); // before, as above
 
     {
       Graphics g(bitmap_);
@@ -287,8 +308,6 @@ public:
         content_->paintTree(g, one);
       }
     }
-    content_->clearDamage();
-
     for (const Rect& r : damage.rects()) {
       const PixelRect device = deviceRectFor(r);
       if (!device.isEmpty()) changed_.push_back(device);
@@ -331,6 +350,57 @@ private:
   size_t heldPixels_ = 0;
   bool fullRepaintNeeded_ = true;
 };
+
+namespace detail {
+
+/** The windows this module's peers have open, by their native handles: what a
+ *  component with a native window of its own (native_embed.h) asks about the
+ *  one it is put into. Looked up by handle and never read out of a window,
+ *  which may be the host's, or another plugin's built with another version. */
+struct OpenPeer {
+  void* handle;
+  const Backing* backing;
+};
+inline std::vector<OpenPeer>& openPeers() {
+  static std::vector<OpenPeer> open;
+  return open;
+}
+inline void peerOpened(void* handle, const Backing& backing) { openPeers().push_back({handle, &backing}); }
+
+/** What the window with this handle is drawn at, the host's scale included. 0
+ *  for one that is not a peer of this module's. */
+inline float peerScale(void* handle) {
+  for (const OpenPeer& p : openPeers())
+    if (p.handle == handle) return p.backing->scale();
+  return 0.0f;
+}
+
+/** Things that must take their native windows OUT of a peer's window before
+ *  it is destroyed -- the embedded native views. Destroying a window
+ *  destroys its children, and a foreign HWND or an ActiveX site parented to
+ *  the peer is not the peer's to destroy: a frame remade by setResizable
+ *  took the caller's window with it. Called with the peer's own handle. */
+using DetachHook = void (*)(void* peerWindow);
+inline std::vector<DetachHook>& detachHooks() {
+  static std::vector<DetachHook> hooks;
+  return hooks;
+}
+inline void addDetachHook(DetachHook hook) {
+  std::vector<DetachHook>& hooks = detachHooks();
+  if (std::find(hooks.begin(), hooks.end(), hook) == hooks.end()) hooks.push_back(hook);
+}
+
+/** A peer is about to destroy its window. */
+inline void peerClosing(void* handle) {
+  std::vector<OpenPeer>& open = openPeers();
+  open.erase(std::remove_if(open.begin(), open.end(), [&](const OpenPeer& p) { return p.handle == handle; }),
+             open.end());
+  // Over a copy: a hook is free to register another.
+  const std::vector<DetachHook> hooks = detachHooks();
+  for (DetachHook hook : hooks) hook(handle);
+}
+
+} // namespace detail
 
 } // namespace gfx
 } // namespace sonore

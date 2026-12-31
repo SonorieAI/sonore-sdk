@@ -59,6 +59,7 @@
 
 #include "broadcaster.h"
 #include "file_dialog.h"
+#include "path_io.h"
 #include "recent_files.h"
 
 #if defined(_WIN32)
@@ -118,7 +119,7 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   Class stringClass = objc_getClass("NSString");
   if (!alertClass || !stringClass) return -1;
   auto ns = [stringClass](const std::string& s) {
-    return objcCall<id>((id) stringClass, "stringWithUTF8String:", s.c_str());
+    return objcCall<id>((id) stringClass, "stringWithUTF8String:", pathio::wellFormedUtf8(s).c_str());
   };
   id alert = objcCall<id>(objcCall<id>((id) alertClass, "alloc"), "init");
   if (!alert) return -1;
@@ -135,9 +136,9 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
 #elif defined(__linux__)
   // GTK at run time, as file_dialog.h loads it: a hard link would stop the
   // application starting at all on a machine without GTK.
+  if (sonore::gtk::anotherGtkIsLoaded()) return -1;
   void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_GLOBAL);
   if (!gtk) return -1;
-  using InitCheckFn = int (*)(int*, char***);
   using MessageNewFn = void* (*) (void*, int, int, int, const char*, ...);
   using AddButtonFn = void* (*) (void*, const char*, int);
   using SetTitleFn = void (*)(void*, const char*);
@@ -145,7 +146,6 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   using DestroyFn = void (*)(void*);
   using PendingFn = int (*)();
   using IterateFn = int (*)(int);
-  auto initCheck = (InitCheckFn) dlsym(gtk, "gtk_init_check");
   auto messageNew = (MessageNewFn) dlsym(gtk, "gtk_message_dialog_new");
   auto addButton = (AddButtonFn) dlsym(gtk, "gtk_dialog_add_button");
   auto setTitle = (SetTitleFn) dlsym(gtk, "gtk_window_set_title");
@@ -156,13 +156,14 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
   if (!messageNew || !addButton || !run || !destroy) return -1;
   // Harmless when GTK is already running; without it, the first dialog of a
   // program that never touched GTK crashes inside gtk_message_dialog_new.
-  if (initCheck && !initCheck(nullptr, nullptr)) return -1;
+  if (!sonore::gtk::start(gtk, false)) return -1;
   // GTK_DIALOG_MODAL = 1; GTK_MESSAGE_INFO 0, WARNING 1, QUESTION 2;
   // GTK_BUTTONS_NONE = 0, so the buttons are ours, with our labels.
   const int messageType = kind == Kind::information ? 0 : (kind == Kind::warning ? 1 : 2);
-  void* dialog = messageNew(nullptr, 1, messageType, 0, "%s", message.c_str());
+  void* dialog = messageNew(nullptr, 1, messageType, 0, "%s",
+                            pathio::wellFormedUtf8(message).c_str()); // a file name need not be, and GTK shows none of it then
   if (!dialog) return -1;
-  if (setTitle) setTitle(dialog, title.c_str());
+  if (setTitle) setTitle(dialog, pathio::wellFormedUtf8(title).c_str());
   for (size_t i = 0; i < labels.size(); ++i) addButton(dialog, labels[i].c_str(), (int) i + 1);
   const int response = run(dialog);
   destroy(dialog);
@@ -177,15 +178,15 @@ inline int ask(Kind kind, const std::string& title, const std::string& message,
 #endif
 }
 
-inline bool hasExtension(const std::string& path) {
-  const size_t slash = path.find_last_of("/\\");
-  const size_t dot = path.find_last_of('.');
-  return dot != std::string::npos && (slash == std::string::npos || dot > slash + 1);
+/** The path with the document's extension if it has none, by the save
+ *  dialog's own rule (ensureExtension): "Mix v1.2" has none. */
+inline std::string withExtension(const std::string& path, const std::string& extension) {
+  if (extension.empty()) return path;
+  return ensureExtension(path, {extension[0] == '.' ? extension.substr(1) : extension});
 }
 
-inline std::string withExtension(const std::string& path, const std::string& extension) {
-  if (extension.empty() || hasExtension(path)) return path;
-  return path + (extension[0] == '.' ? extension : "." + extension);
+inline bool hasExtension(const std::string& path, const std::string& extension) {
+  return withExtension(path, extension.empty() ? std::string(".x") : extension) == path;
 }
 
 inline std::string parentOf(const std::string& path) {
@@ -207,13 +208,11 @@ inline std::string legalFileName(const std::string& title) {
 }
 
 /** "Song.mix", or if that exists "Song (2).mix", "Song (3).mix"... */
-inline std::string nonexistentSibling(const std::string& path) {
+inline std::string nonexistentSibling(const std::string& path, const std::string& extension) {
   if (!detail::recent::pathExists(path)) return path;
-  const size_t slash = path.find_last_of("/\\");
-  const size_t dot = path.find_last_of('.');
-  const bool hasDot = dot != std::string::npos && (slash == std::string::npos || dot > slash + 1);
-  const std::string stem = hasDot ? path.substr(0, dot) : path;
-  const std::string ext = hasDot ? path.substr(dot) : std::string();
+  const size_t dot = hasExtension(path, extension) ? path.find_last_of('.') : path.size();
+  const std::string stem = path.substr(0, dot);
+  const std::string ext = path.substr(dot);
   for (int n = 2; n < 10000; ++n) {
     const std::string candidate = stem + " (" + std::to_string(n) + ")" + ext;
     if (!detail::recent::pathExists(candidate)) return candidate;
@@ -460,16 +459,18 @@ protected:
   /** Called after every successful load and save. Default: remember it, and
    *  put it at the top of the attached recent list. */
   virtual void setLastDocumentOpened(const std::string& file) {
-    lastOpened_ = file;
-    if (recentFiles_) recentFiles_->addFile(file);
-    if (registerNatively_) RecentlyOpenedFilesList::registerRecentFileNatively(file);
+    // A copy: `file` may be an entry of the list, and addFile moves those.
+    const std::string opened = file;
+    lastOpened_ = opened;
+    if (recentFiles_) recentFiles_->addFile(opened);
+    if (registerNatively_) RecentlyOpenedFilesList::registerRecentFileNatively(opened);
   }
 
   /** The name a Save As offers. Default: with the extension, and numbered
    *  if that file already exists. */
   virtual std::string getSuggestedSaveAsFile(const std::string& defaultFile) {
     return detail::docprompt::nonexistentSibling(
-        detail::docprompt::withExtension(defaultFile, fileExtension_));
+        detail::docprompt::withExtension(defaultFile, fileExtension_), fileExtension_);
   }
 
   // ── The questions (hooks) ─────────────────────────────────────────────────
@@ -551,7 +552,9 @@ private:
 
   std::string quoted(const std::string& s) const { return "\"" + s + "\""; }
 
-  void loadFromImpl(std::shared_ptr<Flow> flow, const std::string& file,
+  /** `file` by value: an entry of the recent list, say, moves before the last
+   *  use of it. */
+  void loadFromImpl(std::shared_ptr<Flow> flow, std::string file,
                     bool showMessageOnFailure, std::function<void(Result)> done) {
     if (!flow->live()) return;
     const std::string oldFile = documentFile_;
@@ -559,6 +562,7 @@ private:
     Result result = Result::fail("The file doesn't exist");
     if (!file.empty() && detail::recent::pathExists(file) && !isDirectoryPath(file)) {
       result = loadDocument(file);
+      if (!flow->live()) return;
       if (result.wasOk()) {
         setChangedFlag(false);
         setLastDocumentOpened(file);
@@ -572,6 +576,9 @@ private:
     if (showMessageOnFailure)
       showFailure("Failed to open file...", "There was an error while trying to load the file:\n" +
                                                 file + "\n\n" + result.getErrorMessage());
+    // The box runs the program's messages while it is up, and one of them may
+    // have closed the window this document was in.
+    if (!flow->live()) return;
     if (done) done(result);
   }
 
@@ -625,18 +632,20 @@ private:
           if (done) done(userCancelledSave);
           return;
         }
-        writeTo(newFile, showMessageOnFailure, done);
+        writeTo(flow, newFile, showMessageOnFailure, done);
       });
       return;
     }
-    writeTo(newFile, showMessageOnFailure, std::move(done));
+    writeTo(flow, newFile, showMessageOnFailure, std::move(done));
   }
 
-  void writeTo(const std::string& newFile, bool showMessageOnFailure,
+  /** `newFile` by value, as in loadFromImpl. */
+  void writeTo(std::shared_ptr<Flow> flow, std::string newFile, bool showMessageOnFailure,
                std::function<void(SaveResult)> done) {
     const std::string oldFile = documentFile_;
     documentFile_ = newFile;
     const Result result = saveDocument(newFile);
+    if (!flow->live()) return;
     if (result.wasOk()) {
       setChangedFlag(false);
       setLastDocumentOpened(newFile);
@@ -652,6 +661,7 @@ private:
       showFailure("Error writing to file...", "An error occurred while trying to save " +
                                                   quoted(getDocumentTitle()) + " to the file:\n" +
                                                   newFile + "\n\n" + result.getErrorMessage());
+    if (!flow->live()) return; // closed while the box was up, as in loadFromImpl
     sendChangeMessage();
     if (done) done(failedToWriteToFile);
   }

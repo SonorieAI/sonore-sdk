@@ -12,6 +12,7 @@
 // And its third, with an interface, talks to that interface in atoms both
 // ways, through the host.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include <sonore/graph.h>
 #include <sonore/host.h>
 
 #if defined(_WIN32)
@@ -119,7 +121,7 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
     [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
       atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
     [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
-      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 2 ] .
+      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 4 ] .
 )TTL");
   check(!bundle.empty(), "a bundle for the atom fixture is written");
   if (bundle.empty()) return;
@@ -143,6 +145,28 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
       plugin->process(io, &note);
       const int echoed = plugin->producedMidi().getNumEvents();
       check(echoed == 1, "a plugin echoing a note hands back one note");
+      // SysEx was sent neither way, a program change went out a byte too long
+      // and came back, at its own two, not at all.
+      {
+        sonore::MidiBuffer mixed;
+        const uint8_t dump[] = {0xF0, 0x7D, 1, 2, 3, 4, 5, 6, 0xF7};
+        mixed.addEvent(sonore::MidiMessage(0xC1, 42, 0), 3);
+        mixed.addSysex(dump, sizeof(dump), 10);
+        mixed.addEvent(sonore::MidiMessage::noteOn(0, 61, 90), 20);
+        plugin->process(io, &mixed);
+        const sonore::MidiBuffer& back = plugin->producedMidi();
+        const bool whole = back.getNumSysex() == 1 && back.sysexBegin()->length == sizeof(dump) &&
+                           back.sysexBegin()->samplePosition == 10 &&
+                           std::memcmp(back.sysexData(*back.sysexBegin()), dump, sizeof(dump)) == 0;
+        int program = -1;
+        for (const auto& e : back)
+          if (e.message.isProgramChange()) program = e.message.getProgramChangeNumber();
+        char text[200];
+        std::snprintf(text, sizeof(text), "SysEx goes in and comes back whole (%d back), and a program change is "
+                      "its two bytes (number %d back; %s bytes heard, 14 sent)", back.getNumSysex(), program,
+                      var("SONORE_LV2_ATOMS_MIDI_BYTES").c_str());
+        check(whole && program == 42 && back.getNumEvents() == 2 && var("SONORE_LV2_ATOMS_MIDI_BYTES") == "14", text);
+      }
 
       // A caller's MidiBuffer does not know how long the block is, and may
       // hold positions at or past its end. CLAP moved such an event inside;
@@ -174,6 +198,14 @@ static void checkAtomOutput(const std::string& fixtureBundle) {
       std::snprintf(line, sizeof(line), "a sequence claiming more than its buffer is not walked "
                     "past it (%d events taken)", claimed);
       check(claimed <= 1, line);
+
+      // The plugin's own word that there is something to save.
+      const bool before = plugin->takeStateDirty();
+      plugin->setParameterValue(mode, 4.0);
+      plugin->process(io, nullptr);
+      const bool said = plugin->takeStateDirty();
+      check(!before && said && !plugin->takeStateDirty() && plugin->producedMidi().getNumEvents() == 0,
+            "a state:StateChanged is the host's cue to save, once, and no MIDI");
       plugin->release();
     }
   }
@@ -255,6 +287,29 @@ static void checkEditorHearsOutputs(const std::string& fixtureBundle) {
 <urn:sonore:test:lv2-atoms#ui> a UITYPE ; ui:binary <BINARY> .
 )TTL";
   ttl.replace(ttl.find("UITYPE"), 6, uiType);
+  // The three places an interface may name its binary. ui:binary is "redundant
+  // and deprecated: new UIs should use lv2:binary instead, however hosts must
+  // still support ui:binary"; and the rest of it may be in a file of its own.
+  for (const char* where : {"ui:binary <BINARY>", "lv2:binary <BINARY>",
+                            "<http://www.w3.org/2000/01/rdf-schema#seeAlso> <ui.ttl>"}) {
+    std::string named = ttl;
+    named.replace(named.find("ui:binary <BINARY>"), 18, where);
+    const std::string dir = writeBundle(fixtureBundle, "sonore-lv2-uibinary", named);
+    std::string file;
+    for (const auto& entry : fs::directory_iterator(fs::u8path(dir)))
+      if (entry.path().extension() != ".ttl") file = entry.path().filename().u8string();
+    std::ofstream(fs::u8path(dir) / "ui.ttl", std::ios::binary)
+        << "<urn:sonore:test:lv2-atoms#ui> <http://lv2plug.in/ns/lv2core#binary> <" << file << "> .\n";
+    const auto described = sonore::host::describeFile(dir);
+    int window = 0;
+    {
+      auto one = described.size() == 1 ? sonore::host::loadPlugin(described.front()) : nullptr;
+      const bool opens = one && one->hasEditor() && one->prepare(48000.0, 64, 2) && one->openEditor(&window);
+      const std::string what = std::string("an interface opens whose binary is ") + where;
+      check(opens, what.c_str());
+    }
+    removeBundle(dir);
+  }
   const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-ui", ttl);
   {
     const auto found = sonore::host::describeFile(bundle);
@@ -284,6 +339,53 @@ static void checkEditorHearsOutputs(const std::string& fixtureBundle) {
                     var("SONORE_LV2_UI_PORT2").c_str());
       check(var("SONORE_LV2_UI_PORT2") == "1000", line);
       plugin->closeEditor();
+
+      // The features a window is offered: that it will be idled, its ports by
+      // name, and the marks of a gesture, which the caller had from CLAP and
+      // VST3 and not from here.
+      const auto edited = [&] {
+        std::vector<sonore::host::ParamEdit> edits;
+        plugin->drainParameterEdits(edits);
+        std::string text;
+        for (const auto& e : edits)
+          if (e.index == mode)
+            text += e.kind == sonore::host::ParamEdit::Kind::kGestureBegin ? "(" :
+                    e.kind == sonore::host::ParamEdit::Kind::kGestureEnd   ? ")" : "v";
+        return text;
+      };
+      edited();
+      setVar("SONORE_LV2_UI_TOUCH", "1");
+      const bool again = plugin->openEditor(&parent);
+      const std::string during = edited();
+      plugin->closeEditor();
+      const std::string after = edited();
+      clearVar("SONORE_LV2_UI_TOUCH");
+      const std::string given = var("SONORE_LV2_UI_FEATURES");
+      std::snprintf(line, sizeof(line), "an interface is told it is idled, finds its ports by name (\"%s\")", given.c_str());
+      check(again && given == "idle mode=2 none touch", line);
+      std::snprintf(line, sizeof(line), "...and its gestures reach the caller: %s, and closed while held, %s",
+                    during.c_str(), after.c_str());
+      check(during == "(v)(" && after == ")", line);
+
+#if !defined(_WIN32) // where a host reads a window's size, and this one has none
+      // An interface that takes another size than the one asked for, and says
+      // so from inside the call: the answer was written over with the request.
+      setVar("SONORE_LV2_UI_SIZED", "1");
+      uint32_t w = 0, h = 0;
+      const bool sized = plugin->openEditor(&parent) && plugin->editorSize(w, h) && w == 400 && h == 300;
+      const bool took = plugin->setEditorSize(500, 350) && plugin->editorSize(w, h);
+      check(sized && took && w == 500 && h == 350, "an interface opens at its size and takes another");
+      const bool nearest = plugin->setEditorSize(1000, 500) && plugin->editorSize(w, h);
+      std::snprintf(line, sizeof(line), "asked for 1000x500, one that says 800x500 is that (%ux%u)", w, h);
+      check(nearest && w == 800 && h == 500, line);
+      const bool refused = !plugin->setEditorSize(13, 13) && plugin->editorSize(w, h);
+      check(refused && w == 800 && h == 500, "...and one that refuses stays as it was");
+      plugin->closeEditor();
+      const bool kept = plugin->openEditor(&parent) && plugin->editorSize(w, h);
+      check(kept && w == 800 && h == 500, "...also closed and opened again");
+      plugin->closeEditor();
+      clearVar("SONORE_LV2_UI_SIZED");
+#endif
       plugin->release();
     }
   }
@@ -664,7 +766,7 @@ static void checkHostWorker(const std::string& fixtureBundle) {
   // every length from 0 to 40 bytes through 100 bytes of room, each one
   // checked whole, and one too long for the room refused.
   {
-    sonore::host::HostLv2WorkRing ring;
+    sonore::host::detail::HostLv2WorkRing ring;
     ring.allocate(100);
     std::vector<uint8_t> out(ring.capacity());
     int whole = 0, total = 0;
@@ -751,7 +853,9 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
     [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
       atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
     [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
-      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1000 ] ,
+      lv2:default 0 ; lv2:minimum 0 ; lv2:maximum 1000 ;
+      lv2:portProperty <http://lv2plug.in/ns/ext/port-props#notAutomatic> ,
+        <http://lv2plug.in/ns/ext/port-props#notOnGUI> ] ,
     [ a lv2:OutputPort , lv2:ControlPort ; lv2:index 3 ; lv2:symbol "lv2_latency" ;
       lv2:name "Latency" ; lv2:designation lv2:latency ;
       lv2:portProperty lv2:reportsLatency , lv2:integer ] ,
@@ -779,6 +883,9 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
     std::snprintf(line, sizeof(line), "...and lists only the plugin's own control (%s)",
                   names.c_str());
     check(plugin && plugin->numParameters() == 1, line);
+    check(mode >= 0 && !plugin->parameter(mode).automatable && plugin->parameter(mode).hidden &&
+              !plugin->parameter(mode).readOnly,
+          "...which its bundle says is not for automation, nor to be shown");
     if (ready) {
       plugin->setParameterValue(mode, 512.0);
       std::vector<float> l(64, 0.0f), r(64, 0.0f);
@@ -797,6 +904,213 @@ static void checkDesignatedPorts(const std::string& fixtureBundle) {
       plugin->release();
     }
   }
+  removeBundle(bundle);
+}
+
+/** A file in a plugin's state. LV2's own example sampler, and the convolvers
+ *  and samplers written after it, save and restore one only through
+ *  state:mapPath, which this host did not have: the session was said to be
+ *  saved, and the sample was not in it. */
+static void checkStateFiles(const std::string& fixtureBundle) {
+  std::printf("── A file in an LV2 plugin's state ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-files", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<urn:sonore:test:lv2-files> a lv2:Plugin ;
+  doap:name "Sonore LV2 Files Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:requiredFeature state:mapPath ;
+  lv2:extensionData state:interface ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  {
+    const auto found = sonore::host::describeFile(bundle);
+    const auto load = [&] { return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr; };
+    const std::string sample = "/music/kits/snare 1.wav";
+    setVar("SONORE_LV2_FILES_START", sample.c_str());
+    auto plugin = load();
+    std::vector<uint8_t> blob;
+    const bool saved = plugin && plugin->prepare(48000.0, 64, 2) && plugin->saveState(blob);
+    check(saved, "a plugin that requires state:mapPath loads, and saves");
+    setVar("SONORE_LV2_FILES_START", ""); // from here on only a state can say which
+    char line[400];
+    if (saved) {
+      setVar("SONORE_LV2_FILES_NOW", "");
+      plugin->prepare(48000.0, 256, 2);
+      std::snprintf(line, sizeof(line), "prepared again, for other blocks, it has its file (\"%s\")",
+                    var("SONORE_LV2_FILES_NOW").c_str());
+      check(var("SONORE_LV2_FILES_NOW") == sample, line);
+      setVar("SONORE_LV2_FILES_NOW", "");
+      auto reopened = load();
+      const bool restored = reopened && reopened->loadState(blob.data(), blob.size()) &&
+                            reopened->prepare(48000.0, 64, 2);
+      std::snprintf(line, sizeof(line), "...and in the session opened again (\"%s\")",
+                    var("SONORE_LV2_FILES_NOW").c_str());
+      check(restored && var("SONORE_LV2_FILES_NOW") == sample, line);
+      const std::string beside = var("SONORE_LV2_FILES_BESIDE");
+      std::snprintf(line, sizeof(line), "...where a path that does not say where from is in the bundle (\"%s\")",
+                    beside.c_str());
+      check(beside == bundle + "/kits/kick.wav", line);
+    }
+  }
+  removeBundle(bundle);
+}
+
+/** URIDs inside the values of a plugin's state. A choice kept as an atom:URID
+ *  was saved as the number it had, and numbers are handed out in the order
+ *  they are asked for: a session loaded before prepare(), as a graph's is, had
+ *  another choice in it. So had the type of an atom:Vector's elements. */
+static void checkStateIds(const std::string& fixtureBundle) {
+  std::printf("── URIDs in the values of an LV2 plugin's state ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-ids", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<urn:sonore:test:lv2-ids> a lv2:Plugin ;
+  doap:name "Sonore LV2 Ids Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:extensionData state:interface ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  const auto found = sonore::host::describeFile(bundle);
+  const auto load = [&] { return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr; };
+  char line[300];
+  using Bytes = std::vector<uint8_t>;
+  Bytes blob;
+  setVar("SONORE_LV2_IDS_START", "2");
+  setVar("SONORE_LV2_IDS_AHEAD", "0");
+  {
+    auto plugin = load();
+    if (!plugin || !plugin->prepare(48000.0, 64, 2) || !plugin->saveState(blob)) {
+      check(false, "a plugin with URIDs in its state loads, and saves");
+      removeBundle(bundle);
+      return;
+    }
+  }
+  setVar("SONORE_LV2_IDS_START", "0"); // from here on only a state can say which
+  /** What the plugin finds in `state`, loaded before or after prepare(), with
+   *  so many URIs mapped ahead of its own. */
+  const auto opened = [&](const Bytes& state, bool before, const char* ahead) {
+    setVar("SONORE_LV2_IDS_NOW", "nothing");
+    setVar("SONORE_LV2_IDS_AHEAD", ahead);
+    auto plugin = load();
+    const auto take = [&] { return plugin->loadState(state.data(), state.size()); };
+    if (!plugin || (before && !take()) || !plugin->prepare(48000.0, 64, 2) || (!before && !take()))
+      return std::string("refused");
+    return var("SONORE_LV2_IDS_NOW");
+  };
+  const std::string early = opened(blob, true, "0"), late = opened(blob, false, "0"),
+                    others = opened(blob, true, "9"), othersLate = opened(blob, false, "9");
+  std::snprintf(line, sizeof(line), "a choice and what is in a tuple come back, loaded before prepare() (\"%s\") and "
+                "after (\"%s\")", early.c_str(), late.c_str());
+  check(early == "2 same" && late == "2 same", line);
+  std::snprintf(line, sizeof(line), "...and where every URI has another number (\"%s\", \"%s\")", others.c_str(),
+                othersLate.c_str());
+  check(others == "2 same" && othersLate == "2 same", line);
+
+  // Saved again by a plugin that was given it and never prepared, and by one
+  // that was, over and over.
+  {
+    auto held = load();
+    Bytes again;
+    check(held && held->loadState(blob.data(), blob.size()) && held->saveState(again) &&
+              again.size() == blob.size() && opened(again, true, "5") == "2 same",
+          "saved again before there is an instance, it says the same");
+    bool steady = true;
+    for (int i = 0; i < 4; ++i) {
+      setVar("SONORE_LV2_IDS_AHEAD", i % 2 ? "3" : "11");
+      auto plugin = load();
+      steady = steady && plugin && plugin->loadState(again.data(), again.size()) &&
+               plugin->prepare(48000.0, 64, 2) && plugin->saveState(again) && again.size() == blob.size();
+    }
+    check(steady && opened(again, true, "0") == "2 same", "...and so it does after many sessions, no longer than at first");
+  }
+
+  // Through a graph.
+  {
+    using sonore::host::PluginGraph;
+    setVar("SONORE_LV2_IDS_AHEAD", "0");
+    setVar("SONORE_LV2_IDS_START", "1");
+    PluginGraph first, second;
+    first.addNode(load());
+    Bytes session;
+    const bool saved = first.prepare(48000.0, 64, 2) && first.saveState(session);
+    setVar("SONORE_LV2_IDS_START", "0");
+    setVar("SONORE_LV2_IDS_NOW", "nothing");
+    const bool back = saved &&
+                      second.loadState(session.data(), session.size(),
+                                       [&](const sonore::host::PluginDescription&) { return load(); }) &&
+                      second.prepare(48000.0, 64, 2);
+    std::snprintf(line, sizeof(line), "a graph opened again has the plugin's choice (\"%s\")",
+                  var("SONORE_LV2_IDS_NOW").c_str());
+    check(back && var("SONORE_LV2_IDS_NOW") == "1 same", line);
+  }
+
+  // The names of the ids are at the end, after what a build from before them
+  // reads. Without them it is a session from before, and opens as it did.
+  const char symbols[] = {'S', 'Y', 'M', 'B', 0, 0, 0, 0}, mark[] = {'U', 'R', 'I', 'D'};
+  const auto last = std::search(blob.begin(), blob.end(), symbols, symbols + 8);
+  const Bytes older(blob.begin(), last == blob.end() ? last : last + 8);
+  setVar("SONORE_LV2_IDS_AHEAD", "0");
+  check(blob.size() > older.size() + 4 && std::equal(mark, mark + 4, blob.begin() + (ptrdiff_t) older.size()) &&
+            opened(older, false, "0") == "2 same" && opened(older, true, "0") != "refused",
+        "a session from before the names opens as it did");
+  auto plugin = load();
+  bool refused = plugin && plugin->prepare(48000.0, 64, 2);
+  for (size_t cut = older.size() + 4; cut < blob.size(); ++cut)
+    refused = refused && !plugin->loadState(blob.data(), cut);
+  check(refused, "a session cut inside the names is refused");
+  // Damaged anywhere: taken or refused, and nothing read past its end.
+  uint32_t seed = 1;
+  size_t taken = 0;
+  for (int i = 0; plugin && i < 4000; ++i) {
+    Bytes bad = blob;
+    for (int n = 0; n <= i % 3; ++n) {
+      seed = seed * 1664525u + 1013904223u;
+      bad[(seed >> 8) % bad.size()] = (uint8_t) ((seed & 1) ? seed >> 24 : (seed >> 24) % 12);
+    }
+    taken += plugin->loadState(bad.data(), bad.size()) ? 1 : 0;
+  }
+  std::snprintf(line, sizeof(line), "4000 damaged ones are taken or refused (%d taken), and the good one after them",
+                (int) taken);
+  check(plugin && plugin->loadState(blob.data(), blob.size()) && var("SONORE_LV2_IDS_NOW") == "2 same", line);
+  // A tuple in a tuple in a tuple, a hundred thousand deep: a walk that
+  // followed it all the way would run out of stack.
+  {
+    size_t tuple = 0;
+    const std::string kind = "http://lv2plug.in/ns/ext/atom#Tuple";
+    const auto word = [](Bytes& out, uint32_t v) {
+      for (int i = 0; i < 4; ++i) out.push_back((uint8_t) (v >> (8 * i)));
+    };
+    const uint32_t deep = 100000;
+    Bytes nested;
+    word(nested, 0); // no controls
+    word(nested, 1);
+    word(nested, 9);
+    for (const char c : std::string("urn:a:key")) nested.push_back((uint8_t) c);
+    word(nested, (uint32_t) kind.size());
+    nested.insert(nested.end(), kind.begin(), kind.end());
+    word(nested, deep * 8);
+    for (uint32_t i = 1; i <= deep; ++i, ++tuple) {
+      const uint32_t header[2] = {(deep - i) * 8, 7};
+      const auto* h = reinterpret_cast<const uint8_t*>(header);
+      nested.insert(nested.end(), h, h + sizeof(header));
+    }
+    nested.insert(nested.end(), mark, mark + 4);
+    word(nested, 1);
+    word(nested, 7);
+    word(nested, (uint32_t) kind.size());
+    nested.insert(nested.end(), kind.begin(), kind.end());
+    auto fresh = load();
+    Bytes back;
+    check(fresh && fresh->loadState(nested.data(), nested.size()) && fresh->saveState(back) &&
+              back.size() >= tuple * 8,
+          "atoms nested without end are kept as they are");
+  }
+  plugin.reset();
   removeBundle(bundle);
 }
 
@@ -847,14 +1161,18 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
         }
       });
       setVar("SONORE_LV2_STATE_ACTIVATIONS", "0");
-      int loaded = 0;
-      double longest = 0.0;
+      int loaded = 0, resaved = 0;
+      std::vector<double> waits;
       for (int i = 0; i < 40; ++i) {
         const auto start = std::chrono::steady_clock::now();
         if (plugin->loadState(blob.data(), blob.size())) ++loaded;
         const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
-        if (took.count() > longest) longest = took.count();
+        waits.push_back(took.count());
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // An autosave, which the format lets run beside a run() and a work()
+        // but not beside a reset's two calls.
+        std::vector<uint8_t> again;
+        if (plugin->saveState(again)) ++resaved;
       }
       const int before = blocks.load();
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -866,10 +1184,10 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
       char line[240];
       std::snprintf(line, sizeof(line), "40 restores while the audio runs and resets (%d taken, %s seen, "
                     "%s activations), and none of them beside a run(), a work() or a reset's "
-                    "deactivate() and activate() (%s overlaps)", loaded,
+                    "deactivate() and activate(), nor these beside a save() (%s overlaps)", loaded,
                     var("SONORE_LV2_STATE_RESTORES").c_str(), var("SONORE_LV2_STATE_ACTIVATIONS").c_str(),
                     var("SONORE_LV2_STATE_OVERLAPS").c_str());
-      check(loaded == 40 && var("SONORE_LV2_STATE_RESTORES") == "40" &&
+      check(loaded == 40 && resaved == 40 && var("SONORE_LV2_STATE_RESTORES") == "40" &&
                 std::atoi(var("SONORE_LV2_STATE_ACTIVATIONS").c_str()) > 1 &&
                 var("SONORE_LV2_STATE_OVERLAPS") == "0",
             line);
@@ -877,16 +1195,571 @@ static void checkRestoreAlone(const std::string& fixtureBundle) {
       // audio thread that never pauses -- an offline render -- and a worker
       // always busy. Waiting its turn for the instance and the worker's lock,
       // a restore lost every race to a thread that took them straight back:
-      // seconds a load, 168 s for these 40 on a busy machine.
+      // seconds a load, 168 s for these 40 on a busy machine. That was every
+      // one of them, so it is the middle one that is judged: the longest of 40
+      // is whatever else the machine was doing, 180 ms once with nothing wrong.
+      std::sort(waits.begin(), waits.end());
       std::snprintf(line, sizeof(line), "...and none of them waits on the audio thread or the "
-                    "worker (the longest took %.1f ms; its own restore() takes 2)", longest);
-      check(longest < 100.0, line);
+                    "worker (half took %.1f ms or less, the longest %.1f; its own restore() takes 2)",
+                    waits[waits.size() / 2], waits.back());
+      check(waits[waits.size() / 2] < 100.0, line);
       std::snprintf(line, sizeof(line), "...and the audio went on, before and after them (%d blocks, "
                     "%d after the last; %s run by the plugin)", after, after - before,
                     var("SONORE_LV2_STATE_RUNS").c_str());
       check(before > 0 && after > before && std::atoi(var("SONORE_LV2_STATE_RUNS").c_str()) > 1000, line);
     }
   }
+  removeBundle(bundle);
+}
+
+/** A plugin's update may add controls and renumber its ports; a session saved
+ *  before it still opens, each value on the control it was for. */
+static void checkStateAcrossVersions(const std::string& fixtureBundle) {
+  std::printf("\n-- a session across an update of the plugin --\n");
+  const auto load = [&](const char* leaf, const char* controls) {
+    const std::string bundle = writeBundle(fixtureBundle, leaf, std::string(R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-atoms> a lv2:Plugin ;
+  doap:name "Sonore LV2 Versions" ;
+  lv2:binary <BINARY> ;
+  lv2:port )TTL") + controls + " .\n");
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+#define CONTROL(index, symbol, value)                                                            \
+  "[ a lv2:ControlPort , lv2:InputPort ; lv2:index " index " ; lv2:symbol \"" symbol              \
+  "\" ; lv2:name \"" symbol "\" ; lv2:default " value " ; lv2:minimum 0.0 ; lv2:maximum 10.0 ]"
+  auto first = load("sonore-lv2-v1", CONTROL("0", "gain", "1.0") " , " CONTROL("1", "tone", "2.0"));
+  auto second = load("sonore-lv2-v2", CONTROL("0", "drive", "3.0") " , " CONTROL("1", "tone", "2.0") " , "
+                                          CONTROL("2", "gain", "1.0"));
+  auto other = load("sonore-lv2-v3", CONTROL("0", "size", "4.0") " , " CONTROL("1", "decay", "5.0"));
+#undef CONTROL
+  check(first && second && other && first->numParameters() == 2 && second->numParameters() == 3,
+        "two versions of a plugin and a stranger load");
+  if (!first || !second || !other) return;
+  const auto value = [](sonore::host::HostedPlugin& plugin, const std::string& name) {
+    for (int i = 0; i < plugin.numParameters(); ++i)
+      if (plugin.parameter(i).name == name) return plugin.parameterValue(i);
+    return -1.0;
+  };
+  check(first->parameter(0).symbol == "gain" && first->parameter(0).id == 0 &&
+            second->parameter(2).symbol == "gain" && second->parameter(2).id == 2,
+        "a control's symbol is the same in both, where its id is not");
+  first->setParameterValue(0, 7.0);
+  first->setParameterValue(1, 8.0);
+  std::vector<uint8_t> blob;
+  check(first->saveState(blob), "the first saves");
+  second->setParameterValue(0, 9.0);
+  check(second->loadState(blob.data(), blob.size()) && value(*second, "gain") == 7.0 &&
+            value(*second, "tone") == 8.0 && value(*second, "drive") == 3.0,
+        "the second opens that: each value on its own control, and the new one at its default");
+  std::vector<uint8_t> newer;
+  first->setParameterValue(0, 0.0);
+  check(second->saveState(newer) && first->loadState(newer.data(), newer.size()) &&
+            value(*first, "gain") == 7.0 && value(*first, "tone") == 8.0,
+        "...and back in the first, which has no such control");
+  check(!other->loadState(blob.data(), blob.size()) && value(*other, "size") == 4.0,
+        "a plugin none of whose controls it names refuses it");
+
+  // As it was written before there were names: two values and no properties.
+  std::vector<uint8_t> old(blob.begin(), blob.begin() + 16);
+  first->setParameterValue(0, 0.0);
+  check(first->loadState(old.data(), old.size()) && value(*first, "gain") == 7.0 &&
+            value(*first, "tone") == 8.0,
+        "a session from before the names opens as it did");
+  check(!second->loadState(old.data(), old.size()), "...and only where it fits");
+  bool refused = true; // from past the four bytes that say names follow
+  for (size_t cut = 20; cut < blob.size(); ++cut) refused = refused && !first->loadState(blob.data(), cut);
+  check(refused, "a session cut inside the names is refused");
+}
+
+/** The ranges that are fractions of the sample rate, and the ones a bundle
+ *  gives one end of. The atoms plugin again: its meter says what its "mode"
+ *  control was, 0.25 + mode / 8. It also logs as it is made. */
+static void checkRanges(const std::string& fixtureBundle) {
+  std::printf("── LV2 ranges, by the sample rate and with an end missing ──\n");
+  const std::string head = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix midi: <http://lv2plug.in/ns/ext/midi#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix rsz: <http://lv2plug.in/ns/ext/resize-port#> .
+<urn:sonore:test:lv2-atoms> a lv2:Plugin ;
+  doap:name "Sonore LV2 Atoms Fixture" ;
+  lv2:requiredFeature <http://lv2plug.in/ns/ext/log#log> ;
+  lv2:binary <BINARY> ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ;
+             atom:supports midi:MidiEvent ; lv2:index 0 ; lv2:symbol "midi_in" ; lv2:name "MIDI In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; rsz:minimumSize 200001 ;
+      atom:supports midi:MidiEvent ; lv2:index 1 ; lv2:symbol "midi_out" ; lv2:name "MIDI Out" ] ,
+    [ a lv2:OutputPort , lv2:ControlPort ; lv2:index 3 ; lv2:symbol "level" ; lv2:name "Level" ;
+      lv2:minimum 0 ; lv2:maximum 100000 ] ,
+    [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "mode" ; lv2:name "Mode" ;
+)TTL";
+  struct Logged {
+    int warnings = 0;
+    std::string text;
+  } logged;
+  sonore::host::setPluginLog(
+      [](void* context, const char*, sonore::host::PluginLogLevel level, const char* message) {
+        auto* l = static_cast<Logged*>(context);
+        l->warnings += level == sonore::host::PluginLogLevel::kWarning;
+        l->text = message;
+      },
+      &logged);
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  const auto load = [&](const std::string& bundle) {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  /** What the plugin found in its port, by its meter. */
+  const auto heard = [&](sonore::host::HostedPlugin& plugin) {
+    plugin.process(io, nullptr);
+    return (plugin.parameterValue(1) - 0.25) * 8.0;
+  };
+
+  const std::string rate = writeBundle(
+      fixtureBundle, "sonore-lv2-rate",
+      head + "lv2:portProperty lv2:sampleRate ; lv2:default 0.25 ; lv2:minimum 0.0 ; lv2:maximum 0.5 ] .\n");
+  {
+    auto plugin = load(rate);
+    check(plugin && plugin->numParameters() == 2, "a plugin that requires log:log loads");
+    if (plugin && plugin->numParameters() == 2) {
+      const auto& p = plugin->parameter(0);
+      plugin->prepare(44100.0, 64, 2);
+      const double at = heard(*plugin);
+      std::snprintf(line, sizeof(line), "a range that is a fraction of the rate is one: 0.25 of 0 to 0.5 is "
+                    "%.0f of %.0f to %.0f at 44.1 kHz, and the plugin hears %.0f", p.defaultValue, p.minValue,
+                    p.maxValue, at);
+      check(p.minValue == 0.0 && p.maxValue == 22050.0 && p.defaultValue == 11025.0 && at == 11025.0, line);
+      const int room = std::atoi(var("SONORE_LV2_ATOMS_ROOM").c_str());
+      std::snprintf(line, sizeof(line), "an atom port that says it needs 200001 bytes has them (%d)", room);
+      check(room >= 200001 - 8, line);
+      std::snprintf(line, sizeof(line), "...and what it logs is the application's (\"%s\")", logged.text.c_str());
+      check(logged.warnings == 1 && logged.text == "3 atoms in here", line);
+      plugin->takeParameterInfoChanged();
+      plugin->prepare(96000.0, 64, 2);
+      const double untouched = heard(*plugin);
+      const bool told = plugin->takeParameterInfoChanged() && !plugin->takeParameterInfoChanged();
+      std::snprintf(line, sizeof(line), "at 96 kHz it goes to %.0f, one nobody set follows it to %.0f, and the "
+                    "caller is told once", p.maxValue, untouched);
+      check(told && p.maxValue == 48000.0 && untouched == 24000.0, line);
+
+      plugin->setParameterValue(0, 40000.0);
+      std::vector<uint8_t> session;
+      plugin->saveState(session);
+      auto again = load(rate);
+      const bool restored = again && again->loadState(session.data(), session.size());
+      const double before = restored ? again->parameterValue(0) : -1.0;
+      if (again) again->prepare(96000.0, 64, 2);
+      const double after = again ? heard(*again) : -1.0;
+      std::snprintf(line, sizeof(line), "a 96 kHz session restored before prepare() keeps its 40000 (%.0f, then "
+                    "%.0f)", before, after);
+      check(restored && before == 40000.0 && after == 40000.0, line);
+      if (again) {
+        again->prepare(48000.0, 64, 2);
+        const double low = heard(*again);
+        again->prepare(96000.0, 64, 2);
+        const double back = heard(*again);
+        std::snprintf(line, sizeof(line), "...held to %.0f at 48 kHz, and back at %.0f at 96", low, back);
+        check(low == 24000.0 && back == 40000.0, line);
+      }
+    }
+  }
+  removeBundle(rate);
+
+  const struct {
+    const char* ttl;
+    double low, high, def;
+    const char* what;
+  } open[] = {
+      {"lv2:minimum 20 ] .\n", 20.0, 21.0, 20.0, "from 20 up, no default"},
+      {"lv2:maximum -8 ] .\n", -9.0, -8.0, -9.0, "up to -8, no default"},
+      {"lv2:default 440 ; lv2:minimum 16 ] .\n", 16.0, 440.0, 440.0, "from 16 up, at 440"},
+      {"lv2:portProperty lv2:sampleRate ; lv2:default 1000 ; lv2:minimum 0 ; lv2:maximum 0.5 ] .\n", 0.0, 24000.0,
+       1000.0, "a default that is a value beside bounds that are fractions"},
+  };
+  for (const auto& o : open) {
+    const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-open", head + o.ttl);
+    {
+      auto plugin = load(bundle);
+      const bool ready = plugin && plugin->numParameters() == 2 && plugin->prepare(48000.0, 64, 2);
+      const sonore::host::HostedParam p = ready ? plugin->parameter(0) : sonore::host::HostedParam();
+      const double at = ready ? heard(*plugin) : -1e9;
+      std::snprintf(line, sizeof(line), "%s: %.0f to %.0f, at %.0f", o.what, p.minValue, p.maxValue, at);
+      check(ready && p.minValue == o.low && p.maxValue == o.high && p.defaultValue == o.def && at == o.def, line);
+    }
+    removeBundle(bundle);
+  }
+  sonore::host::setPluginLog(nullptr);
+}
+
+/** The settings that are no port: patch:writable and patch:readable. */
+static void checkSettings(const std::string& fixtureBundle) {
+  std::printf("── LV2 settings that are not ports ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-settings", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix patch: <http://lv2plug.in/ns/ext/patch#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix s: <urn:sonore:test:lv2-settings#> .
+s:sample a lv2:Parameter ; rdfs:label "Sample" ; rdfs:comment "The file it plays" ; rdfs:range atom:Path .
+s:depth a lv2:Parameter ; rdfs:label "Depth" ; rdfs:range atom:Float ; lv2:minimum 0.0 ; lv2:maximum 1.0 .
+s:blocks a lv2:Parameter ; rdfs:range atom:Int .
+s:shape a lv2:Parameter ; rdfs:label "Shape" ; rdfs:range atom:Vector .
+<urn:sonore:test:lv2-settings> a lv2:Plugin ;
+  doap:name "Sonore LV2 Settings Fixture" ;
+  lv2:binary <BINARY> ;
+  patch:writable s:sample , s:depth , s:shape ;
+  patch:readable s:sample , s:blocks ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+             lv2:designation lv2:control ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+      lv2:designation lv2:control ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] .
+)TTL");
+  using Type = sonore::host::HostedProperty::Type;
+  using Value = sonore::host::HostedPropertyValue;
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  const auto load = [&] {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  const auto file = [](const char* path) {
+    Value v;
+    v.text = path;
+    return v;
+  };
+  const auto number = [](double x) {
+    Value v;
+    v.number = x;
+    return v;
+  };
+  setVar("SONORE_LV2_SETTINGS_FILE", "");
+  clearVar("SONORE_LV2_SETTINGS_PICK");
+  {
+    auto plugin = load();
+    const int count = plugin ? plugin->numProperties() : -1;
+    std::snprintf(line, sizeof(line), "three settings of a type a host can show, of four (%d)", count);
+    check(count == 3, line);
+    if (count != 3) {
+      removeBundle(bundle);
+      return;
+    }
+    const auto &sample = plugin->property(0), &depth = plugin->property(1), &blocks = plugin->property(2);
+    check(sample.name == "Sample" && sample.type == Type::kPath && !sample.readOnly &&
+              sample.description == "The file it plays" && sample.uri == "urn:sonore:test:lv2-settings#sample",
+          "a file: its name, what it is for, and that it can be set");
+    check(depth.type == Type::kFloat && depth.hasMin && depth.hasMax && depth.maxValue == 1.0 &&
+              blocks.type == Type::kInt && blocks.readOnly && blocks.name == "blocks",
+          "a number with its range, and one only the plugin changes");
+
+    plugin->prepare(48000.0, 64, 2);
+    plugin->process(io, nullptr);
+    std::vector<int> changed;
+    plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "asked by prepare(), it says what they are: depth %.2f, %.0f block",
+                  plugin->propertyValue(1).number, plugin->propertyValue(2).number);
+    check(changed == std::vector<int>({1, 2}) && plugin->propertyValue(1).number == 0.25 &&
+              plugin->propertyValue(2).number == 1.0,
+          line);
+
+    const char* path = "/samples/caf\xc3\xa9 one.wav";
+    const bool set = plugin->setPropertyValue(0, file(path)) && plugin->setPropertyValue(1, number(7.0));
+    std::vector<uint8_t> early;
+    plugin->saveState(early);
+    plugin->process(io, nullptr);
+    changed.clear();
+    const size_t mine = plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "a file set is the plugin's at the next block (%s), and no news",
+                  var("SONORE_LV2_SETTINGS_FILE").c_str());
+    check(set && var("SONORE_LV2_SETTINGS_FILE") == path && mine == 0, line);
+    check(plugin->propertyValue(1).number == 1.0, "a number past its range is held to it");
+    check(!plugin->setPropertyValue(2, number(3.0)) && !plugin->setPropertyValue(3, number(3.0)) &&
+              !plugin->setPropertyValue(1, number(std::nan(""))) &&
+              !plugin->setPropertyValue(0, file(std::string(5000, 'x').c_str())),
+          "refused: a read-only one, one there is not, a number that is none, a path past 4000 bytes");
+
+    setVar("SONORE_LV2_SETTINGS_PICK", "1");
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    check(changed == std::vector<int>({0}) && plugin->propertyValue(0).text == "/picked/in the window.wav",
+          "one the plugin changes itself is heard, once");
+
+    // Prepared again, which is a new instance, with one more set just before.
+    plugin->setPropertyValue(1, number(0.5));
+    plugin->prepare(96000.0, 64, 2);
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    check(plugin->propertyValue(0).text == "/picked/in the window.wav" && plugin->propertyValue(1).number == 0.5,
+          "both survive a prepare() at another rate");
+
+    // The session saved between setting the file and the block that took it.
+    plugin->setPropertyValue(0, file("/overruled.wav"));
+    const bool loaded = plugin->loadState(early.data(), early.size());
+    const std::string shown = plugin->propertyValue(0).text;
+    plugin->process(io, nullptr);
+    plugin->process(io, nullptr);
+    changed.clear();
+    plugin->drainPropertyChanges(changed);
+    std::snprintf(line, sizeof(line), "a session saved before the block that took the file has it (%s)",
+                  shown.c_str());
+    check(loaded && shown == path && plugin->propertyValue(0).text == path && plugin->propertyValue(1).number == 1.0,
+          line);
+
+    auto again = load();
+    changed.clear();
+    const bool held = again && again->loadState(early.data(), early.size());
+    const size_t news = again ? again->drainPropertyChanges(changed) : 0;
+    const std::string before = again ? again->propertyValue(0).text : std::string();
+    if (again) {
+      again->setPropertyValue(1, number(0.75));
+      again->prepare(48000.0, 64, 2);
+      again->process(io, nullptr);
+      changed.clear();
+      again->drainPropertyChanges(changed);
+    }
+    check(held && news == 2 && before == path && again->propertyValue(0).text == path &&
+              again->propertyValue(1).number == 0.75,
+          "loaded before prepare(), it shows at once, and a change after it holds");
+
+    // Nobody takes the news for a long while: the queue fills, and then the
+    // plugin is asked again.
+    if (again) {
+      for (int i = 0; i < 2000; ++i) {
+        setVar("SONORE_LV2_SETTINGS_PICK", "1");
+        again->process(io, nullptr);
+      }
+      again->setPropertyValue(0, file("/last.wav"));
+      again->process(io, nullptr);
+      changed.clear();
+      again->drainPropertyChanges(changed);
+      again->process(io, nullptr);
+      again->drainPropertyChanges(changed);
+      check(again->propertyValue(0).text == "/last.wav", "news that found no room is asked for again");
+    }
+  }
+  removeBundle(bundle);
+}
+
+/** What a bundle says of a plugin's own state: the one it starts from
+ *  (state:loadDefaultState), and the ones its presets are. */
+static void checkBundleState(const std::string& fixtureBundle) {
+  std::printf("── LV2 starting state and presets that are state ──\n");
+  const std::string head = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix patch: <http://lv2plug.in/ns/ext/patch#> .
+@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix s: <urn:sonore:test:lv2-settings#> .
+s:sample a lv2:Parameter ; rdfs:label "Sample" ; rdfs:range atom:Path .
+s:depth a lv2:Parameter ; rdfs:label "Depth" ; rdfs:range atom:Float .
+<urn:sonore:test:kick> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Kick" ;
+  state:state [ s:sample <kits/kick%20one.wav> ; s:depth 1 ] .
+<urn:sonore:test:snare> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Snare" ;
+  state:state [ s:sample "kits/snare.wav"^^atom:Path ] .
+<urn:sonore:test:odd> a pset:Preset ; lv2:appliesTo <urn:sonore:test:lv2-settings> ; rdfs:label "Odd" ;
+  state:state [ s:depth "0.9"^^xsd:float ; s:sample [ a atom:Tuple ] ] .
+<urn:sonore:test:lv2-settings> a lv2:Plugin ;
+  doap:name "Sonore LV2 Settings Fixture" ;
+  lv2:binary <BINARY> ;
+  patch:writable s:sample , s:depth ;
+  lv2:port [ a lv2:InputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+             lv2:designation lv2:control ; lv2:index 0 ; lv2:symbol "in" ; lv2:name "In" ] ,
+    [ a lv2:OutputPort , atom:AtomPort ; atom:bufferType atom:Sequence ; atom:supports patch:Message ;
+      lv2:designation lv2:control ; lv2:index 1 ; lv2:symbol "out" ; lv2:name "Out" ] ;
+  lv2:requiredFeature state:loadDefaultState )TTL";
+  char line[300];
+  std::vector<float> l(64, 0.0f), r(64, 0.0f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> io(ch, 2, 64);
+  std::vector<int> changed;
+  const auto load = [&](const std::string& bundle) {
+    const auto found = sonore::host::describeFile(bundle);
+    return found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  };
+  /** What the plugin itself holds: it is asked, and has a block to answer. */
+  const auto settle = [&](sonore::host::HostedPlugin& plugin) {
+    for (int i = 0; i < 2; ++i) plugin.process(io, nullptr);
+    changed.clear();
+    plugin.drainPropertyChanges(changed);
+  };
+  const std::string bundle = writeBundle(
+      fixtureBundle, "sonore-lv2-state",
+      head + "; state:state [ s:sample <first.wav> ; s:depth \"0.75\"^^xsd:float ] .\n");
+  const std::string first = bundle + "/first.wav", kick = bundle + "/kits/kick one.wav",
+                    snare = bundle + "/kits/snare.wav";
+  {
+    auto plugin = load(bundle);
+    check(plugin && plugin->numPresets() == 3, "a plugin that requires its default state loads, with its presets");
+    if (!plugin || plugin->numPresets() != 3) {
+      removeBundle(bundle);
+      return;
+    }
+    const auto preset = [&](const char* name) {
+      for (int i = 0; i < plugin->numPresets(); ++i)
+        if (plugin->presetName(i) == name) return i;
+      return -1;
+    };
+    const auto text = [&] { return plugin->propertyValue(0).text; };
+    const auto depth = [&] { return plugin->propertyValue(1).number; };
+    const bool shown = text() == first && depth() == 0.75 && plugin->drainPropertyChanges(changed) == 0;
+    plugin->prepare(48000.0, 64, 2);
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "it starts from that state: depth %.2f, and the sample beside the TTL", depth());
+    check(shown && text() == first && depth() == 0.75, line);
+
+    const bool loaded = plugin->loadPreset(preset("Kick"));
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "a preset that is state is the plugin's: depth %.2f, \"%s\"", depth(),
+                  text().substr((std::min)(text().size(), bundle.size())).c_str());
+    check(loaded && text() == kick && depth() == 1.0, line);
+
+    sonore::host::HostedPropertyValue v;
+    v.number = 0.5;
+    plugin->setPropertyValue(1, v);
+    v.text = "/older.wav";
+    plugin->setPropertyValue(0, v);
+    const bool second = plugin->loadPreset(preset("Snare"));
+    settle(*plugin);
+    std::snprintf(line, sizeof(line), "one of the sample alone leaves the depth just set (%.2f), and not the older "
+                  "sample", depth());
+    check(second && text() == snare && depth() == 0.5, line);
+
+    const bool odd = plugin->loadPreset(preset("Odd"));
+    settle(*plugin);
+    check(!odd && text() == snare && depth() == 0.5, "one with a value that has no reading is refused, whole");
+
+    auto early = load(bundle);
+    const bool before = early && early->loadPreset(preset("Snare"));
+    if (early) {
+      early->prepare(48000.0, 64, 2);
+      settle(*early);
+    }
+    check(before && early->propertyValue(0).text == snare && early->propertyValue(1).number == 0.75,
+          "loaded before prepare(), it goes over the state the plugin starts from");
+  }
+  removeBundle(bundle);
+
+  const std::string without = writeBundle(fixtureBundle, "sonore-lv2-nostate", head + ".\n");
+  check(load(without) == nullptr, "a plugin that requires a default state its bundle does not have is refused");
+  removeBundle(without);
+}
+
+/** Ports that say which loudspeaker they are, in LV2's own order and others:
+ *  each of the caller's channels reaches its own, and comes back from it. */
+static void checkSpeakers(const std::string& fixtureBundle) {
+  std::printf("── LV2 ports that say which loudspeaker they are ──\n");
+  struct Case {
+    const char* what;
+    const char* names[6];
+    uint32_t width;
+    float gains[6]; // of each of the caller's channels: the port it is, from one
+  };
+  const Case cases[] = {
+      {"LV2's own 5.1, for left, right, centre, subwoofer and the back",
+       {"left", "center", "right", "rearLeft", "rearRight", "lowFrequencyEffects"}, 6, {1, 3, 2, 6, 4, 5}},
+      {"...with the sides for the back", {"left", "center", "right", "sideLeft", "sideRight", "lowFrequencyEffects"},
+       6, {1, 3, 2, 6, 4, 5}},
+      {"...and its left and right for a stereo caller",
+       {"left", "center", "right", "rearLeft", "rearRight", "lowFrequencyEffects"}, 2, {1, 3}},
+      {"a layout that is not the usual one, by role",
+       {"left", "centerLeft", "center", "centerRight", "right", "lowFrequencyEffects"}, 6, {1, 5, 3, 6, 2, 4}},
+      {"two ports that say the same one, by number",
+       {"left", "center", "right", "left", "rearRight", "lowFrequencyEffects"}, 6, {1, 2, 3, 4, 5, 6}},
+      {"ports that say nothing, by number", {"", "", "", "", "", ""}, 6, {1, 2, 3, 4, 5, 6}},
+  };
+  for (const Case& k : cases) {
+    std::string ttl = R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-speakers> a lv2:Plugin ;
+  doap:name "Sonore LV2 Speakers Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:port )TTL";
+    for (int p = 0; p < 12; ++p) {
+      const std::string number = std::to_string(p), name = k.names[p % 6];
+      ttl += std::string(p ? " , " : "") + "[ a lv2:AudioPort , " + (p < 6 ? "lv2:InputPort" : "lv2:OutputPort") +
+             " ; lv2:index " + number + " ; lv2:symbol \"p" + number + "\" ; lv2:name \"P" + number + "\"" +
+             (name.empty() ? "" : " ; lv2:designation <http://lv2plug.in/ns/ext/port-groups#" + name + ">") + " ]";
+    }
+    const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-speakers", ttl + " .\n");
+    {
+      const auto found = sonore::host::describeFile(bundle);
+      auto plugin = found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+      bool right = plugin && plugin->prepare(48000.0, 64, k.width);
+      if (right) {
+        std::vector<std::vector<float>> audio;
+        std::vector<float*> ptrs;
+        for (uint32_t c = 0; c < k.width; ++c) audio.emplace_back(64, 0.1f * (float) (c + 1));
+        for (auto& channel : audio) ptrs.push_back(channel.data());
+        sonore::AudioBlock<float> io(ptrs.data(), (int) k.width, 64);
+        plugin->process(io, nullptr);
+        for (uint32_t c = 0; c < k.width; ++c)
+          right = right && std::fabs(audio[c][63] - k.gains[c] * 0.1f * (float) (c + 1)) < 1e-5f;
+        plugin->release();
+      }
+      check(right, k.what);
+    }
+    removeBundle(bundle);
+  }
+}
+
+/** A stereo plugin on a mono track. Its right input was a buffer nobody
+ *  filled, so one that sums its sides was at half its level, in this format
+ *  alone. */
+static void checkMonoTrack(const std::string& fixtureBundle) {
+  std::printf("── A stereo LV2 plugin on a mono track ──\n");
+  const std::string bundle = writeBundle(fixtureBundle, "sonore-lv2-sum", R"TTL(
+@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+<urn:sonore:test:lv2-sum> a lv2:Plugin ;
+  doap:name "Sonore LV2 Sum Fixture" ;
+  lv2:binary <BINARY> ;
+  lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "l" ; lv2:name "L" ] ,
+    [ a lv2:AudioPort , lv2:InputPort ; lv2:index 1 ; lv2:symbol "r" ; lv2:name "R" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 2 ; lv2:symbol "ol" ; lv2:name "OL" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 3 ; lv2:symbol "or" ; lv2:name "OR" ] .
+)TTL");
+  const auto found = sonore::host::describeFile(bundle);
+  auto plugin = found.size() == 1 ? sonore::host::loadPlugin(found.front()) : nullptr;
+  std::vector<float> l(64, 0.5f), r(64, 0.25f);
+  float* ch[2] = {l.data(), r.data()};
+  sonore::AudioBlock<float> mono(ch, 1, 64), stereo(ch, 2, 64);
+  char line[200];
+  const bool ready = plugin && plugin->prepare(48000.0, 64, 1);
+  if (ready) plugin->process(mono, nullptr);
+  std::snprintf(line, sizeof(line), "prepared for one channel, it hears the track in both its inputs (%g of 0.5)",
+                (double) l[63]);
+  check(ready && l[0] == 0.5f && l[63] == 0.5f, line);
+  // Two of the caller's all the same: each its own, and nothing left of the last block.
+  std::fill(l.begin(), l.end(), 0.5f);
+  if (ready) plugin->process(stereo, nullptr);
+  check(ready && l[63] == 0.375f, "...and given two channels, hears both of them");
+  if (plugin) plugin->release();
+  plugin.reset();
+
+  sonore::host::PluginGraph graph;
+  const auto node = found.size() == 1 ? graph.addNode(sonore::host::loadPlugin(found.front())) : 0;
+  std::fill(l.begin(), l.end(), 0.5f);
+  const bool wired = found.size() == 1 && graph.connect(sonore::host::PluginGraph::kInput, node) &&
+                     graph.connect(node, sonore::host::PluginGraph::kOutput) && graph.prepare(48000.0, 64, 1);
+  if (wired) graph.process(mono);
+  check(wired && l[63] == 0.5f, "...and in a mono graph the same");
+  graph.release();
   removeBundle(bundle);
 }
 
@@ -983,6 +1856,11 @@ int main(int argc, char** argv) {
   plugin->release();
   plugin.reset();
 
+  checkMonoTrack(argv[1]);
+  checkStateAcrossVersions(argv[1]);
+  checkRanges(argv[1]);
+  checkSettings(argv[1]);
+  checkBundleState(argv[1]);
   checkAtomOutput(argv[1]);
   checkPortIndices(argv[1]);
   checkEditorHearsOutputs(argv[1]);
@@ -991,9 +1869,12 @@ int main(int argc, char** argv) {
   checkBlankNodesStayInTheirFile(argv[1]);
   checkLatencyPort(argv[1]);
   checkDesignatedPorts(argv[1]);
+  checkSpeakers(argv[1]);
   checkHostOptions(argv[1]);
   checkHostWorker(argv[1]);
   checkRestoreAlone(argv[1]);
+  checkStateFiles(argv[1]);
+  checkStateIds(argv[1]);
 
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE LV2 PORTS PASSED\n");

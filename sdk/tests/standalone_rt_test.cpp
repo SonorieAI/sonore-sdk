@@ -15,10 +15,19 @@
 #define SONORE_STANDALONE_NO_MAIN 1
 #include "../examples/splitter/plugin.cpp"
 
+#include "temp_path.h"
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <new>
 #include <thread>
 #include <vector>
@@ -33,6 +42,13 @@ void* operator new(std::size_t n) {
   return p;
 }
 void* operator new[](std::size_t n) { return ::operator new(n); }
+// These too, or what std::stable_sort takes with them is the library's, and is
+// given back to the delete below: AddressSanitizer stops there.
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  if (g_armed.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
+  return std::malloc(n ? n : 1);
+}
+void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept { return ::operator new(n, t); }
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -200,6 +216,27 @@ int main() {
                 told.substr(told.find("current:")).c_str());
     check(!switched && !hub.open && claimsNothing,
           "a refused switch leaves the picker saying nothing plays, not the old device");
+
+    // The native bar's picker, over a plugin's own editor. A program that never
+    // chose is on the system default, with no number of its own: shown as
+    // "None (no output open)" it denied the sound that was playing.
+    const sonore::gfx::StandaloneDevices refused = shellDevices(hub);
+    hub.open = true;
+    hub.backend = "system";
+    hub.index = -1;
+    const sonore::gfx::StandaloneDevices unchosen = shellDevices(hub);
+    check(refused.output == -1 && refused.status == "No audio output is open" && unchosen.output == 0,
+          "the native picker says the same, and shows the default as the default");
+    sonore::gfx::StandaloneShell shell(nullptr, true);
+    hub.shell = &shell;
+    hub.index = 0;
+    pushDevices(&app.instance, hub);
+    const bool playing = shell.outputBox().selectedIndex() == 0 && shell.testButton().isToggled() == app.testSignal;
+    hub.open = false;
+    pushDevices(&app.instance, hub);
+    check(playing && shell.outputBox().selectedText() == "None (no output open)",
+          "...and is told of a change where the page would be");
+    hub.shell = nullptr;
   }
 #if defined(_WIN32)
   // The window is the editor's size times the display's scale. Windows asks
@@ -252,6 +289,174 @@ int main() {
     std::snprintf(text, sizeof(text), "choosing no keyboard opens none, now or at the next launch "
                   "(%d open attempt(s))", app.midiOpens - before);
     check(closedAndRemembered && app.midiOpens == before && !app.midiOpen, text);
+
+    // The sound. A program with no project to keep it in opened on the
+    // defaults every time, whatever had been dialled in.
+    {
+      const auto fresh = [] { return std::unique_ptr<App>(new App()); };
+      const float was = kDesc.params[0].defaultValue;
+      const float left = was == kDesc.params[0].minValue ? kDesc.params[0].maxValue : kDesc.params[0].minValue;
+      std::error_code gone;
+      std::filesystem::remove(sessionPath(), gone);
+      auto first = fresh();
+      const bool nothingYet = !beginSession(*first, false) && first->instance.params[0] == was;
+      first->instance.params[0] = left;
+      const uint32_t wide = first->instance.guiWidth + 40;
+      first->instance.guiWidth = wide;
+      endSession();
+      const bool ended = !saveSession(); // no session, nothing written
+      auto second = fresh();
+      const bool back = beginSession(*second, false) && second->instance.params[0] == left &&
+                        second->instance.guiWidth == wide;
+      check(nothingYet && ended && back, "the sound and the window's size it was closed with are what it opens with");
+      prepare(*second, 44100.0, 256);
+      check(second->instance.params[0] == left, "...and opening a device does not put the defaults back");
+
+      const auto stamp = std::filesystem::last_write_time(sessionPath());
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      const bool unchanged = saveSession() && std::filesystem::last_write_time(sessionPath()) == stamp;
+      endSession();
+      auto third = fresh();
+      check(unchanged && !beginSession(*third, true) && third->instance.params[0] == was,
+            "an unchanged sound is not written again, and --fresh starts from the defaults");
+      sessionOwner() = nullptr;
+
+      // There, and another program has it: a scanner, or a backup. It was
+      // taken for none, and the defaults saved over it as the window closed.
+      {
+        const auto kept = std::filesystem::file_size(sessionPath());
+#if defined(_WIN32)
+        const HANDLE holder = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                          OPEN_EXISTING, 0, nullptr);
+        const bool held = holder != INVALID_HANDLE_VALUE;
+        const auto letGo = [holder] { CloseHandle(holder); };
+#else
+        ::chmod(sessionPath().c_str(), 0);
+        const bool held = ::access(sessionPath().c_str(), R_OK) != 0; // not for an administrator
+        const auto letGo = [] { ::chmod(sessionPath().c_str(), 0644); };
+#endif
+        auto shut = fresh();
+        const bool defaults = !beginSession(*shut, false) && shut->instance.params[0] == was;
+        letGo();
+        check(!held || (sessionOwner() == shut.get() && !saveSession()),
+              "a program whose session is held is still the one a log-out finishes the MIDI file of");
+        endSession();
+        auto after = fresh();
+        const bool whole = std::filesystem::file_size(sessionPath()) == kept && beginSession(*after, false) &&
+                           after->instance.params[0] == left;
+        sessionOwner() = nullptr;
+        check(!held || (defaults && whole), "one that cannot be opened is not taken for none, and not saved over");
+#if defined(_WIN32)
+        // Held for a moment only.
+        const HANDLE brief = CreateFileW(std::filesystem::u8path(sessionPath()).c_str(), GENERIC_READ, 0, nullptr,
+                                         OPEN_EXISTING, 0, nullptr);
+        std::thread lets([brief] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(60));
+          CloseHandle(brief);
+        });
+        auto waited = fresh();
+        const bool came = beginSession(*waited, false) && waited->instance.params[0] == left;
+        lets.join();
+        sessionOwner() = nullptr;
+        check(came, "and held only for a moment, it is waited for");
+#endif
+      }
+
+      // Updated, and then the version before it opened: its state format is
+      // older, and it read nothing. It wrote its defaults over the session as
+      // it closed, and the update had lost the sound too.
+      const auto bytesOf = [](const std::string& path) {
+        std::vector<uint8_t> bytes;
+        sonore::pathio::readWhole(path.c_str(), &bytes, 1, 1 << 20);
+        return bytes;
+      };
+      const auto write = [](const std::string& path, const std::vector<uint8_t>& bytes) {
+        return sonore::detail::writeFileAtomically(path, bytes);
+      };
+      const auto aside = [&](const char* what) { return sessionPath() + what; };
+      const std::vector<uint8_t> readable = bytesOf(sessionPath());
+      std::vector<uint8_t> newer = readable;
+      newer[4] = (uint8_t) (sonore::clapwrap::kStateVersion + 1);
+      write(sessionPath(), newer);
+      auto previous = fresh();
+      const bool opened = beginSession(*previous, false);
+      previous->instance.params[0] = 0.5f * (kDesc.params[0].minValue + kDesc.params[0].maxValue);
+      endSession();
+      const std::vector<uint8_t> its = bytesOf(sessionPath());
+      check(!opened && previous->instance.params[0] != left && bytesOf(aside(".newer")) == newer && !its.empty() &&
+                its != newer,
+            "a newer build's session is not written over by an older one, which keeps its own beside it");
+      // Again, with one there already; and by --fresh, which did not look.
+      write(sessionPath(), newer);
+      auto anew = fresh();
+      beginSession(*anew, true);
+      anew->instance.params[0] = left;
+      endSession();
+      check(bytesOf(aside(".newer-2")) == newer && bytesOf(aside(".newer")) == newer,
+            "...nor by --fresh, nor over one put aside before");
+      std::filesystem::remove(aside(".newer-2"), gone);
+      // The update again, which this build is now: the format it set aside is
+      // its own, and the older build's the one before.
+      std::vector<uint8_t> older = its;
+      older[4] = (uint8_t) (sonore::clapwrap::kStateVersion - 1);
+      write(sessionPath(), older);
+      write(aside(".newer"), readable);
+      auto updated = fresh();
+      const bool took = beginSession(*updated, false) && updated->instance.params[0] == left;
+      sessionOwner() = nullptr;
+      check(took && bytesOf(sessionPath()) == readable && bytesOf(aside(".older")) == older &&
+                !std::filesystem::exists(aside(".newer")),
+            "the newer build finds its own again, and the older one's is kept");
+      write(aside(".newer"), readable);
+      write(sessionPath(), std::vector<uint8_t>(64, (uint8_t) 7));
+      auto rescued = fresh();
+      const bool over = beginSession(*rescued, false) && rescued->instance.params[0] == left;
+      sessionOwner() = nullptr;
+      check(over && bytesOf(aside(".damaged")).size() == 64 && !std::filesystem::exists(aside(".older-2")),
+            "...and one that is no session at all is not called the older one's");
+      std::filesystem::remove(aside(".damaged"), gone);
+      write(aside(".newer"), readable);
+      write(sessionPath(), its);
+      auto later = fresh();
+      const bool stays = beginSession(*later, false) && later->instance.params[0] == previous->instance.params[0];
+      sessionOwner() = nullptr;
+      check(stays && bytesOf(sessionPath()) == its && bytesOf(aside(".newer")) == readable,
+            "...but not over a session of the same format, which was saved later");
+      std::filesystem::remove(aside(".newer"), gone);
+
+      // Half a file, as a full disk or a failing one leaves.
+      std::filesystem::resize_file(sessionPath(), std::filesystem::file_size(sessionPath()) / 2);
+      const std::vector<uint8_t> half = bytesOf(sessionPath());
+      auto fourth = fresh();
+      const bool refused = !beginSession(*fourth, false) && fourth->instance.params[0] == was;
+      endSession();
+      check(refused && bytesOf(aside(".damaged")) == half, "a damaged one is kept too, for somebody to look at");
+      std::filesystem::remove(sessionPath(), gone);
+      auto offline = fresh();
+      prepare(*offline, 48000.0, 256, true);
+      saveSession();
+      check(refused && !std::filesystem::exists(sessionPath()),
+            "a damaged one opens on the defaults, and a render leaves none behind");
+    }
+#if defined(_WIN32)
+    // --shot, of a window nobody sees: a picture whose every byte was refused
+    // was reported as written.
+    {
+      const std::string shot = std::string(scratch) + "\\shot.bmp";
+      std::filesystem::create_directories(scratch);
+      const HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 120, 80, nullptr, nullptr,
+                                          GetModuleHandleW(nullptr), nullptr);
+      const bool wrote = window && captureWindow(window, shot.c_str());
+      const auto size = wrote ? std::filesystem::file_size(shot) : 0;
+      const HANDLE file = CreateFileA(shot.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                      nullptr, OPEN_EXISTING, 0, nullptr);
+      const bool locked = LockFile(file, 0, 0, 1 << 30, 0) != 0;
+      const bool refused = window && !captureWindow(window, shot.c_str());
+      CloseHandle(file);
+      DestroyWindow(window);
+      check(size == 54u + 120u * 80u * 4u && locked && refused, "a screenshot that could not be written says so");
+    }
+#endif
     std::error_code ec;
     std::filesystem::remove_all(scratch, ec);
   }
@@ -317,6 +522,82 @@ int main() {
                   "both at half (%s), a wider one silence past the two (%s)",
                   audible ? "yes" : "no", monoMixes ? "yes" : "no", wideMatches ? "yes" : "no");
     check(audible && monoMixes && wideMatches, text);
+  }
+  // What a page is told of the rate, and where it draws a tone. The device's
+  // rate reached the DSP and not the page, which heard 48 kHz from every one:
+  // a kilohertz was drawn at 500 Hz on a device at 96.
+  for (const double rate : {44100.0, 48000.0, 96000.0, 192000.0}) {
+    std::unique_ptr<App> page(new App);
+    prepare(*page, rate, 256);
+    page->instance.spectrumOut.setActive(true);
+    std::vector<float> tone(256 * 2);
+    double phase = 0.0;
+    for (int block = 0; block < 200; ++block) {
+      for (size_t i = 0; i < 256; ++i, phase += 6.283185307179586 * 1000.0 / rate)
+        tone[2 * i] = tone[2 * i + 1] = 0.5f * (float) std::sin(phase);
+      processBlock(*page, left.data(), right.data(), 256, tone.data(), 2);
+    }
+    const std::string js = sonore::clapwrap::uiTickScript(page->instance);
+    const size_t at = js.find("__spectrum(["), end = at == std::string::npos ? at : js.find(");", at);
+    double told = 0.0, peak = 0.0;
+    if (end != std::string::npos) {
+      told = std::atof(js.c_str() + js.rfind(',', end) + 1);
+      double top = -1.0e9;
+      const char* p = js.c_str() + at + 12;
+      for (int point = 0; p < js.c_str() + end; ++point) {
+        char* next = nullptr;
+        const double db = std::strtod(p, &next);
+        if (next == p) break;
+        if (db > top) {
+          top = db;
+          peak = sonore::SpectrumFeed::pointHz(point);
+        }
+        if (*next != ',') break;
+        p = next + 1;
+      }
+    }
+    char text[200];
+    std::snprintf(text, sizeof(text), "a device at %.0f Hz: the page is told %.0f, and draws 1000 Hz at %.0f",
+                  rate, told, peak);
+    check(told == rate && peak > 950.0 && peak < 1050.0, text);
+  }
+  // The end of a program that has been recording what its plugin plays. The
+  // file is written when the sink is closed, main() owns the sink, and neither
+  // a Mac's Quit nor Windows shutting down comes back to main().
+  {
+    const std::string file = sonoretest::tempPath("sonore-quit.mid");
+    sonore::midiout::FileSink sink(file);
+    sink.startLive();
+    app.midiSink = &sink;
+    std::atomic<bool> stop{false};
+    std::thread device([&] { // which goes on asking until the process is gone
+      while (!stop) {
+        if (sonore::midiout::Sink* to = app.midiSink) to->send(sonore::MidiMessage(0x90, 60, 100), 0.0);
+        processBlock(app, left.data(), right.data(), 256);
+      }
+    });
+    // Once some of it is kept, however busy the machine: in a fixed 20 ms the
+    // thread had not always played a note yet, and the file was rightly empty.
+    const auto from = std::chrono::steady_clock::now();
+    while (sink.numEvents() == 0 && std::chrono::steady_clock::now() - from < std::chrono::seconds(20))
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#if defined(_WIN32)
+    // Nothing to save: this test leaves no session behind.
+    sonore::clapwrap::captureStateBlob(&app.instance, app.savedSession);
+    sessionOwner() = &app;
+    appWndProc(nullptr, WM_ENDSESSION, TRUE, 0);
+    sessionOwner() = nullptr;
+    const char* const how = "Windows shutting down: the MIDI file is there, with what was played";
+#else
+    finishMidiOut(app);
+    const char* const how = "the program's end: the MIDI file is there, with what was played";
+#endif
+    sonore::MidiFileData made;
+    check(sonore::readMidiFile(file.c_str(), &made) && !made.tracks.empty() && !made.tracks[0].events.empty(), how);
+    stop = true;
+    device.join();
+    check(app.midiSink == nullptr, "and nothing more is sent to it");
+    std::remove(file.c_str());
   }
   if (failures == 0) std::printf("SONORE STANDALONE RT TEST PASSED\n");
   return failures == 0 ? 0 : 1;

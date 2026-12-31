@@ -44,3 +44,35 @@ if(named EQUAL -1)
   message(FATAL_ERROR "the vendor and name did not arrive escaped in the Audio Unit plist")
 endif()
 message(STATUS "the Audio Unit plist is well-formed XML with any vendor and name")
+
+# The version numbers a system compares: a later version is never a smaller
+# one, whatever its parts are. (The warning for 300 is meant to be there.)
+foreach(rule _sonore_au_version_int _sonore_android_version_code)
+  set(before 0)
+  foreach(version 0.9.9 1.0.0 1.0.1 1.0.99 1.0.300 1.1.0 1.1.200 1.99.0 1.250.7 2.0.0 10.0.0)
+    cmake_language(CALL ${rule} number "${version}")
+    if(NOT number GREATER before)
+      message(FATAL_ERROR "${rule}: ${version} is ${number}, not above the ${before} before it")
+    endif()
+    set(before ${number})
+  endforeach()
+endforeach()
+
+# A bundle id as an Android package: one that is a package already is left
+# alone, for the apps installed under it, and any other is made into one.
+# aapt2 takes these and refused the ones they come from.
+foreach(pair "com.sonorie.saturator=com.sonorie.saturator" "com.My_Co.p8Bit=com.My_Co.p8Bit"
+             "com.8dio.p8bit=com.p8dio.p8bit" "com.112db.80.x=com.p112db.p80.x"
+             "com.my-company._x=com.my_company.p_x" "8.a=p8.a")
+  string(REPLACE "=" ";" pair "${pair}")
+  list(GET pair 0 id)
+  list(GET pair 1 wanted)
+  _sonore_android_package(package "${id}")
+  if(NOT package STREQUAL wanted)
+    message(FATAL_ERROR "the Android package for ${id} is ${package}, not ${wanted}")
+  endif()
+endforeach()
+_sonore_au_version_int(number 1.2.3)
+if(NOT number EQUAL 66051)
+  message(FATAL_ERROR "1.2.3 is 0x010203 to an Audio Unit host, not ${number}")
+endif()

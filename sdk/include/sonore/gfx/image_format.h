@@ -126,8 +126,20 @@ public:
    *  only read during the call; null data is an empty file, which is an
    *  error. */
   static DecodedImage decode(const uint8_t* data, size_t size) { return decode(data, size, Options()); }
-  /** The same, with `options`. */
+  /** The same, with `options`. A picture there is no memory for comes back
+   *  with `error` saying so. */
   static DecodedImage decode(const uint8_t* data, size_t size, const Options& options) {
+    DecodedImage out;
+    if (!::sonore::pathio::ifMemoryAllows([&] { out = decodeUnguarded(data, size, options); return true; })) {
+      out = DecodedImage();
+      out.format = sniff(data, data ? size : 0);
+      out.error = "there is not enough memory for this image";
+    }
+    return out;
+  }
+
+private:
+  static DecodedImage decodeUnguarded(const uint8_t* data, size_t size, const Options& options) {
     DecodedImage out;
     if (data == nullptr) size = 0;
     out.format = sniff(data, size);
@@ -164,6 +176,7 @@ public:
     return out;
   }
 
+public:
   /** Decodes the whole of `bytes` -- a file read into memory. */
   static DecodedImage decode(const std::vector<uint8_t>& bytes) { return decode(bytes, Options()); }
   /** The same, with `options`. */
@@ -188,22 +201,10 @@ public:
 
   /** A whole file into `out`, by UTF-8 path. False if it cannot be read. */
   static bool readFile(const std::string& path, std::vector<uint8_t>& out) {
-    out.clear();
-    std::FILE* f = ::sonore::pathio::open(path.c_str(), "rb");
-    if (!f) return false;
-    bool ok = std::fseek(f, 0, SEEK_END) == 0;
-    const long size = ok ? std::ftell(f) : -1;
     // No image this SDK draws is a quarter of a gigabyte, and a path that is a
     // directory can open and report a size of anything on some filesystems:
     // refused rather than handed to a resize that throws.
-    ok = ok && size >= 0 && size <= kMaxImageFileBytes && std::fseek(f, 0, SEEK_SET) == 0;
-    if (ok && size > 0) {
-      out.resize((size_t) size);
-      ok = std::fread(out.data(), 1, out.size(), f) == out.size();
-    }
-    std::fclose(f);
-    if (!ok) out.clear();
-    return ok;
+    return ::sonore::pathio::readWhole(path.c_str(), &out, 0, kMaxImageFileBytes);
   }
 
 private:

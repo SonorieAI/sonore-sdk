@@ -14,7 +14,8 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 const stage = document.getElementById("stage");
 const labelLayer = document.getElementById("labels");
 
-// A module runs before 'sonore:ready' fires, so it can wait for it.
+// A module runs before 'sonore:ready' fires, up to its first await, so it can
+// wait for it: add this before awaiting anything.
 addEventListener("sonore:ready", () => {
   let renderer;
   try {
@@ -217,7 +218,8 @@ function fallback() {
     };
     input.addEventListener("pointerdown", () => sonore.begin(i));
     input.addEventListener("input", () => sonore.set(i, sonore.fromNormalised(i, Number(input.value))));
-    input.addEventListener("change", () => sonore.end(i));
+    // Not on "change", which never comes when the slider is back where it was.
+    for (const up of ["pointerup", "pointercancel"]) input.addEventListener(up, () => sonore.end(i));
     row.append(p.label, input, text);
     box.appendChild(row);
     show(sonore.get(i));

@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -47,6 +48,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #define SONORE_MAP_FONT_FILES 1
+#endif
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+#include <dlfcn.h>
+#define SONORE_HAS_FONTCONFIG 1 // asked at run time, where the desktop has it
 #endif
 
 #include "truetype.h"
@@ -127,6 +132,18 @@ inline FontBytes mapFileBytes(const char* path) {
 
 } // namespace detail
 
+namespace detail {
+/** A path from the lists below, on the drive Windows is installed on: they
+ *  say C:, which is where it usually is. */
+inline std::string listedFontPath(const char* path) {
+#if defined(_WIN32)
+  const std::string windows = ::sonore::pathio::environment("WINDIR");
+  if (!windows.empty() && std::strncmp(path, "C:/Windows/", 11) == 0) return windows + (path + 10);
+#endif
+  return path;
+}
+} // namespace detail
+
 /**
  * A typeface read from a font file, mapped rather than copied into memory
  * where the system allows; null when the file cannot be read or is not a
@@ -147,6 +164,175 @@ inline std::shared_ptr<Typeface> loadTypefaceFile(const char* path) {
   return face;
 }
 
+#if defined(SONORE_HAS_FONTCONFIG)
+namespace detail {
+
+/**
+ * fontconfig, which every Linux desktop answers "which font?" with.
+ *
+ * The lists of paths below know where Debian, Ubuntu and Arch put a few
+ * faces. Fedora keeps its default, Noto Sans, in a folder of its own, NixOS
+ * has no /usr/share/fonts at all, and a sandboxed host sees the desktop's
+ * fonts under /run/host: there an editor's labels were simply absent. So what
+ * the lists do not find is asked for here. Loaded when first asked and never
+ * unloaded, as the host's own toolkit has it loaded; null functions where it
+ * is missing.
+ */
+struct Fontconfig {
+  struct FontSet {
+    int count, capacity;
+    void** fonts;
+  };
+  void* (*patternCreate)() = nullptr;
+  void (*patternDestroy)(void*) = nullptr;
+  int (*patternAddString)(void*, const char*, const unsigned char*) = nullptr;
+  int (*patternAddBool)(void*, const char*, int) = nullptr;
+  int (*patternAddCharSet)(void*, const char*, const void*) = nullptr;
+  int (*patternGetString)(const void*, const char*, int, unsigned char**) = nullptr;
+  int (*patternGetCharSet)(const void*, const char*, int, void**) = nullptr;
+  void* (*charSetCreate)() = nullptr;
+  void (*charSetDestroy)(void*) = nullptr;
+  int (*charSetAddChar)(void*, unsigned int) = nullptr;
+  int (*charSetHasChar)(const void*, unsigned int) = nullptr;
+  int (*configSubstitute)(void*, void*, int) = nullptr;
+  void (*defaultSubstitute)(void*) = nullptr;
+  void* (*fontMatch)(void*, void*, int*) = nullptr;
+  FontSet* (*fontSort)(void*, void*, int, void**, int*) = nullptr;
+  void (*fontSetDestroy)(FontSet*) = nullptr;
+  void* (*configGetFontDirs)(void*) = nullptr;
+  unsigned char* (*strListNext)(void*) = nullptr;
+  void (*strListDone)(void*) = nullptr;
+  bool ok = false;
+
+  Fontconfig() {
+    void* lib = dlopen("libfontconfig.so.1", RTLD_LAZY);
+    if (!lib) return;
+    ok = true;
+    find(lib, "FcPatternCreate", patternCreate);
+    find(lib, "FcPatternDestroy", patternDestroy);
+    find(lib, "FcPatternAddString", patternAddString);
+    find(lib, "FcPatternAddBool", patternAddBool);
+    find(lib, "FcPatternAddCharSet", patternAddCharSet);
+    find(lib, "FcPatternGetString", patternGetString);
+    find(lib, "FcPatternGetCharSet", patternGetCharSet);
+    find(lib, "FcCharSetCreate", charSetCreate);
+    find(lib, "FcCharSetDestroy", charSetDestroy);
+    find(lib, "FcCharSetAddChar", charSetAddChar);
+    find(lib, "FcCharSetHasChar", charSetHasChar);
+    find(lib, "FcConfigSubstitute", configSubstitute);
+    find(lib, "FcDefaultSubstitute", defaultSubstitute);
+    find(lib, "FcFontMatch", fontMatch);
+    find(lib, "FcFontSort", fontSort);
+    find(lib, "FcFontSetDestroy", fontSetDestroy);
+    find(lib, "FcConfigGetFontDirs", configGetFontDirs);
+    find(lib, "FcStrListNext", strListNext);
+    find(lib, "FcStrListDone", strListDone);
+  }
+
+  static const Fontconfig& get() {
+    static const Fontconfig library;
+    return library;
+  }
+
+private:
+  template <typename Function>
+  void find(void* lib, const char* name, Function& out) {
+    out = reinterpret_cast<Function>(dlsym(lib, name));
+    ok = ok && out != nullptr;
+  }
+};
+
+/**
+ * The files the desktop would draw `family` from ("sans-serif", "monospace"),
+ * best first, until `use(path)` returns true. With a `codepoint`, only files
+ * that have it. The first is what the desktop itself would choose; the rest
+ * are for when that one is in a form Typeface does not read, and are few.
+ */
+template <typename Use>
+inline bool eachDesktopFont(const char* family, uint32_t codepoint, Use use) {
+  const Fontconfig& fc = Fontconfig::get();
+  if (!fc.ok) return false;
+  void* wanted = fc.patternCreate();
+  if (!wanted) return false;
+  fc.patternAddString(wanted, "family", (const unsigned char*) family);
+  fc.patternAddBool(wanted, "scalable", 1);
+  if (codepoint)
+    if (void* has = fc.charSetCreate()) {
+      fc.charSetAddChar(has, codepoint);
+      fc.patternAddCharSet(wanted, "charset", has);
+      fc.charSetDestroy(has);
+    }
+  fc.configSubstitute(nullptr, wanted, 0 /* FcMatchPattern */);
+  fc.defaultSubstitute(wanted); // the user's language among them, which decides between the CJK faces
+  std::string first;
+  const auto offer = [&](const void* font, bool* covered) {
+    unsigned char* file = nullptr;
+    void* has = nullptr;
+    *covered = !codepoint || (fc.patternGetCharSet(font, "charset", 0, &has) == 0 && has &&
+                              fc.charSetHasChar(has, codepoint));
+    if (!*covered || fc.patternGetString(font, "file", 0, &file) != 0 || !file) return false;
+    const std::string path((const char*) file);
+    if (path == first) return false;
+    if (first.empty()) first = path;
+    return (bool) use(path);
+  };
+  bool done = false, covered = false;
+  int result = 0;
+  if (void* best = fc.fontMatch(nullptr, wanted, &result)) {
+    done = offer(best, &covered);
+    fc.patternDestroy(best);
+  }
+  // A character the best match lacks, every font here lacks.
+  if (!done && covered)
+    if (Fontconfig::FontSet* others = fc.fontSort(nullptr, wanted, 0, nullptr, &result)) {
+      for (int i = 0, tried = 0; i < others->count && tried < 12 && !done; ++i) {
+        done = offer(others->fonts[i], &covered);
+        if (covered) ++tried;
+      }
+      fc.fontSetDestroy(others);
+    }
+  fc.patternDestroy(wanted);
+  return done;
+}
+
+/** The desktop's own face for `family`, or null. */
+inline std::shared_ptr<Typeface> desktopTypeface(const char* family) {
+  std::shared_ptr<Typeface> face;
+  eachDesktopFont(family, 'a', [&face](const std::string& path) {
+    face = loadTypefaceFile(path.c_str());
+    return face != nullptr;
+  });
+  return face;
+}
+
+/** The folders the desktop's fonts are in, subfolders included. */
+inline std::vector<std::string> desktopFontFolders() {
+  std::vector<std::string> folders;
+  const Fontconfig& fc = Fontconfig::get();
+  void* list = fc.ok ? fc.configGetFontDirs(nullptr) : nullptr;
+  if (!list) return folders;
+  while (const unsigned char* folder = fc.strListNext(list)) folders.push_back((const char*) folder);
+  fc.strListDone(list);
+  return folders;
+}
+
+/** Whether `face` has something to draw `codepoint` with: a font whose colour
+ *  this cannot read has the character and an empty outline for it. */
+inline bool hasInkFor(const Typeface& face, uint32_t codepoint) {
+  const uint16_t glyph = face.glyphForChar(codepoint);
+  if (glyph == 0) return false;
+  if ((codepoint >= 0x2000 && codepoint <= 0x200A) || codepoint == 0x205F || codepoint == 0x3000)
+    return true; // a space
+  Path outline;
+  if (face.appendGlyph(glyph, outline) && !outline.isEmpty()) return true;
+  ImageLayer picture;
+  return face.hasColourGlyphs() &&
+         (!face.colourLayers(glyph).empty() || face.colourImage(glyph, 64.0f, &picture));
+}
+
+} // namespace detail
+#endif // SONORE_HAS_FONTCONFIG
+
 /**
  * The system's colour emoji face, or null: Segoe UI Emoji on Windows, Apple
  * Color Emoji on macOS, Noto Color Emoji on Linux -- what Font draws an
@@ -163,7 +349,8 @@ inline std::shared_ptr<Typeface> emojiTypeface();
  *
  * Ordered by how much a UI-shaped face is wanted rather than by what is most
  * likely present: Segoe UI before Arial on Windows, DejaVu before FreeSans on
- * Linux. A plugin's labels look better in the face the desktop uses for its
+ * Linux, and there, where none of those is, the desktop's own sans-serif, as
+ * fontconfig names it. A plugin's labels look better in the face the desktop uses for its
  * own.
  *
  * Cached, because a host opens and closes an editor repeatedly and parsing a
@@ -204,7 +391,10 @@ inline std::shared_ptr<Typeface> systemTypeface() {
   };
 
   for (const char* path : kCandidates)
-    if (std::shared_ptr<Typeface> face = loadTypefaceFile(path)) return face;
+    if (std::shared_ptr<Typeface> face = loadTypefaceFile(detail::listedFontPath(path).c_str())) return face;
+#if defined(SONORE_HAS_FONTCONFIG)
+  if (std::shared_ptr<Typeface> face = detail::desktopTypeface("sans-serif")) return face;
+#endif
   return std::shared_ptr<Typeface>(); // null: labels are absent, controls still work
   }();
   return cached;
@@ -296,6 +486,16 @@ struct FallbackState {
   // was missing or did not parse.
   std::unordered_map<std::string, std::shared_ptr<Typeface>> loaded;
   std::unordered_map<uint32_t, std::shared_ptr<Typeface>> answers; // null: a miss
+  std::vector<std::shared_ptr<Typeface>> desktop; // what fontconfig answered with
+  std::shared_ptr<Typeface> desktopEmoji;
+  bool askedForEmoji = false;
+
+  /** The file's face, read the first time it is asked for. [locked] */
+  const std::shared_ptr<Typeface>& face(const std::string& path) {
+    auto it = loaded.find(path);
+    if (it == loaded.end()) it = loaded.emplace(path, loadTypefaceFile(listedFontPath(path.c_str()).c_str())).first;
+    return it->second;
+  }
 };
 inline FallbackState& fallbackState() {
   static FallbackState state;
@@ -335,7 +535,8 @@ inline size_t fallbackFacesRead() {
  * every plugin. A face listed for no script in particular may be asked about
  * any character, and only small ones are: a character nothing covers costs
  * those few MB once, and is then remembered as a miss. A face that does not
- * parse is passed over.
+ * parse is passed over. On Linux, where the faces are wherever a distribution
+ * put them, a character none of these has is then asked of fontconfig.
  *
  * [main-thread], though locked: a host may run two editors on two threads.
  */
@@ -416,7 +617,6 @@ inline std::shared_ptr<Typeface> fallbackTypeface(uint32_t codepoint) {
   };
   constexpr size_t kCount = sizeof(kCandidates) / sizeof(kCandidates[0]);
   detail::FallbackState& state = detail::fallbackState();
-  auto& loaded = state.loaded;
   auto& answers = state.answers;
   std::lock_guard<std::mutex> guard(state.lock);
   const auto known = answers.find(codepoint);
@@ -424,15 +624,32 @@ inline std::shared_ptr<Typeface> fallbackTypeface(uint32_t codepoint) {
   for (size_t i = 0; i < kCount; ++i) {
     const FallbackFace& candidate = kCandidates[i];
     if (!candidate.covers(codepoint)) continue;
-    auto it = loaded.find(candidate.path);
-    if (it == loaded.end()) {
-      it = loaded.emplace(candidate.path, loadTypefaceFile(candidate.path)).first;
-    }
-    if (it->second && it->second->glyphForChar(codepoint) != 0) {
-      answers[codepoint] = it->second;
-      return it->second;
+    const std::shared_ptr<Typeface>& face = state.face(candidate.path);
+    if (face && face->glyphForChar(codepoint) != 0) {
+      answers[codepoint] = face;
+      return face;
     }
   }
+#if defined(SONORE_HAS_FONTCONFIG)
+  // The faces it has already given first: a paragraph of one script asks once.
+  for (const std::shared_ptr<Typeface>& face : state.desktop)
+    if (detail::hasInkFor(*face, codepoint)) {
+      answers[codepoint] = face;
+      return face;
+    }
+  std::shared_ptr<Typeface> found;
+  detail::eachDesktopFont("sans-serif", codepoint, [&](const std::string& path) {
+    const std::shared_ptr<Typeface>& face = state.face(path);
+    if (!face || !detail::hasInkFor(*face, codepoint)) return false;
+    found = face;
+    return true;
+  });
+  if (found) {
+    state.desktop.push_back(found);
+    answers[codepoint] = found;
+    return found;
+  }
+#endif
   answers[codepoint] = nullptr;
   return nullptr;
 }
@@ -443,6 +660,8 @@ inline std::shared_ptr<Typeface> emojiTypeface() {
       "C:/Windows/Fonts/seguiemj.ttf",
 #elif defined(__APPLE__)
       "/System/Library/Fonts/Apple Color Emoji.ttc",
+#elif defined(__ANDROID__)
+      "/system/fonts/NotoColorEmoji.ttf",
 #else
       "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
       "/usr/share/fonts/noto/NotoColorEmoji.ttf",
@@ -454,20 +673,31 @@ inline std::shared_ptr<Typeface> emojiTypeface() {
   };
   detail::FallbackState& state = detail::fallbackState();
   std::lock_guard<std::mutex> guard(state.lock);
-  for (const char* path : kCandidates) {
-    auto it = state.loaded.find(path);
-    if (it == state.loaded.end()) it = state.loaded.emplace(path, loadTypefaceFile(path)).first;
-    if (!it->second || !it->second->hasColourGlyphs()) continue;
-    // Drawable, proved on a grinning face: its layers, or a PNG picture.
-    // Pictures in a form this does not decode -- LZFSE-compressed 'emjc',
-    // which newer Apple Color Emoji may hold -- would draw every emoji blank.
-    const Typeface& face = *it->second;
-    const uint16_t grin = face.glyphForChar(0x1F600);
+  // Drawable, proved on a grinning face: its layers, or a PNG picture.
+  // Pictures in a form this does not decode -- LZFSE-compressed 'emjc',
+  // which newer Apple Color Emoji may hold -- would draw every emoji blank.
+  const auto draws = [](const std::shared_ptr<Typeface>& face) {
+    if (!face || !face->hasColourGlyphs()) return false;
+    const uint16_t grin = face->glyphForChar(0x1F600);
     ImageLayer picture;
-    if (grin != 0 && (!face.colourLayers(grin).empty() || face.colourImage(grin, 64.0f, &picture)))
-      return it->second;
+    return grin != 0 && (!face->colourLayers(grin).empty() || face->colourImage(grin, 64.0f, &picture));
+  };
+  for (const char* path : kCandidates) {
+    const std::shared_ptr<Typeface>& face = state.face(path);
+    if (draws(face)) return face;
   }
-  return nullptr;
+#if defined(SONORE_HAS_FONTCONFIG)
+  if (!state.askedForEmoji) {
+    state.askedForEmoji = true;
+    detail::eachDesktopFont("emoji", 0x1F600, [&](const std::string& path) {
+      const std::shared_ptr<Typeface>& face = state.face(path);
+      if (!draws(face)) return false;
+      state.desktopEmoji = face;
+      return true;
+    });
+  }
+#endif
+  return state.desktopEmoji;
 }
 
 #undef SONORE_FALLBACK

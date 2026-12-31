@@ -21,9 +21,10 @@
 //    one). The input opens only when RemoteIo was opened with it, which the
 //    app does once the permission is granted.
 //  - An interruption -- a call, an alarm, Siri -- stops the unit. When it
-//    ends the session is made active again and the unit restarted. Media
-//    services being reset (rare, and drastic) is reported as a lost device,
-//    so the app reopens everything.
+//    ends the session is made active again and the unit restarted. Where that
+//    fails, and when media services are reset (rare, and drastic), a lost
+//    device is reported, so the app reopens everything. iOS need not say that
+//    one has ended: interrupted() is for an app that comes to the front.
 //
 // Written against the Objective-C runtime for the session and the C
 // AudioComponent API for the unit, like every Apple file here.
@@ -192,6 +193,8 @@ public:
   /** Configure the session and the unit; `record` enables bus 1. */
   bool open(RenderFn render, bool record) {
     close();
+    interrupted_.store(false, std::memory_order_relaxed);
+    lost_.store(false, std::memory_order_relaxed);
     error_.clear();
     render_ = std::move(render);
     record_ = record;
@@ -272,6 +275,13 @@ public:
   double sampleRate() const { return rate_; }
   const std::string& error() const { return error_; }
   bool takeLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
+  /** [main-thread] What to do between an interruption's end and the first
+   *  block after it, with the unit stopped: nothing has read what was played
+   *  meanwhile, and that block would have all of it at once. Kept from one
+   *  open() to the next. */
+  void setBeforeResume(std::function<void()> f) { beforeResume_ = std::move(f); }
+  /** Stopped by the system since it was opened, and not told that it is over. */
+  bool interrupted() const { return interrupted_.load(std::memory_order_acquire); }
 
 private:
   static constexpr UInt32 kMaxFrames = 4096;
@@ -292,7 +302,11 @@ private:
   static OSStatus renderCallback(void* refCon, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* ts, UInt32,
                                  UInt32 frames, AudioBufferList* io) {
     auto* self = static_cast<RemoteIo*>(refCon);
-    if (frames > kMaxFrames || !io || io->mNumberBuffers < 1 || !io->mBuffers[0].mData) return noErr;
+    if (!io || io->mNumberBuffers < 1 || !io->mBuffers[0].mData) return noErr;
+    if (frames > kMaxFrames) { // silence, and not what the buffer held before
+      std::memset(io->mBuffers[0].mData, 0, io->mBuffers[0].mDataByteSize);
+      return noErr;
+    }
     // The microphone first, so the block that reads it hears this cycle's.
     AudioRing* ring = self->ring_.load(std::memory_order_acquire);
     if (self->record_ && ring) {
@@ -332,9 +346,9 @@ private:
     }
   }
 
-  /** An interruption's end restarts the unit; a media-services reset is a
-   *  lost device. On the thread that posted it, which for the session is the
-   *  main one. */
+  /** An interruption's end restarts the unit; a unit that will not, and a
+   *  media-services reset, are a lost device. On the thread that posted it,
+   *  which for the session is the main one. */
   static void sessionNotice(CFNotificationCenterRef, void* observer, CFNotificationName name, const void*,
                             CFDictionaryRef info) {
     auto* self = static_cast<RemoteIo*>(observer);
@@ -350,20 +364,33 @@ private:
       auto value = (CFNumberRef) CFDictionaryGetValue(info, CFSTR("AVAudioSessionInterruptionTypeKey"));
       if (value && CFGetTypeID(value) == CFNumberGetTypeID()) CFNumberGetValue(value, kCFNumberLongType, &type);
     }
-    if (type == 0 && self->unit_ && self->running_) {
-      iosaudio::configure(self->record_, nullptr);
-      AudioOutputUnitStart(self->unit_);
+    const bool was = self->interrupted_.exchange(type != 0, std::memory_order_acq_rel);
+    if (type == 0 && self->unit_ && self->running_ && !self->resume(was))
+      self->lost_.store(true, std::memory_order_release);
+  }
+
+  /** The unit started again; false when it will not. `silent` is false when the
+   *  end comes late, the output opened again already: that one is playing, and
+   *  nothing of what it is given is thrown away. */
+  bool resume(bool silent) {
+    if (!iosaudio::configure(record_, nullptr)) return false;
+    if (silent && beforeResume_) {
+      AudioOutputUnitStop(unit_); // so that no block reads beside it
+      beforeResume_();
     }
+    return AudioOutputUnitStart(unit_) == noErr;
   }
 
   AudioComponentInstance unit_ = nullptr;
   RenderFn render_;
+  std::function<void()> beforeResume_;
   bool record_ = false;
   bool running_ = false;
   bool watching_ = false;
   double rate_ = 48000.0;
   std::atomic<AudioRing*> ring_{nullptr};
   std::atomic<bool> lost_{false};
+  std::atomic<bool> interrupted_{false};
   std::vector<float> inScratch_, stereo_;
   std::string error_;
 };

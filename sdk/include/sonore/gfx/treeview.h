@@ -65,6 +65,8 @@ struct TreeNode {
   std::vector<std::unique_ptr<TreeNode>> children;
   /** The node this one was added to; null for a root. Not owned. */
   TreeNode* parent = nullptr;
+  /** TreeView's: how it knows that the node went while onNeedChildren ran. */
+  std::shared_ptr<char> token;
 
   /** Append a child, owned by this node, and return it. The pointer lives as
    *  long as the child: until it is removed or this node's children are
@@ -140,7 +142,8 @@ public:
 
   /** Fill in a node's children. Called once per node, the first time it opens.
    *  A node whose callback adds nothing is a folder that turned out to be
-   *  empty, and its twisty goes away. */
+   *  empty, and its twisty goes away. It may replace the tree instead, or
+   *  delete the view. */
   std::function<void(TreeNode&)> onNeedChildren;
 
   /** The selection moved, by a click, a key or setSelectedNode: the node, or
@@ -196,17 +199,38 @@ public:
     if (!node || !node->mightHaveChildren) return false;
     if (node->isOpen == open) return false;
     node->isOpen = open;
+    detail::DeletionWatch here(this);
     if (open && !node->childrenBuilt) {
       node->childrenBuilt = true;
-      if (onNeedChildren) onNeedChildren(*node);
+      bool gone = false;
+      if (onNeedChildren) {
+        // The caller's code: a folder that is not there any more may have it
+        // read the whole library again, node and all, or close the page. A
+        // token and not the address, which a new node may have been given.
+        if (!node->token) node->token = std::make_shared<char>('\0');
+        const std::weak_ptr<char> token = node->token;
+        const std::function<void(TreeNode&)> fill = onNeedChildren;
+        fill(*node);
+        if (here.deleted) return true;
+        gone = token.expired();
+      }
       // A folder that turned out to be empty stops offering a twisty. Leaving
       // it would give the user something to click that does nothing, forever.
-      if (node->children.empty()) {
+      if (!gone && node->children.empty()) {
         node->mightHaveChildren = false;
         node->isOpen = false;
       }
     }
-    rebuild();
+    // What was chosen inside a folder that closes is out of sight, and the
+    // folder is what is left of it: so the arrow keys go on from there, and
+    // whoever shows what is chosen is told.
+    bool inside = false;
+    if (!open)
+      for (const TreeNode* p = selected_ ? selected_->parent : nullptr; p && !inside; p = p->parent)
+        inside = p == node;
+    if (inside) selected_ = node;
+    rebuild(); // which may ask for the root's children
+    if (!here.deleted && inside && onSelectionChange) onSelectionChange(selected_);
     return true;
   }
 
@@ -222,7 +246,10 @@ public:
     if (root_ && root_->mightHaveChildren && !root_->childrenBuilt && onNeedChildren) {
       root_->childrenBuilt = true;
       root_->isOpen = true;
-      onNeedChildren(*root_);
+      detail::DeletionWatch here(this); // as in setOpen
+      const std::function<void(TreeNode&)> fill = onNeedChildren;
+      fill(*root_);
+      if (here.deleted) return;
     }
     rows_.clear();
     if (root_)
@@ -248,8 +275,12 @@ public:
   /** How far the rows are scrolled, in logical pixels. */
   float scrollPosition() const { return scroll_; }
 
-  /** Holds the scroll inside the new height. */
-  void resized() override { clampScroll(); }
+  /** Holds the scroll inside the new height, and shows the selected row if it
+   *  was chosen before there was one. */
+  void resized() override {
+    clampScroll();
+    if (showWhenSized_) scrollToShow(indexOf(selected_));
+  }
 
   /** Only the rows on screen, each indented by its depth, with a twisty on
    *  every node that might have children. */
@@ -312,7 +343,7 @@ public:
     // deleted the VIEW as well -- a picker that closes on a choice -- and
     // then nothing here is left to ask.
     if (alive.deleted || selected_ != node) return;
-    if (e.clickCount >= 2) {
+    if (e.clickCount == 2) { // not a third, which would close it again
       // A double click on a folder opens it; on a leaf it chooses it. The same
       // gesture meaning "go in" either way.
       if (node->mightHaveChildren) setOpen(node, !node->isOpen);
@@ -322,8 +353,9 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (rows_.empty()) return false;
+    const float before = scroll_;
     setScrollPosition(scroll_ - delta * rowHeight_ * 3.0f);
-    return true;
+    return scroll_ != before; // one that all fits, or is at its end, leaves it to the page
   }
 
   /**
@@ -437,14 +469,25 @@ private:
     if (rows_.empty()) return;
     const int clamped = index < 0 ? 0 : (index >= (int) rows_.size() ? (int) rows_.size() - 1
                                                                     : index);
-    setSelectedNode(rows_[(size_t) clamped]);
+    TreeNode* const node = rows_[(size_t) clamped];
+    if (node != selected_) {
+      setSelectedNode(node);
+      return;
+    }
+    // At either end nothing more is selected, and a tree that was scrolled away
+    // from it with the wheel still has to come back to it.
+    scrollToShow(clamped);
+    repaint();
   }
 
   /** The smallest scroll that brings a row into view. A tree that jumped to
    *  centre the selection would move the whole list under a user who pressed
    *  Down once. */
   void scrollToShow(int row) {
-    if (row < 0) return;
+    // Selected before the tree was given a size, there is nothing to work it out
+    // against yet: the row came to lie above the top.
+    showWhenSized_ = row >= 0 && localBounds().h <= 0.0f;
+    if (row < 0 || showWhenSized_) return;
     const float top = (float) row * rowHeight_;
     const float bottom = top + rowHeight_;
     if (top < scroll_) scroll_ = top;
@@ -488,6 +531,7 @@ private:
   float rowHeight_ = 20.0f;
   float indent_ = 14.0f;
   float scroll_ = 0.0f;
+  bool showWhenSized_ = false;
 };
 
 } // namespace gfx

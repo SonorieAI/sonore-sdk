@@ -16,6 +16,10 @@ struct SonoreDsp {
   // what keeps the three bands summing back to the input.
   sonore::LinkwitzRiley lowSplit[2], highSplit[2];
   sonore::Smooth outSm;
+  // Put on the controls in the first block after a (re)start, rather than
+  // gliding to them from unity: a host prepares or resets at every start of
+  // play, and a track turned down was heard at full level for that glide.
+  bool arrived = false;
   float lastLow = -1.0f, lastHigh = -1.0f;
   float sampleRate = 48000.0f;
   bool upperWasNeeded = true;
@@ -41,6 +45,7 @@ struct SonoreDsp {
     outSm.setup(sr, 12.0f);
     outSm.snap(1.0f);
     lastLow = lastHigh = -1.0f;
+    arrived = false;
   }
 
   void process(sonore::ProcessContext& ctx, const float* p) {
@@ -94,6 +99,10 @@ struct SonoreDsp {
     // Once per block: the smoother does the ramp, so the dB-to-gain power
     // need not run per sample.
     const float target = sonore::dbToGain(p[2]);
+    if (!arrived) {
+      outSm.snap(target);
+      arrived = true;
+    }
     // Frames outside, channels inside, so the smoother takes ONE step per
     // frame and both channels share it. Stepped inside a per-channel loop it
     // advanced twice per frame -- left took the first half of the ramp, right

@@ -29,6 +29,7 @@
 // is not the place for a long message.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -69,9 +70,19 @@ public:
   std::function<void()> onDismiss;
 
   /** Sized to the parent every time it is shown, since the editor may have been
-   *  resized while it was hidden. */
+   *  resized while it was hidden. While it is shown it follows the parent's size
+   *  by itself, unless it has been given other bounds since. */
   void coverParent() {
-    if (Component* p = parent()) setBounds({0.0f, 0.0f, p->bounds().w, p->bounds().h});
+    if (Component* p = parent()) {
+      covered_ = Rect(0.0f, 0.0f, p->bounds().w, p->bounds().h);
+      setBounds(covered_);
+    }
+  }
+
+  /** Goes on covering it: the part of an editor that a resize uncovered took
+   *  clicks behind the question, and one that shrank left the answers outside. */
+  void parentSizeChanged() override {
+    if (isVisible() && hasBounds(covered_)) coverParent();
   }
 
   /** The dim: black at the dim alpha over the whole overlay, nothing at 0.
@@ -79,6 +90,9 @@ public:
   void paint(Graphics& g) override {
     if (dim_ > 0) g.fillAll(Colour(0, 0, 0, dim_));
   }
+
+  /** And so does Tab, which otherwise walks out to the knobs behind. */
+  bool keepsKeyboard() const override { return true; }
 
   /** Every pointer event stops here, including the ones that hit nothing. */
   void mouseDown(const MouseEvent&) override {}
@@ -99,8 +113,17 @@ public:
   }
 
 protected:
+  /** Whether it is exactly here, in its parent. */
+  bool hasBounds(const Rect& r) const {
+    const Rect& b = bounds();
+    return b.x == r.x && b.y == r.y && b.w == r.w && b.h == r.h;
+  }
+
   /** The dim's alpha, 0 (none) to 255 (black); setDimAlpha sets it. */
   uint8_t dim_ = 120;
+
+private:
+  Rect covered_; // what coverParent() last made it
 };
 
 /**
@@ -150,8 +173,9 @@ public:
     coverParent();
     setVisible(true);
     resized();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    // Last: the field that loses the keyboard may take this away as it commits.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
   }
 
   /** The button Return presses: a 0-based index into show()'s `buttons`, or
@@ -179,8 +203,12 @@ public:
    *  landed rather than hunting for it in pixels. */
   Rect panelBounds() const {
     const Rect b = localBounds();
-    const float w = b.w * 0.8f < kMaxWidth ? b.w * 0.8f : kMaxWidth;
-    const float h = panelHeight(w);
+    // Wide enough for its buttons, and no larger than the editor: a panel taller
+    // than that had its buttons below the bottom edge, and a question nobody can
+    // answer with the mouse keeps the editor behind it for good.
+    const float wanted = (std::max)(b.w * 0.8f < kMaxWidth ? b.w * 0.8f : kMaxWidth, buttonsWidth());
+    const float w = (std::min)(wanted, b.w);
+    const float h = (std::min)(panelHeight(w), b.h);
     return {(b.w - w) * 0.5f, (b.h - h) * 0.5f, w, h};
   }
 
@@ -221,7 +249,9 @@ public:
     }
     if (!message_.empty()) {
       g.setColour(lf.text());
-      font().drawWrapped(g, message_, Rect(textX, y, textW, panel.bottom() - y));
+      // As much of it as there is room for above the buttons.
+      const float bottom = panel.bottom() - kPad * 2.0f - kButtonHeight;
+      font().drawWrapped(g, message_, Rect(textX, y, textW, bottom - y));
     }
   }
 
@@ -266,6 +296,13 @@ private:
   float buttonWidth(const std::string& label) const {
     const float w = font().stringWidth(label) + kPad * 2.0f;
     return w < kMinButtonWidth ? kMinButtonWidth : w;
+  }
+
+  float buttonsWidth() const {
+    float w = kPad * 2.0f;
+    for (size_t i = 0; i < buttons_.size(); ++i)
+      w += buttonWidth(buttons_[i]->label()) + (i ? kPad * 0.5f : 0.0f);
+    return w;
   }
 
   float panelHeight(float width) const {
@@ -321,31 +358,47 @@ public:
     if (content_ && content_ != content) removeChild(content_);
     content_ = content;
     target_ = target;
+    width_ = width;
+    height_ = height;
     coverParent();
-    place(width, height);
-    if (content_) {
-      addChild(content_);
+    if (content_) addChild(content_);
+    setVisible(true);
+    resized();
+    repaint();
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this); // last: see AlertOverlay
+  }
+
+  /** Places the bubble for the overlay's size, pointing where show() said. An
+   *  editor whose resize moves the target calls show() again. */
+  void resized() override {
+    if (!isVisible()) return;
+    place(width_, height_);
+    if (content_)
       content_->setBounds({bubble_.x + kPad, bubble_.y + kPad, bubble_.w - kPad * 2.0f,
                            bubble_.h - kPad * 2.0f});
-    }
-    setVisible(true);
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
-    repaint();
+  }
+
+  /** Content that is destroyed, or taken elsewhere, is not shown any more. */
+  void childRemoved(Component* child) override {
+    if (child == content_) content_ = nullptr;
   }
 
   /** Hide it and give the content back -- taken out of the bubble, not
    *  deleted -- then fire onDismissed. Does nothing while hidden. */
   void dismiss() {
     if (!isVisible()) return;
+    detail::DeletionWatch here(this); // a field in the content commits as it is hidden
     setVisible(false);
-    if (content_) {
-      removeChild(content_);
-      content_ = nullptr;
-    }
+    if (here.deleted) return;
+    Component* const shown = content_;
+    content_ = nullptr;
+    if (shown) removeChild(shown);
     if (MouseRouter* r = routerFor(this))
       if (r->focused() == this) r->setFocus(nullptr);
-    if (onDismissed) onDismissed();
     repaint();
+    // Last, and a copy: closing is where this is destroyed, handler and all.
+    const std::function<void()> tell = onDismissed;
+    if (tell) tell();
   }
 
   /** After the call-out went away by any route: a click outside, Escape, or
@@ -452,6 +505,7 @@ private:
   Component* content_ = nullptr;
   Rect target_;
   Rect bubble_;
+  float width_ = 0.0f, height_ = 0.0f; // as asked for; the overlay may have less room
   bool above_ = false;
 };
 

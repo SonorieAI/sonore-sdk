@@ -23,8 +23,8 @@
 //     "Sample \"%s\" not found" = "Échantillon \"%s\" introuvable"
 //
 // UTF-8, with or without a byte-order mark, or UTF-16 with one (either byte
-// order). One mapping per line, both sides double-quoted. Inside the quotes \" \' \\
-// \n \t and \r are escapes; any other backslash is kept as written. A line
+// order). One mapping per line, both sides double-quoted. Inside the quotes \" \'
+// \\ \n \t and \r are escapes; any other backslash is kept as written. A line
 // that is not a mapping, a language or a countries line is ignored -- which
 // is how comments work, whatever they start with. A mapping that cannot be
 // read (a missing quote, no '=') is skipped and its line number recorded, so

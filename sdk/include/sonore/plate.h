@@ -79,7 +79,7 @@ public:
    *  clears the tank as reset() does. No allocation: every line is a fixed
    *  array. The channel count is not read: the plate is always stereo. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     scale_ = sr_ / kPaperRate;
     if (scale_ > kMaxScale) scale_ = kMaxScale; // sized for 384 kHz
     scaleTaps();
@@ -109,8 +109,8 @@ public:
     bw_.setCutoff(clampf(p.bandwidthHz, 100.0f, sr_ * 0.45f));
     for (int c = 0; c < 2; ++c) damp_[c].setCutoff(clampf(p.dampingHz, 100.0f, sr_ * 0.45f));
     excursion_ = clampf(p.modDepth, 0.0f, 1.0f) * 8.0f * scale_;
-    incL_ = clampf(p.modRateHz, 0.01f, 5.0f) / sr_;
-    incR_ = incL_ * 1.19f;
+    incL_ = (double) clampf(p.modRateHz, 0.01f, 5.0f) / (double) sr_;
+    incR_ = incL_ * 1.19;
     mixL_.setMix(params_.mix);
     mixR_.setMix(params_.mix);
   }
@@ -134,17 +134,25 @@ public:
     din1_.reset(); din2_.reset(); din3_.reset(); din4_.reset();
     apfL_.reset(); dL1_.reset(); apfL2_.reset(); dL2_.reset();
     apfR_.reset(); dR1_.reset(); apfR2_.reset(); dR2_.reset();
-    phL_ = 0.0f;
-    phR_ = 0.25f;
+    phL_ = 0.0;
+    phR_ = 0.25;
   }
-  /** The tail's length to `floorDb`, for the host's tail report. */
+  /** The tail's length to `floorDb`, for the host's tail report: the laps, and
+   *  after them the ringing of the slowest section that is always heard, the
+   *  modulated allpass of the right half. With little decay that is all there
+   *  is: counted in laps alone, a plate with a decay of 0 gave a quarter of
+   *  its real length, and an export was cut off there. */
   int tailSamples(float floorDb = -80.0f) const {
     // In double and capped: at the documented 0.9999 a lap loses 0.002 dB,
     // and the float product ran past INT_MAX at 192 kHz -- converting that
     // to int is undefined, and it came out as -2147481728.
     const double perLapDb = 40.0 * std::log10(params_.decay < 1e-4f ? 1e-4 : (double) params_.decay);
     if (!(perLapDb < 0.0)) return 2147483647; // a loop gain of 1 never decays
-    const double samples = (double) floorDb / perLapDb * kLapSeconds * sr_ + pre_;
+    const double ring = (double) floorDb / (20.0 * std::log10(0.70)) * 908.0 / kPaperRate;
+    // A fifth over: a lap is that long on average, and longer at the pitches the
+    // allpasses in it hold back, which are the last to be heard.
+    const double laps = (double) floorDb / perLapDb;
+    const double samples = (1.2 * laps * kLapSeconds + ring) * sr_ + pre_;
     return samples < 2147483647.0 ? (int) samples : 2147483647;
   }
 
@@ -181,8 +189,8 @@ public:
     {
       float t = v + crossR * decay;
       phL_ += incL_;
-      if (phL_ >= 1.0f) phL_ -= 1.0f;
-      t = apfMod(apfL_, tap_[T672] + excursion_ * fastmath::sinTurns(phL_), 0.70f, t);
+      if (phL_ >= 1.0) phL_ -= 1.0;
+      t = apfMod(apfL_, tap_[T672] + excursion_ * fastmath::sinTurns((float) phL_), 0.70f, t);
       const float d1 = dL1_.read(tap_[T4453]);
       dL1_.write(flushDenormal(t));
       t = damp_[0].lp(d1) * decay;
@@ -193,8 +201,8 @@ public:
     {
       float t = v + crossL * decay;
       phR_ += incR_;
-      if (phR_ >= 1.0f) phR_ -= 1.0f;
-      t = apfMod(apfR_, tap_[T908] + excursion_ * fastmath::sinTurns(phR_), 0.70f, t);
+      if (phR_ >= 1.0) phR_ -= 1.0;
+      t = apfMod(apfR_, tap_[T908] + excursion_ * fastmath::sinTurns((float) phR_), 0.70f, t);
       const float d1 = dR1_.read(tap_[T4217]);
       dR1_.write(flushDenormal(t));
       t = damp_[1].lp(d1) * decay;
@@ -274,7 +282,8 @@ private:
   Parameters params_{};
   float sr_ = 48000.0f, scale_ = 48000.0f / 29761.0f, pre_ = 480.0f;
   Glide decayGlide_{0.5f, 0.5f};
-  float excursion_ = 8.0f, incL_ = 0.0f, incR_ = 0.0f, phL_ = 0.0f, phR_ = 0.25f;
+  float excursion_ = 8.0f;
+  double incL_ = 0.0, incR_ = 0.0, phL_ = 0.0, phR_ = 0.25; // in turns; a float drifts, as in Lfo
 };
 
 } // namespace sonore

@@ -39,7 +39,8 @@ namespace sonore {
  * setBand() and process() -- one stereo frame -- run on the audio thread.
  * Each band's detector is stereo-linked, so the image stays put, and keeps
  * running while the band is bypassed; soloing any band mutes the bands not
- * soloed. gainChangeDb() is the faceplate's meter, makeup included.
+ * soloed. Both fade (a 10 ms Glide) once audio runs. gainChangeDb() is the
+ * faceplate's meter, makeup included.
  */
 template <int Bands = 3>
 class MultibandDynamics {
@@ -65,10 +66,12 @@ public:
   /** Take spec.sampleRate, apply every band's settings for it and clear the
    *  state (reset()). Nothing is allocated. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     splitL_.setSampleRate(sr_);
     splitR_.setSampleRate(sr_);
     for (int b = 0; b < Bands; ++b) {
+      bypassed_[b].setSampleRate(sr_);
+      muted_[b].setSampleRate(sr_);
       down_[b].setSampleRate(sr_);
       down_[b].setDetector(VcaCompressor::Detector::Peak);
       up_[b].setSampleRate(sr_);
@@ -77,13 +80,16 @@ public:
     reset();
   }
   /** Silence: the splitters' filters and every band's detector cleared, the
-   *  gliding settings landed. The settings stay. */
+   *  gliding settings and the bypass and solo fades landed. The settings
+   *  stay. */
   void reset() {
     splitL_.reset();
     splitR_.reset();
     for (int b = 0; b < Bands; ++b) {
       down_[b].reset();
       up_[b].reset();
+      bypassed_[b].snap();
+      muted_[b].snap();
     }
   }
   /** Crossover k (ascending) in Hz. */
@@ -93,12 +99,17 @@ public:
   }
   /** Band `b`, 0-based from the lowest; an index outside 0..Bands-1 is
    *  ignored. Applied at once: threshold, ratio, makeup and the upward
-   *  boost glide once audio runs, the knee and timing change in one sample.
-   *  Allocation-free. */
+   *  boost glide once audio runs, bypass and solo fade, the knee and timing
+   *  change in one sample. Allocation-free. */
   void setBand(int b, const BandSettings& s) {
     if (b < 0 || b >= Bands) return;
     settings_[b] = s;
     apply(b);
+    bypassed_[b].set(s.bypass ? 1.0f : 0.0f);
+    // Every band's: a solo here is what mutes the others.
+    bool anySolo = false;
+    for (int i = 0; i < Bands; ++i) anySolo = anySolo || settings_[i].solo;
+    for (int i = 0; i < Bands; ++i) muted_[i].set(anySolo && !settings_[i].solo ? 1.0f : 0.0f);
   }
   /** The settings band `b` was last given (the defaults until then); an
    *  index outside 0..Bands-1 reads the nearest band. */
@@ -113,8 +124,6 @@ public:
     float l[Bands], r[Bands];
     splitL_.process(left, l);
     splitR_.process(right, r);
-    bool anySolo = false;
-    for (int b = 0; b < Bands; ++b) anySolo = anySolo || settings_[b].solo;
     float outL = 0.0f, outR = 0.0f;
     for (int b = 0; b < Bands; ++b) {
       // Stereo-linked: one detector hears the louder side, both sides get
@@ -124,14 +133,21 @@ public:
       // it was, they froze, and un-bypassing applied the gain reduction from
       // before: 25 dB of it, on a signal by then 40 dB under threshold.
       const float dynamic = down_[b].computeGain(key) * up_[b].computeGain(key);
+      // Bypassed or muted in one sample, a band stepped by all of its gain
+      // change, or all of its level: a click.
+      const float bypassed = bypassed_[b].next(), muted = muted_[b].next();
       float g = 1.0f;
-      if (!settings_[b].bypass) {
+      if (bypassed == 0.0f) {
         g = dynamic;
         gainDb_[b] = -down_[b].gainReduction() + up_[b].gainChange() + settings_[b].makeupDb;
-      } else {
+      } else if (bypassed == 1.0f) {
         gainDb_[b] = 0.0f;
+      } else {
+        g = dynamic + bypassed * (1.0f - dynamic);
+        gainDb_[b] = gainToDb(g);
       }
-      if (anySolo && !settings_[b].solo) continue;
+      if (muted == 1.0f) continue;
+      g *= 1.0f - muted;
       outL += l[b] * g;
       outR += r[b] * g;
     }
@@ -160,6 +176,8 @@ private:
   VcaCompressor down_[Bands];
   UpwardCompressor up_[Bands];
   BandSettings settings_[Bands];
+  /** How far each band is bypassed and muted by a solo: 0 not, 1 all the way. */
+  Glide bypassed_[Bands], muted_[Bands];
   float gainDb_[Bands]{};
   float sr_ = 48000.0f;
 };

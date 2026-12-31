@@ -554,6 +554,44 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ── Resized past its limits ────────────────────────────────────────
+  //
+  // The page takes the nearest size it can. A host that is not this SDK's gets
+  // no ui:resize for it, which some take for a minimum; the SDK's own offers a
+  // feature to be told by.
+  {
+    struct Resize {
+      void* handle;
+      int (*ui_resize)(void*, int, int);
+    };
+    static int askedW = 0, tookW = 0, tookH = 0;
+    Resize resize{nullptr, [](void*, int w, int) { askedW = w; return 0; }};
+    Resize taken{nullptr, [](void*, int w, int h) { tookW = w; tookH = h; return 0; }};
+    Lv2Feature resizeFeature{"http://lv2plug.in/ns/extensions/ui#resize", &resize};
+    Lv2Feature takenFeature{"urn:sonorie:ui:sizeTaken", &taken};
+    const auto* sizer = (const Resize*) d->extension_data("http://lv2plug.in/ns/extensions/ui#resize");
+    for (const bool ours : {false, true}) {
+      const Lv2Feature* sized[] = {&parentFeature, &idleFeature, &mapFeature, &resizeFeature,
+                                   ours ? &takenFeature : nullptr, nullptr};
+      Lv2UiWidget w = nullptr;
+      Lv2UiHandle h = d->instantiate(d, "urn:test", bundle.c_str(), writeFunction, nullptr, &w, sized);
+      askedW = tookW = tookH = 0;
+      const bool took = h && sizer && sizer->ui_resize(h, 3000, 40) == 0;
+      RECT r{};
+      if (w) GetClientRect((HWND) w, &r);
+      char line[200];
+      std::snprintf(line, sizeof(line), "asked for 3000x40 the page is %ldx%ld, with %s ui:resize and told %dx%d",
+                    (long) r.right, (long) r.bottom, askedW ? "a" : "no", tookW, tookH);
+      check(took && r.right < 3000 && r.bottom > 40 && askedW == 0 &&
+                (ours ? tookW == r.right && tookH == r.bottom : tookW == 0),
+            line);
+      if (h) {
+        pump(500, h, idle);
+        d->cleanup(h);
+      }
+    }
+  }
+
   DestroyWindow(parent);
   FreeLibrary(lib);
 

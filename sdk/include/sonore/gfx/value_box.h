@@ -33,6 +33,10 @@
 // without a dialog. That is Return's answer. Clicking away from the field
 // takes the keyboard with it, and a field left open without one is stuck --
 // so there the field closes on the old value, as the reference's does.
+//
+// And one nobody changed is not a value anybody entered. What is shown is
+// rounded: a field opened over 2304.7 Hz and left again wrote 2.30 kHz into the
+// parameter, and an edit into the host's undo history, for a look.
 #pragma once
 
 #include <functional>
@@ -79,6 +83,7 @@ public:
 
     editor_.setVisible(false);
     editor_.onReturn = [this](const std::string& typed) { commit(typed, false); };
+    editor_.onTextChange = [this](const std::string&) { typedIn_ = true; };
     // Focus lost is a COMMIT, not a cancel. Clicking away from a field you have
     // just typed into means you are done with it; asking for Return as well is
     // the behaviour that makes people type a value, look at it, click the next
@@ -138,12 +143,15 @@ public:
   void beginEditing() {
     if (!editable_ || editing_) return;
     editing_ = true;
+    typedIn_ = false;
     editor_.setBounds(localBounds());
     editor_.setText(text_);
     editor_.setVisible(true);
     editor_.selectAll();
-    if (MouseRouter* r = routerFor(this)) r->setFocus(&editor_);
     repaint();
+    // Last: another box that loses the keyboard commits, and what its owner
+    // does about that may be to rebuild the editor around both.
+    if (MouseRouter* r = routerFor(this)) r->setFocus(&editor_);
   }
 
   /** Escape, or losing the ability to edit. The typed text is discarded and the
@@ -188,14 +196,29 @@ private:
    *  the owner says. */
   void commit(const std::string& typed, bool focusGone) {
     if (!editing_) return;
+    if (committing_) {
+      // The owner, being told below, took the keyboard: what was typed is
+      // already with it, and asking again would set it twice.
+      focusWent_ = focusWent_ || focusGone;
+      return;
+    }
+    if (!typedIn_) {
+      cancel();
+      return;
+    }
     // Accepted or not, the DECISION belongs to whoever owns the parameter --
     // and it is the owner's code, which may destroy this box with the editor
     // around it.
     bool accepted = false;
     if (onTextEntered) {
       detail::DeletionWatch alive(this);
+      committing_ = true;
+      focusWent_ = false;
       accepted = onTextEntered(typed);
       if (alive.deleted) return;
+      committing_ = false;
+      if (!editing_) return; // cancelled meanwhile
+      focusGone = focusGone || focusWent_;
     }
     if (!accepted && !focusGone) {
       // Stay, and select what was typed so the next keystroke replaces it.
@@ -219,6 +242,9 @@ private:
   Justify justify_ = Justify::Right;
   bool editable_ = true;
   bool editing_ = false;
+  bool typedIn_ = false; // since the field came up
+  bool committing_ = false; // the owner is being told
+  bool focusWent_ = false;  // and took the keyboard
 };
 
 } // namespace gfx

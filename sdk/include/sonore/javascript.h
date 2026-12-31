@@ -148,6 +148,54 @@ class JsVar;
 namespace detail {
 namespace js {
 
+/** A name's hash, with a number in it no script can know. The standard
+ *  library's is fixed, and MSVC's is FNV-1a: a script can choose names that
+ *  all fall into one bucket, and declaring 40,000 of them ran for 2.5 seconds
+ *  against a limit of one, as looking a name up is not a step it is told of. */
+struct NameHash {
+  uint64_t seed = processSeed();
+
+  size_t operator()(const std::string& s) const {
+    const char* p = s.data();
+    size_t n = s.size();
+    uint64_t h = seed ^ (uint64_t) n;
+    for (; n > 8; p += 8, n -= 8) h = mixed(h ^ load<uint64_t>(p));
+    // The last eight or fewer, without a call to copy them: this runs for
+    // every name a script reads.
+    uint64_t last = 0;
+    if (n >= 4) last = ((uint64_t) load<uint32_t>(p) << 32) | load<uint32_t>(p + n - 4);
+    else if (n) last = ((uint64_t) (uint8_t) p[0] << 16) | ((uint64_t) (uint8_t) p[n / 2] << 8) | (uint8_t) p[n - 1];
+    return (size_t) mixed(h ^ last);
+  }
+
+private:
+  static uint64_t processSeed() {
+    static const uint64_t seed = [] {
+      try {
+        std::random_device device;
+        return ((uint64_t) device() << 32) ^ device();
+      } catch (...) {
+        return (uint64_t) 0x9E3779B97F4A7C15ull; // no randomness here: a hash, and no more
+      }
+    }();
+    return seed;
+  }
+  template <typename Word>
+  static Word load(const char* p) {
+    Word word;
+    std::memcpy(&word, p, sizeof(word));
+    return word;
+  }
+  static uint64_t mixed(uint64_t h) {
+    h *= 0xFF51AFD7ED558CCDull;
+    h = (h ^ (h >> 32)) * 0xC4CEB9FE1A85EC53ull;
+    return h ^ (h >> 32);
+  }
+};
+template <typename Value>
+using NameMap = std::unordered_map<std::string, Value, NameHash>;
+using NameSet = std::unordered_set<std::string, NameHash>;
+
 class Interp;
 class ArrayObject;
 class FunctionObject;
@@ -173,8 +221,14 @@ struct StringRep {
   std::string text;
   size_t units = 0; // length in UTF-16 code units, which is what .length says
   bool ascii = true;
+  /** Where every kStride-th unit is, for text that is not ASCII; made the
+   *  first time a unit past the first stride is asked for by its number. Each
+   *  is the byte its character starts at, twice, plus one where the unit is
+   *  the second of a pair. */
+  static constexpr size_t kStride = 128;
+  mutable std::unique_ptr<size_t[]> strides;
   std::shared_ptr<Meter> meter;
-  long long charged = 0;
+  mutable long long charged = 0;
   StringRep() = default;
   StringRep(const StringRep&) = delete;
   StringRep& operator=(const StringRep&) = delete;
@@ -393,7 +447,9 @@ public:
   bool looselyEquals(const JsVar& other) const;
 
   /** A deep copy of arrays and objects (shared structure and cycles are kept
-   *  as they were); functions are shared, not copied. */
+   *  as they were); functions are shared, not copied. The copy is yours and
+   *  no engine's: one with a cycle in it is never freed unless you break the
+   *  cycle before you let go of it, since no collector knows of it. */
   JsVar clone() const;
 
   // ── JSON ─────────────────────────────────────────────────────────────────
@@ -452,7 +508,9 @@ public:
   /** The property's value, or undefined. */
   JsVar getProperty(const std::string& name) const;
   /** Sets an own property, replacing its value if it exists (and keeping
-   *  its place in the order); a new one is enumerable and goes last. */
+   *  its place in the order); a new one is enumerable and goes last. An
+   *  object a script has frozen is frozen to scripts: this still changes it,
+   *  as the other calls here do, and what it adds a script cannot change. */
   void setProperty(const std::string& name, const JsVar& value);
   /** True if there was such a property. */
   bool removeProperty(const std::string& name);
@@ -516,9 +574,10 @@ private:
   std::vector<Property> props_;
   // Built once an object has more than a handful of properties; below that a
   // linear scan is faster than hashing.
-  std::unique_ptr<std::unordered_map<std::string, uint32_t>> index_;
+  std::unique_ptr<detail::js::NameMap<uint32_t>> index_;
   std::shared_ptr<DynamicObject> proto_;
   bool explicitProto_ = false; // false: the default for the kind (Object, Array, Function)
+  bool frozen_ = false; // Object.freeze: no new properties, and an array's elements stay
   JsVar::Kind cellKind_ = JsVar::Kind::Object;
   std::shared_ptr<detail::js::Meter> meter_;
   long long charged_ = 0;
@@ -713,6 +772,53 @@ inline std::shared_ptr<StringRep> makeRep(std::string text, const std::shared_pt
     meter->bytes += rep->charged;
   }
   return rep;
+}
+
+/** Units [from, to) of a string that is not ASCII, without decoding what comes
+ *  before them: s[i], charCodeAt and the rest each decoded the whole text, so
+ *  a loop over 40,000 characters with one accent among them took seconds. */
+inline std::u16string unitsBetween(const StringRep& r, size_t from, size_t to) {
+  const unsigned char* s = (const unsigned char*) r.text.data();
+  const size_t n = r.text.size();
+  std::u16string out;
+  to = (std::min)(to, r.units);
+  if (from >= to) return out;
+  if (from >= StringRep::kStride && !r.strides) {
+    const size_t count = r.units / StringRep::kStride + 1;
+    r.strides.reset(new size_t[count]);
+    for (size_t i = 0, unit = 0; i < n;) {
+      const size_t start = i;
+      const size_t width = decodeCodePoint(s, n, i) >= 0x10000 ? 2 : 1;
+      for (size_t k = 0; k < width; ++k, ++unit)
+        if (unit % StringRep::kStride == 0 && unit < r.units) r.strides[unit / StringRep::kStride] = start * 2 + k;
+    }
+    if (r.meter) {
+      const long long bytes = (long long) (count * sizeof(size_t));
+      r.charged += bytes;
+      r.meter->bytes += bytes;
+    }
+  }
+  size_t i = 0, unit = 0;
+  if (from >= StringRep::kStride) {
+    const size_t stride = r.strides[from / StringRep::kStride];
+    i = stride / 2;
+    unit = from / StringRep::kStride * StringRep::kStride - stride % 2;
+  }
+  out.reserve(to - from);
+  const auto add = [&](char16_t u) {
+    if (unit >= from && unit < to) out += u;
+    ++unit;
+  };
+  while (i < n && unit < to) {
+    const uint32_t cp = decodeCodePoint(s, n, i);
+    if (cp >= 0x10000) {
+      add((char16_t) (0xD800 + ((cp - 0x10000) >> 10)));
+      add((char16_t) (0xDC00 + ((cp - 0x10000) & 0x3FF)));
+    } else {
+      add((char16_t) cp);
+    }
+  }
+  return out;
 }
 
 /** Joins two canonical strings into canonical text: a high surrogate at the
@@ -1465,17 +1571,52 @@ public:
     parent.reset();
     for (Binding& b : vars) Access::dropRef(b.value, out);
     vars.clear();
+    index_.reset();
     Access::dropRef(thisValue, out);
   }
   Binding* find(const std::string& name) {
+    if (index_) {
+      const auto it = index_->find(name);
+      return it == index_->end() ? nullptr : &vars[it->second];
+    }
     for (Binding& b : vars)
       if (b.name.size() == name.size() && b.name == name) return &b;
     return nullptr;
   }
+  /** A name find() does not know. Each was looked for among all those before
+   *  it, and declaring does not count as a step of the script: one megabyte
+   *  of `let`s ran for a minute past any time limit, deaf to stop(). Past a
+   *  handful they have an index, as an object's properties do. */
+  void add(const std::string& name, const JsVar& value, uint8_t flags) {
+    vars.push_back(Binding{name, value, flags});
+    if (index_) index_->emplace(name, (uint32_t) (vars.size() - 1));
+    else if (vars.size() > kUnindexed) reindex();
+  }
+  /** Forgets these names, all in one go: one at a time, each would move
+   *  every variable after it. */
+  void remove(const std::vector<std::string>& names) {
+    std::unordered_set<const Binding*> gone;
+    for (const std::string& name : names)
+      if (const Binding* b = find(name)) gone.insert(b);
+    if (gone.empty()) return;
+    std::vector<Binding> kept;
+    kept.reserve(vars.size() - gone.size());
+    for (Binding& b : vars)
+      if (!gone.count(&b)) kept.push_back(std::move(b));
+    vars.swap(kept);
+    index_.reset();
+    if (vars.size() > kUnindexed) reindex();
+  }
+  void copyVars(const Scope& from) {
+    vars = from.vars;
+    index_.reset();
+    if (vars.size() > kUnindexed) reindex();
+  }
   void recharge() {
     if (!meter) return;
     const long long now =
-        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16));
+        (long long) (sizeof(Scope) + 48 + vars.capacity() * (sizeof(Binding) + 16) +
+                     (index_ ? vars.size() * (sizeof(std::string) + 48) : 0));
     meter->bytes += now - charged;
     charged = now;
   }
@@ -1487,6 +1628,15 @@ public:
   bool isFunction = false; // where `var` declarations land
   std::shared_ptr<Meter> meter;
   long long charged = 0;
+
+private:
+  static constexpr size_t kUnindexed = 16;
+  void reindex() {
+    index_.reset(new NameMap<uint32_t>());
+    index_->reserve(vars.size() * 2);
+    for (size_t i = 0; i < vars.size(); ++i) index_->emplace(vars[i].name, (uint32_t) i);
+  }
+  std::unique_ptr<NameMap<uint32_t>> index_;
 };
 
 inline void FunctionObject::gcVisit(std::vector<const GcNode*>& out) const {
@@ -2003,8 +2153,10 @@ private:
 
 // ── The syntax tree ─────────────────────────────────────────────────────────
 
+// TrueLit and FalseLit: True and False alone are macros in Xlib.h, which the
+// editor brings in on Linux.
 enum class N : uint8_t {
-  Num, Str, Template, Ident, This, Null, True, False, ArrayLit, ObjectLit, Prop, Func,
+  Num, Str, Template, Ident, This, Null, TrueLit, FalseLit, ArrayLit, ObjectLit, Prop, Func,
   Member, Index, Call, New, Unary, Update, Binary, Logical, Conditional, Assign, Sequence,
   Spread, OptChain, Hole,
   VarDecl, Declarator, ExprStmt, Block, If, For, ForIn, ForOf, While, DoWhile, Break,
@@ -2018,6 +2170,7 @@ enum NodeFlags : uint8_t {
   kHasLexical = 8,   // a block that declares let, const or a function
   kPerIteration = 16, // a loop whose closures need a binding per iteration
   kParen = 32,       // written in parentheses
+  kAlsoVar = 64,     // a function in a block that is a `var` outside it too
 };
 
 enum class Decl : uint8_t { Var, Let, Const };
@@ -2086,7 +2239,8 @@ inline Node::~Node() {
 struct Program {
   std::string source;
   std::unique_ptr<Node> root;
-  std::vector<std::string> varNames; // `var`s at the top level
+  std::vector<std::string> varNames; // `var`s and functions at the top level
+  std::vector<std::string> blockFunctions; // functions in blocks that are globals too
   bool isExpression = false;
   std::shared_ptr<Meter> meter;
   long long charged = 0;
@@ -2115,6 +2269,7 @@ public:
     auto root = node(N::Program, cur());
     while (cur().type != Tok::End) root->kids.push_back(parseStatement());
     markLexical(*root);
+    if (ctx_.back().blockFunctions) hoistBlockFunctions(*root, nullptr, prog_.blockFunctions);
     ctx_.pop_back();
     return root;
   }
@@ -2145,6 +2300,8 @@ private:
     std::vector<std::string>* varNames = nullptr;
     int loops = 0;
     int switches = 0;
+    int blocks = 0; // open now: 0 is the function's own top level
+    bool blockFunctions = false; // some block has declared a function
   };
 
   Program& prog_;
@@ -2155,6 +2312,8 @@ private:
   std::vector<size_t> match_; // for each '(' the index of its ')'
   size_t at_ = 0;
   std::vector<Context> ctx_;
+  /** The `var`s of each function being read that has many: see addVar(). */
+  std::unordered_map<const std::vector<std::string>*, NameSet> varsSeen_;
   int closures_ = 0;
 
   void setTokens(const std::vector<Token>& tokens) {
@@ -2249,9 +2408,17 @@ private:
     unexpected();
   }
 
-  void addVar(const std::string& name) {
-    std::vector<std::string>* names = ctx_.back().varNames;
-    if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+  void addVar(const std::string& name) { addName(ctx_.back().varNames, name); }
+  void addName(std::vector<std::string>* names, const std::string& name) {
+    if (names->size() <= 16) {
+      if (std::find(names->begin(), names->end(), name) == names->end()) names->push_back(name);
+      return;
+    }
+    // Many of them: a list searched for each is a script that takes a minute
+    // to read (Scope::add).
+    NameSet& seen = varsSeen_[names];
+    if (seen.empty()) seen.insert(names->begin(), names->end());
+    if (seen.insert(name).second) names->push_back(name);
   }
 
   /** Marks a block (or body) that declares something lexically, so that only
@@ -2262,6 +2429,62 @@ private:
       if ((k->kind == N::VarDecl && k->decl != Decl::Var) || k->kind == N::FuncDecl)
         block.flags |= kHasLexical;
     }
+  }
+
+  /** Which functions declared in blocks are also `var`s of the function (or
+   *  program) around them: ECMAScript's Annex B.3.3. Those a `var` of that
+   *  name could replace without an error, so not where a block around it, or
+   *  the function itself, has a let or const of the name, nor where a
+   *  parameter has it. Decided once the whole body has been read, because the
+   *  let may come after the block. */
+  void hoistBlockFunctions(Node& body, const FunctionCode* code, std::vector<std::string>& names) {
+    NameMap<int> taken;
+    if (code)
+      for (const std::string& p : code->params) ++taken[p];
+    for (const auto& k : body.kids)
+      if (isLexicalDecl(k.get()))
+        for (const auto& d : k->kids) ++taken[d->str];
+    for (const auto& k : body.kids) hoistFrom(k.get(), taken, names);
+  }
+
+  static bool isLexicalDecl(const Node* n) {
+    return n && n->kind == N::VarDecl && n->decl != Decl::Var;
+  }
+
+  /** One statement of it; `taken` counts, for every name, the scopes around
+   *  this one that declare it. */
+  void hoistFrom(Node* n, NameMap<int>& taken, std::vector<std::string>& names) {
+    if (!n) return;
+    switch (n->kind) {
+      case N::Block: case N::If: case N::For: case N::ForIn: case N::ForOf: case N::While:
+      case N::DoWhile: case N::Try: case N::Switch: case N::Case: break;
+      default: return; // an expression, or a statement with none inside
+    }
+    guard();
+    const auto declare = [&taken](const Node* k, int change) {
+      if (isLexicalDecl(k))
+        for (const auto& d : k->kids) taken[d->str] += change;
+    };
+    const auto declareAll = [&](int change) {
+      if (n->kind == N::Block)
+        for (const auto& k : n->kids) declare(k.get(), change);
+      if (n->kind == N::For || n->kind == N::ForIn || n->kind == N::ForOf) declare(n->kid(0), change);
+      if (n->kind == N::Switch) // one block, whatever case a declaration is in
+        for (size_t c = 1; c < n->kids.size(); ++c)
+          for (const auto& k : n->kids[c]->kids) declare(k.get(), change);
+    };
+    declareAll(1);
+    for (const auto& k : n->kids) {
+      if (!k || k->kind != N::FuncDecl) {
+        hoistFrom(k.get(), taken, names);
+        continue;
+      }
+      const auto found = taken.find(k->str);
+      if (found != taken.end() && found->second > 0) continue;
+      k->flags |= kAlsoVar;
+      addName(&names, k->str);
+    }
+    declareAll(-1);
   }
 
   // ── Statements ────────────────────────────────────────────────────────────
@@ -2369,11 +2592,25 @@ private:
   std::unique_ptr<Node> parseBlock() {
     auto n = node(N::Block, cur());
     expect(Tok::LBrace);
+    ++ctx_.back().blocks;
     while (cur().type != Tok::RBrace) {
       if (cur().type == Tok::End) unexpected();
       n->kids.push_back(parseStatement());
     }
+    --ctx_.back().blocks;
     next();
+    markLexical(*n);
+    return n;
+  }
+
+  /** What an `if` runs. A function there, without braces, is in a block of
+   *  its own (Annex B.3.4). */
+  std::unique_ptr<Node> parseBranch() {
+    if (!isName("function")) return parseStatement();
+    auto n = node(N::Block, cur());
+    ++ctx_.back().blocks;
+    n->kids.push_back(parseStatement());
+    --ctx_.back().blocks;
     markLexical(*n);
     return n;
   }
@@ -2413,10 +2650,10 @@ private:
     expect(Tok::LParen);
     n->kids.push_back(parseExpression(false));
     expect(Tok::RParen);
-    n->kids.push_back(parseStatement());
+    n->kids.push_back(parseBranch());
     if (isName("else")) {
       next();
-      n->kids.push_back(parseStatement());
+      n->kids.push_back(parseBranch());
     }
     return n;
   }
@@ -2500,6 +2737,7 @@ private:
     expect(Tok::RParen);
     expect(Tok::LBrace);
     ++ctx_.back().switches;
+    ++ctx_.back().blocks;
     bool sawDefault = false;
     while (cur().type != Tok::RBrace) {
       auto c = node(N::Case, cur());
@@ -2527,6 +2765,7 @@ private:
       n->kids.push_back(std::move(c));
     }
     --ctx_.back().switches;
+    --ctx_.back().blocks;
     next();
     return n;
   }
@@ -2547,10 +2786,9 @@ private:
     } else if (declaration) {
       unexpected();
     }
-    if (declaration && ctx_.size() > 0) {
-      // Annex B: a function declared in a block is also a var of the
-      // enclosing function, once its block has run.
-      addVar(code->name);
+    if (declaration) {
+      if (ctx_.back().blocks == 0) addVar(code->name);
+      else ctx_.back().blockFunctions = true; // a var too, or not: hoistBlockFunctions()
     }
     parseParams(*code);
     parseFunctionBody(*code);
@@ -2610,8 +2848,10 @@ private:
     code.sourceEnd = cur().end;
     next();
     markLexical(*body);
+    if (ctx_.back().blockFunctions) hoistBlockFunctions(*body, &code, code.varNames);
     code.body = std::move(body);
     ctx_.pop_back();
+    varsSeen_.erase(&code.varNames);
   }
 
   bool arrowAhead() const {
@@ -3006,7 +3246,7 @@ private:
       return n;
     }
     if (w == "true" || w == "false") {
-      auto n = node(w == "true" ? N::True : N::False, t);
+      auto n = node(w == "true" ? N::TrueLit : N::FalseLit, t);
       next();
       return n;
     }
@@ -3231,6 +3471,7 @@ public:
         I.stack_.limit = stackBudget(I.stack_.base, I.maxStack);
         I.depth_ = 0;
         I.ticks_ = 0;
+        I.work_ = 0;
         // Where an error is said to be: this run's, not the last one's. An
         // error raised before the first node is visited -- out of memory on
         // the first allocation -- reported the position the PREVIOUS script
@@ -3285,6 +3526,15 @@ public:
     if (hasDeadline_ && std::chrono::steady_clock::now() >= deadline_) abort("Execution timed-out");
   }
 
+  /** The same for work whose steps differ in cost: `cost` is about the bytes
+   *  a step reads, and the clock is looked at once a megabyte of them. */
+  void worked(size_t cost) {
+    work_ += cost;
+    if (work_ < ((size_t) 1 << 20)) return;
+    work_ = 0;
+    interruptPoint();
+  }
+
   void memoryPressure(size_t wanted) {
     collect();
     if (meter_->bytes.load() + (long long) wanted > maxMemory)
@@ -3295,6 +3545,18 @@ public:
   void ensureRoom(size_t bytes) {
     if ((long long) bytes > maxMemory || meter_->bytes.load() + (long long) bytes > maxMemory)
       memoryPressure(bytes);
+  }
+
+  /** Before `o` is given a property called `key`. Mostly the property's own
+   *  size, but the vector of them doubles when it is full, and at the ninth
+   *  an index holding every key is made. Unasked for, that one step took a
+   *  64 MB engine to 78, and an engine past its limit runs nothing: not even
+   *  the `o = null` that would have brought it back. */
+  void roomForProperty(const DynamicObject* o, const std::string& key) {
+    size_t grow = key.size() * 3 + sizeof(DynamicObject::Property) + 64;
+    if (o->props_.size() == o->props_.capacity()) grow += o->props_.capacity() * sizeof(DynamicObject::Property);
+    if (o->props_.size() == 8) grow += (size_t) o->keyBytes_ + 9 * 48;
+    ensureRoom(grow);
   }
 
   /** Before making a string of `units` bytes. */
@@ -3384,6 +3646,7 @@ public:
     // that makes a million of them in one call (Object.keys of a big array)
     // must not be able to finish first and be measured after.
     ensureRoom(text.size() + sizeof(StringRep) + 48);
+    worked(text.size()); // a loop making strings of megabytes ran seconds past its limit
     return Access::fromRep(makeRep(std::move(text), meter_));
   }
   JsVar strUnits(const char16_t* units, size_t n) { return str(fromUtf16(units, n)); }
@@ -3527,15 +3790,26 @@ public:
       case Kind::Null: return true;
       case Kind::Boolean:
       case Kind::Number: return num(a) == num(b);
-      case Kind::String: return Access::str(a)->text == Access::str(b)->text;
+      case Kind::String: {
+        const StringRep *x = Access::str(a), *y = Access::str(b);
+        return x == y || x->text == y->text;
+      }
       default: return Access::obj(a) == Access::obj(b);
     }
+  }
+
+  /** strictEquals() where a script runs: two long strings of one length are
+   *  megabytes to compare, and indexOf in an array of them, or a switch with
+   *  many cases, is thousands of comparisons in one step of the script. */
+  bool equals(const JsVar& a, const JsVar& b) {
+    if (kind(a) == Kind::String && kind(b) == Kind::String) worked(Access::str(a)->text.size());
+    return strictEquals(a, b);
   }
 
   bool looseEquals(const JsVar& a, const JsVar& b) {
     for (int guard = 0; guard < 8; ++guard) {
       const Kind ka = kind(a), kb = kind(b);
-      if (ka == kb || (isObj(a) && isObj(b))) return strictEquals(a, b);
+      if (ka == kb || (isObj(a) && isObj(b))) return equals(a, b);
       if (a.isVoid() && b.isVoid()) return true;
       if (a.isVoid() || b.isVoid()) return false;
       if (ka == Kind::Number && kb == Kind::String) return num(a) == b.toDouble();
@@ -3552,7 +3826,9 @@ public:
   /** Code-unit order, as JavaScript compares strings. UTF-8 bytes compare in
    *  code-point order, which differs only for characters past U+FFFF against
    *  U+E000..U+FFFF -- so only then is it worth decoding. */
-  static int compareText(const StringRep* a, const StringRep* b) {
+  int compareText(const StringRep* a, const StringRep* b) {
+    if (a == b) return 0;
+    worked(32 + a->text.size() + b->text.size());
     if (a->ascii || b->ascii || (a->units == a->text.size() && b->units == b->text.size())) {
       const int c = a->text.compare(b->text);
       return c < 0 ? -1 : c > 0 ? 1 : 0;
@@ -3568,9 +3844,8 @@ public:
 
   JsVar charAt(const StringRep* r, size_t i) {
     if (r->ascii) return charCache_[(unsigned char) r->text[i] & 0x7F];
-    std::u16string u;
-    toUtf16(r->text, u);
-    return strUnits(&u[i], 1);
+    const std::u16string u = unitsBetween(*r, i, i + 1);
+    return strUnits(u.data(), u.size());
   }
 
   JsVar concat(const JsVar& a, const JsVar& b) {
@@ -3579,6 +3854,7 @@ public:
     if (ra->text.empty()) return b;
     if (rb->text.empty()) return a;
     checkLength(ra->text.size() + rb->text.size());
+    worked(ra->text.size() + rb->text.size());
     auto rep = std::make_shared<StringRep>();
     rep->text = concatText(ra->text, rb->text);
     rep->ascii = ra->ascii && rb->ascii;
@@ -3630,7 +3906,7 @@ public:
   JsVar makePrototype(const JsVar& fn, FunctionObject* f) {
     auto proto = newObject();
     proto->put("constructor", fn, 0);
-    f->put("prototype", Access::fromObject(proto), 0);
+    f->put("prototype", Access::fromObject(proto), f->frozen_ ? DynamicObject::kReadOnly : 0);
     return Access::fromObject(proto);
   }
 
@@ -3694,11 +3970,14 @@ public:
       if (!(p->flags & DynamicObject::kReadOnly)) p->value = value;
       return;
     }
+    if (o->frozen_) return;
     // Every new property is measured: Object.assign or a loop of
     // assignments adds them without a script step in between.
-    ensureRoom(key.size() * 3 + sizeof(DynamicObject::Property) + 64);
+    roomForProperty(o, key);
     o->put(key, value, DynamicObject::kEnumerable);
   }
+
+  static bool isFrozen(const DynamicObject* o) { return o->frozen_; }
 
   void growArray(ArrayObject* a, size_t n) {
     if (n > maxArray) throwRange("Invalid array length");
@@ -3717,6 +3996,7 @@ public:
   }
 
   void setElement(ArrayObject* a, uint32_t i, const JsVar& v) {
+    if (a->frozen_) return; // sloppy mode: quietly nothing
     if (i < a->elements.size()) {
       a->elements[i] = v;
       return;
@@ -3727,6 +4007,7 @@ public:
   }
 
   void setLength(ArrayObject* a, const JsVar& v) {
+    if (a->frozen_) return; // before the value is looked at, as in setElement()
     const double d = toNumber(v);
     const uint32_t u = toUint32(d);
     if ((double) u != d) throwRange("Invalid array length");
@@ -3824,7 +4105,7 @@ public:
     std::vector<std::string> own = o->keysInOrder(true);
     keys.insert(keys.end(), own.begin(), own.end());
     const DynamicObject* p = protoOf(o);
-    std::unordered_set<std::string> seen;
+    NameSet seen;
     bool seenFilled = false;
     for (int guard = 0; p && guard < 100000; ++guard, p = protoOf(p)) {
       bool any = false;
@@ -3932,7 +4213,7 @@ public:
   }
 
   /** A call's scope: `this`, the parameters (defaults and rest included),
-   *  `arguments` if the body uses it, and the body's var declarations. */
+   *  `arguments` if the function uses it, and the body's var declarations. */
   SONORE_JS_NOINLINE ScopePtr enterFunction(FunctionObject* f, const JsVar& fnVar,
                                             const JsVar& thisValue, const JsVar* args, size_t n) {
     const FunctionCode& code = *f->code;
@@ -3945,6 +4226,10 @@ public:
       scope->thisValue = thisValue.isVoid() ? Access::fromObject(global_) : thisValue;
       if (code.isNamedExpression) bind(*scope, code.name, fnVar);
     }
+    // Before the parameters, whose default values may use it; one of the same
+    // name takes its place.
+    if (code.usesArguments && !code.isArrow)
+      bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (size_t i = 0; i < code.params.size(); ++i) {
       JsVar value;
       if (code.hasRest && i + 1 == code.params.size()) {
@@ -3957,10 +4242,8 @@ public:
       if (value.isUndefined() && code.defaults[i]) value = eval(code.defaults[i].get(), scope);
       bind(*scope, code.params[i], value);
     }
-    if (code.usesArguments && !code.isArrow && !scope->find("arguments"))
-      bind(*scope, "arguments", arrayOf(std::vector<JsVar>(args, args + n)));
     for (const std::string& v : code.varNames)
-      if (!scope->find(v)) scope->vars.push_back(Binding{v, JsVar(), 0});
+      if (!scope->find(v)) scope->add(v, JsVar(), 0);
     scope->recharge();
     return scope;
   }
@@ -3988,7 +4271,7 @@ public:
     ScopePtr scope = enterFunction(f, fnVar, thisValue, args, n);
     if (code.isExpressionBody) return eval(code.body.get(), scope);
     const Node* body = code.body.get();
-    if (body->flags & kHasLexical) declareLexical(body->kids, 0, scope, false);
+    if (body->flags & kHasLexical) declareLexical(body->kids, 0, scope);
     const Flow flow = execList(body->kids, 0, scope);
     if (flow == Flow::Return) {
       JsVar r = std::move(returnValue_);
@@ -4043,7 +4326,7 @@ public:
       b->flags = flags;
       return;
     }
-    s.vars.push_back(Binding{name, value, flags});
+    s.add(name, value, flags);
   }
 
   SONORE_JS_NOINLINE JsVar lookup(const std::string& name, Scope* s) {
@@ -4108,7 +4391,7 @@ public:
    *  const exist but cannot be read until their declaration runs (the
    *  temporal dead zone); functions are ready at once. */
   void declareLexical(const std::vector<std::unique_ptr<Node>>& kids, size_t from,
-                      const ScopePtr& scope, bool annexB) {
+                      const ScopePtr& scope) {
     for (size_t i = from; i < kids.size(); ++i) {
       const Node* k = kids[i].get();
       if (!k) continue;
@@ -4122,16 +4405,14 @@ public:
     for (size_t i = from; i < kids.size(); ++i) {
       const Node* k = kids[i].get();
       if (!k || k->kind != N::FuncDecl) continue;
-      JsVar fn = makeClosure(k, scope);
-      bind(*scope, k->fn->name, fn);
-      if (annexB && scope->parent) assignVariable(k->fn->name, fn, scope->parent.get());
+      bind(*scope, k->fn->name, makeClosure(k, scope));
     }
     scope->recharge();
   }
 
   ScopePtr copyScope(const ScopePtr& s) {
     ScopePtr c = newScope(s->parent);
-    c->vars = s->vars;
+    c->copyVars(*s);
     c->recharge();
     return c;
   }
@@ -4160,6 +4441,8 @@ public:
       case N::ExprStmt: return execExpression(n, s);
       case N::VarDecl: execVarDecl(n, s); return Flow::Normal;
       case N::FuncDecl:
+        if (n->flags & kAlsoVar) copyToVar(n, s);
+        return Flow::Normal;
       case N::Empty: return Flow::Normal;
       case N::Block: return execBlock(n, s);
       case N::If: return execIf(n, s);
@@ -4178,6 +4461,19 @@ public:
     }
   }
 
+  /** A function declared in a block becomes its function's `var` too when the
+   *  declaration is reached -- past any scope between, whose names are not
+   *  that var: assigning by name overwrote a let, a const or a parameter. */
+  SONORE_JS_NOINLINE void copyToVar(const Node* n, const ScopePtr& s) {
+    const Binding* own = s->find(n->str);
+    if (!own) return;
+    const JsVar fn = own->value;
+    Scope* f = s->parent.get();
+    while (f && !f->isFunction) f = f->parent.get();
+    if (f) bind(*f, n->str, fn);
+    else if (!globalScope_->find(n->str)) assignOwn(global_.get(), n->str, fn);
+  }
+
   SONORE_JS_NOINLINE Flow execExpression(const Node* n, const ScopePtr& s) {
     JsVar v = eval(n->kind == N::ExprStmt ? n->kids[0].get() : n, s);
     if (depth_ == completionDepth_) completion_ = std::move(v);
@@ -4187,7 +4483,7 @@ public:
   SONORE_JS_NOINLINE Flow execBlock(const Node* n, const ScopePtr& s) {
     if (n->flags & kHasLexical) {
       ScopePtr inner = newScope(s);
-      declareLexical(n->kids, 0, inner, true);
+      declareLexical(n->kids, 0, inner);
       return execList(n->kids, 0, inner);
     }
     return execList(n->kids, 0, s);
@@ -4243,7 +4539,7 @@ public:
   void initialiseLexical(Scope& s, const std::string& name, const JsVar& v, bool isConst) {
     Binding* b = s.find(name);
     if (!b) {
-      s.vars.push_back(Binding{name, v, (uint8_t) (isConst ? Binding::kConst : 0)});
+      s.add(name, v, (uint8_t) (isConst ? Binding::kConst : 0));
       s.recharge();
       return;
     }
@@ -4431,7 +4727,7 @@ public:
     ScopePtr scope = s;
     if (n->flags & kHasLexical) {
       scope = newScope(s);
-      for (size_t i = 1; i < n->kids.size(); ++i) declareLexical(n->kids[i]->kids, 1, scope, true);
+      for (size_t i = 1; i < n->kids.size(); ++i) declareLexical(n->kids[i]->kids, 1, scope);
     }
     size_t start = 0, fallback = 0;
     for (size_t i = 1; i < n->kids.size(); ++i) {
@@ -4440,7 +4736,7 @@ public:
         fallback = i;
         continue;
       }
-      if (strictEquals(subject, eval(c->kids[0].get(), scope))) {
+      if (equals(subject, eval(c->kids[0].get(), scope))) {
         start = i;
         break;
       }
@@ -4462,8 +4758,8 @@ public:
     switch (n->kind) {
       case N::Num: return JsVar(n->num);
       case N::Str: return n->value;
-      case N::True: return JsVar(true);
-      case N::False: return JsVar(false);
+      case N::TrueLit: return JsVar(true);
+      case N::FalseLit: return JsVar(false);
       case N::Null: return JsVar(nullptr);
       case N::Hole: return JsVar();
       case N::Ident: return evalIdent(n, s);
@@ -4621,7 +4917,11 @@ public:
         at(k.get());
         const std::vector<std::string> keys = ownKeys(src);
         ensureRoom(keys.size() * (sizeof(DynamicObject::Property) + 64));
-        for (const std::string& key : keys) o->put(key, getProp(src, key), DynamicObject::kEnumerable);
+        for (const std::string& key : keys) {
+          const JsVar each = getProp(src, key);
+          roomForProperty(o.get(), key);
+          o->put(key, each, DynamicObject::kEnumerable);
+        }
         continue;
       }
       std::string key;
@@ -4636,6 +4936,7 @@ public:
       }
       JsVar v = eval(valueNode, s);
       nameFunction(v, valueNode, key);
+      roomForProperty(o.get(), key);
       o->put(key, v, DynamicObject::kEnumerable);
     }
     return result;
@@ -4668,6 +4969,44 @@ public:
 
   JsVar typeOf(const JsVar& v) { return str(v.typeName()); }
 
+  /** delete of a property, a.b, a[b] or either at the end of a ?. chain. */
+  SONORE_JS_NOINLINE JsVar evalDelete(const Node* n, const Node* operand, const ScopePtr& s) {
+    JsVar base;
+    bool cut = false;
+    try {
+      base = eval(operand->kids[0].get(), s);
+    } catch (const ShortCircuit&) {
+      cut = true; // and no more than that here, as in execTry
+    }
+    if (cut || ((operand->flags & kOptional) && base.isVoid())) return JsVar(true);
+    std::string key;
+    JsVar keyValue;
+    if (operand->kind == N::Member) key = operand->str;
+    else keyValue = eval(operand->kids[1].get(), s);
+    at(n);
+    if (operand->kind == N::Index) key = keyOf(keyValue);
+    if (base.isVoid())
+      throwType("Cannot convert undefined or null to object");
+    if (!isObj(base)) return JsVar(true);
+    DynamicObject* o = Access::obj(base);
+    if (kind(base) == Kind::Array) {
+      uint32_t i = 0;
+      ArrayObject* a = static_cast<ArrayObject*>(o);
+      if (isIndexText(key, &i)) {
+        if (i >= a->elements.size()) return JsVar(true);
+        if (a->frozen_) return JsVar(false);
+        a->elements[i] = JsVar();
+        return JsVar(true);
+      }
+      if (key == "length") return JsVar(false);
+    }
+    if (const DynamicObject::Property* p = o->find(key))
+      if (p->flags & DynamicObject::kReadOnly) return JsVar(false);
+    worked(o->props_.size() * sizeof(DynamicObject::Property)); // all of them are looked over
+    o->removeProperty(key);
+    return JsVar(true);
+  }
+
   SONORE_JS_NOINLINE JsVar evalUnary(const Node* n, const ScopePtr& s) {
     const Node* operand = n->kids[0].get();
     switch (n->op) {
@@ -4682,32 +5021,9 @@ public:
         return typeOf(eval(operand, s));
       }
       case Tok::Delete: {
-        if (operand->kind == N::Member || operand->kind == N::Index) {
-          JsVar base = eval(operand->kids[0].get(), s);
-          std::string key;
-          JsVar keyValue;
-          if (operand->kind == N::Member) key = operand->str;
-          else keyValue = eval(operand->kids[1].get(), s);
-          at(n);
-          if (operand->kind == N::Index) key = keyOf(keyValue);
-          if (base.isVoid())
-            throwType("Cannot convert undefined or null to object");
-          if (!isObj(base)) return JsVar(true);
-          DynamicObject* o = Access::obj(base);
-          if (kind(base) == Kind::Array) {
-            uint32_t i = 0;
-            ArrayObject* a = static_cast<ArrayObject*>(o);
-            if (isIndexText(key, &i)) {
-              if (i < a->elements.size()) a->elements[i] = JsVar();
-              return JsVar(true);
-            }
-            if (key == "length") return JsVar(false);
-          }
-          if (const DynamicObject::Property* p = o->find(key))
-            if (p->flags & DynamicObject::kReadOnly) return JsVar(false);
-          o->removeProperty(key);
-          return JsVar(true);
-        }
+        // delete a?.b takes b off a: the chain is a node around the access.
+        const Node* target = operand->kind == N::OptChain ? operand->kid(0) : operand;
+        if (target->kind == N::Member || target->kind == N::Index) return evalDelete(n, target, s);
         if (operand->kind == N::Ident) return JsVar(false);
         eval(operand, s);
         return JsVar(true);
@@ -4914,8 +5230,8 @@ public:
         }
         return JsVar(toNumber(pa) + toNumber(pb));
       }
-      case Tok::StrictEq: return JsVar(strictEquals(a, b));
-      case Tok::StrictNe: return JsVar(!strictEquals(a, b));
+      case Tok::StrictEq: return JsVar(equals(a, b));
+      case Tok::StrictNe: return JsVar(!equals(a, b));
       case Tok::Eq: return JsVar(looseEquals(a, b));
       case Tok::Ne: return JsVar(!looseEquals(a, b));
       case Tok::Lt:
@@ -5002,8 +5318,16 @@ public:
   }
 
   /** Runs a parsed program at global scope; its completion value is the
-   *  value of the last expression statement that ran at the top level. */
-  JsVar runProgram(const std::shared_ptr<const Program>& prog) {
+   *  value of the last expression statement that ran at the top level.
+   *
+   *  A program may declare again what an earlier one declared, as a script
+   *  edited and run again does. That includes a let or const that is now a
+   *  function or a var: those live on the global object, behind the lexical
+   *  names, so the old binding goes -- it hid the new function from the script
+   *  and from callFunction(), and the run said it had succeeded. eval() is
+   *  part of the program it is in, and has the language's error; its own let
+   *  and const are gone when it returns, so the next eval() may reuse them. */
+  JsVar runProgram(const std::shared_ptr<const Program>& prog, bool isEval) {
     const std::shared_ptr<const Program>* savedProgram = program_;
     const int savedCompletionDepth = completionDepth_;
     JsVar savedCompletion = std::move(completion_);
@@ -5021,26 +5345,38 @@ public:
     program_ = &prog;
     if (prog->isExpression) return eval(prog->root.get(), globalScope_);
     const Node* root = prog->root.get();
+    for (const std::string& name : prog->varNames) {
+      const Binding* earlier = globalScope_->find(name);
+      if (!earlier) continue;
+      if (isEval) throwSyntax("Identifier '" + name + "' has already been declared");
+      assignOwn(global_.get(), name, earlier->value); // a `var x;` keeps what x was
+    }
+    globalScope_->remove(prog->varNames);
+    const ScopePtr scope = isEval && (root->flags & kHasLexical) ? newScope(globalScope_) : globalScope_;
     for (const std::string& name : prog->varNames)
       if (!global_->find(name)) global_->put(name, JsVar(), DynamicObject::kEnumerable);
+    for (const std::string& name : prog->blockFunctions)
+      if (!global_->find(name) && !globalScope_->find(name))
+        global_->put(name, JsVar(), DynamicObject::kEnumerable);
     for (const auto& k : root->kids)
       if (k->kind == N::VarDecl && k->decl != Decl::Var)
         for (const auto& d : k->kids)
-          bind(*globalScope_, d->str, JsVar(),
+          bind(*scope, d->str, JsVar(),
                (uint8_t) (Binding::kUninitialised |
                           (k->decl == Decl::Const ? Binding::kConst : 0)));
     globalScope_->recharge();
+    if (scope != globalScope_) scope->recharge();
     for (const auto& k : root->kids)
-      if (k->kind == N::FuncDecl) assignOwn(global_.get(), k->fn->name, makeClosure(k.get(), globalScope_));
+      if (k->kind == N::FuncDecl) assignOwn(global_.get(), k->fn->name, makeClosure(k.get(), scope));
     completion_ = JsVar();
     completionDepth_ = depth_;
-    execList(root->kids, 0, globalScope_);
+    execList(root->kids, 0, scope);
     return completion_;
   }
 
   /** Parses and runs `code` -- for eval(), and for the engine. A syntax error
    *  becomes a SyntaxError a script can catch. */
-  JsVar evaluateCode(const std::string& code, bool tryExpression) {
+  JsVar evaluateCode(const std::string& code, bool tryExpression, bool isEval = false) {
     std::shared_ptr<Program> prog;
     std::string failure;
     try {
@@ -5052,7 +5388,7 @@ public:
     }
     if (!prog) throwSyntax(failure); // thrown outside the catch block, as in execTry
     std::shared_ptr<const Program> constProg = std::move(prog);
-    return runProgram(constProg);
+    return runProgram(constProg, isEval);
   }
 
   // ── Built-ins (defined below) ────────────────────────────────────────────
@@ -5080,6 +5416,7 @@ public:
                       bool top, InspectBudget& budget);
   std::string join(const JsVar& arrayValue, const std::string& separator);
   JsVar parseJson(const std::string& text);
+  JsVar reviveJson(const JsVar& holder, const std::string& key, const JsVar& value, const JsVar& reviver);
   bool stringifyJson(const JsVar& value, const JsVar& replacer, const std::string& indent,
                      std::string& out);
   double random() {
@@ -5101,6 +5438,7 @@ public:
   bool hasDeadline_ = false;
   std::chrono::steady_clock::time_point deadline_;
   unsigned ticks_ = 0;
+  size_t work_ = 0; // see worked()
   int line_ = 0;
   int col_ = 0;
   JsVar returnValue_;
@@ -5330,7 +5668,7 @@ inline JsVar JsonReader::object(int depth) {
     ++at_;
     JsVar v = value(depth + 1);
     // Measured per property: 8 MB of {"k1":1,"k2":1,...} is a million of them.
-    if (I) I->ensureRoom(key.size() + 128); // the key, the property and its index entry
+    if (I) I->roomForProperty(o.get(), key);
     o->setProperty(key, v); // a repeated key keeps its first position, as JSON.parse does
     space();
     if (at_ < t_.size() && t_[at_] == ',') {
@@ -5405,6 +5743,7 @@ public:
       for (const JsVar& k : static_cast<ArrayObject*>(Access::obj(replacer))->elements) {
         if (k.isString() || k.isNumber()) {
           const std::string key = I->keyOf(k);
+          I->worked(allow_.size() * sizeof(std::string));
           if (std::find(allow_.begin(), allow_.end(), key) == allow_.end()) allow_.push_back(key);
         }
       }
@@ -5523,6 +5862,7 @@ private:
     bool any = false;
     const std::vector<std::string> keys = useAllow_ ? allow_ : o->keysInOrder(true);
     for (const std::string& k : keys) {
+      if (I) I->worked(sizeof(DynamicObject::Property)); // a key left out writes nothing for check() to see
       const DynamicObject::Property* p = o->find(k);
       if (!p) continue;
       JsVar v = p->value;
@@ -5544,6 +5884,40 @@ private:
     return true;
   }
 };
+
+/** JSON.parse's second argument: called for every value of the parsed text,
+ *  the innermost first, for what to put in its place; undefined leaves a
+ *  member out. An element it leaves out stays, undefined: there are no holes
+ *  in these arrays. It was accepted and never called, so a script that
+ *  converted as it parsed got the unconverted data and no word of it. */
+inline JsVar Interp::reviveJson(const JsVar& holder, const std::string& key, const JsVar& value,
+                                const JsVar& reviver) {
+  checkStack();
+  if (value.isArray()) {
+    ArrayObject* a = static_cast<ArrayObject*>(Access::obj(value));
+    const size_t n = a->elements.size();
+    for (size_t i = 0; i < n; ++i) {
+      // Read each time: the reviver is handed the array and may shorten it.
+      const JsVar element = i < a->elements.size() ? a->elements[i] : JsVar();
+      const JsVar revived = reviveJson(value, std::to_string(i), element, reviver);
+      if (i < a->elements.size() || !revived.isUndefined()) setElement(a, (uint32_t) i, revived);
+    }
+  } else if (Access::kind(value) == Kind::Object) {
+    DynamicObject* o = Access::obj(value);
+    for (const std::string& k : o->keysInOrder(true)) {
+      const DynamicObject::Property* p = o->find(k);
+      const JsVar member = p ? p->value : JsVar();
+      const JsVar revived = reviveJson(value, k, member, reviver);
+      if (o->frozen_) continue; // by the reviver, whose `this` it is
+      if (revived.isUndefined())
+        o->removeProperty(k);
+      else
+        o->put(k, revived, DynamicObject::kEnumerable);
+    }
+  }
+  JsVar argv[2] = {str(key), value};
+  return call(reviver, holder, argv, 2);
+}
 
 inline bool Interp::stringifyJson(const JsVar& value, const JsVar& replacer,
                                   const std::string& indent, std::string& out) {
@@ -5763,42 +6137,46 @@ inline size_t searchUnits(Interp& I, const C* hay, size_t n, const C* needle, si
 }
 
 /** A string seen as UTF-16 units: ASCII text is used as it is, anything else
- *  decoded once. */
+ *  decoded where it is read. */
 struct Units {
   const StringRep* rep;
-  std::u16string wide;
   bool ascii;
-  // An ASCII string widened to units, made at most once and only when it is
-  // searched against a non-ASCII one: split() searches the same string over
-  // and over, and widening (or decoding) it on every search made that
-  // quadratic.
-  mutable std::u16string widened;
-  mutable bool widenedReady = false;
-  explicit Units(const StringRep* r) : rep(r), ascii(r->ascii) {
-    if (!ascii) toUtf16(r->text, wide);
-  }
+  // The whole text as units, made at most once and only when all of it is
+  // needed: split() searches the same string over and over, and widening (or
+  // decoding) it on every search made that quadratic.
+  mutable std::u16string wide;
+  mutable bool wideReady = false;
+  explicit Units(const StringRep* r) : rep(r), ascii(r->ascii) {}
   const char16_t* data16() const {
-    if (!ascii) return wide.data();
-    if (!widenedReady) {
-      widened.reserve(rep->text.size());
-      for (unsigned char c : rep->text) widened += (char16_t) c;
-      widenedReady = true;
+    if (!wideReady) {
+      if (ascii) wide.assign(rep->text.begin(), rep->text.end());
+      else toUtf16(rep->text, wide);
+      wideReady = true;
     }
-    return widened.data();
+    return wide.data();
   }
-  size_t size() const { return ascii ? rep->text.size() : wide.size(); }
-  char16_t at(size_t i) const { return ascii ? (char16_t) (unsigned char) rep->text[i] : wide[i]; }
+  size_t size() const { return rep->units; }
+  char16_t at(size_t i) const {
+    if (ascii) return (char16_t) (unsigned char) rep->text[i];
+    return wideReady ? wide[i] : unitsBetween(*rep, i, i + 1)[0];
+  }
   JsVar slice(Interp& I, size_t from, size_t to) const {
     if (to <= from) return I.str(std::string());
     if (ascii) return I.str(rep->text.substr(from, to - from));
-    return I.strUnits(wide.data() + from, to - from);
+    if (wideReady) return I.strUnits(wide.data() + from, to - from);
+    const std::u16string u = unitsBetween(*rep, from, to);
+    return I.strUnits(u.data(), u.size());
   }
   std::u16string units() const {
-    if (!ascii) return wide;
-    std::u16string u;
-    u.reserve(rep->text.size());
-    for (unsigned char c : rep->text) u += (char16_t) c;
-    return u;
+    data16();
+    return wide;
+  }
+  /** Whether `other` is what stands at `from`. */
+  bool has(Interp& I, const Units& other, size_t from) const {
+    I.worked(other.rep->text.size());
+    if (ascii && other.ascii) return rep->text.compare(from, other.size(), other.rep->text) == 0;
+    if (ascii) return false;
+    return unitsBetween(*rep, from, from + other.size()) == other.units();
   }
   size_t find(Interp& I, const Units& needle, size_t from) const { return search(I, needle, from, false); }
   size_t rfind(Interp& I, const Units& needle, size_t from) const { return search(I, needle, from, true); }
@@ -5808,6 +6186,28 @@ private:
     if (ascii && needle.ascii)
       return searchUnits<char>(I, rep->text.data(), rep->text.size(), needle.rep->text.data(),
                                needle.rep->text.size(), from, last);
+    const size_t npos = (size_t) -1, n = size(), m = needle.size();
+    if (!ascii && !wideReady && m > 0 && m <= n && (last || from <= n - m)) {
+      // As much of it at a time as it takes to find one, twice as much each
+      // time: a loop from comma to comma reads the text once, not once a comma.
+      size_t span = (std::max)((size_t) 1024, m);
+      if (!last) {
+        for (size_t lo = from;; lo += span, span *= 2) {
+          const std::u16string part = unitsBetween(*rep, lo, (std::min)(n, lo + span + m - 1));
+          const size_t at = searchUnits<char16_t>(I, part.data(), part.size(), needle.data16(), m, 0, false);
+          if (at != npos) return lo + at;
+          if (n - m - lo < span) return npos;
+        }
+      }
+      for (size_t hi = (std::min)(from, n - m);; span *= 2) { // hi: the last start allowed
+        const size_t lo = hi >= span ? hi - span + 1 : 0;
+        const std::u16string part = unitsBetween(*rep, lo, hi + m);
+        const size_t at = searchUnits<char16_t>(I, part.data(), part.size(), needle.data16(), m, hi - lo, true);
+        if (at != npos) return lo + at;
+        if (lo == 0) return npos;
+        hi = lo - 1;
+      }
+    }
     return searchUnits<char16_t>(I, data16(), size(), needle.data16(), needle.size(), from, last);
   }
 };
@@ -5835,8 +6235,9 @@ inline size_t clampIndex(double v, size_t length) {
   return v >= (double) length ? length : (size_t) v;
 }
 
-/** Case mapping for ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic --
- *  the European alphabets. Other scripts are returned unchanged. */
+/** Case mapping for ASCII, Latin-1, Latin Extended-A and Romanian, modern
+ *  Greek and Cyrillic -- the European alphabets. Other scripts are returned
+ *  unchanged. What takes more than one letter to know is in changeCase. */
 inline uint32_t caseMap(uint32_t c, bool upper) {
   if (upper) {
     if (c >= 'a' && c <= 'z') return c - 32;
@@ -5851,10 +6252,18 @@ inline uint32_t caseMap(uint32_t c, bool upper) {
       if (c == 0x130 || c == 0x138 || c == 0x149 || c == 0x178) return c;
       return (c % 2 == 1) ? c - 1 : c;
     }
-    if (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) return c - 32;
+    if (c >= 0x218 && c <= 0x21B) return (c % 2 == 1) ? c - 1 : c;
+    if (c == 0x3AC) return 0x386; // the accented vowels, apart from the rest
+    if (c >= 0x3AD && c <= 0x3AF) return c - 37;
     if (c == 0x3C2) return 0x3A3;
+    if (c >= 0x3B1 && c <= 0x3CB) return c - 32;
+    if (c == 0x3CC) return 0x38C;
+    if (c == 0x3CD || c == 0x3CE) return c - 63;
     if (c >= 0x430 && c <= 0x44F) return c - 32;
     if (c >= 0x450 && c <= 0x45F) return c - 80;
+    if (c >= 0x4C1 && c <= 0x4CE) return (c % 2 == 0) ? c - 1 : c;
+    if (c == 0x4C0 || c == 0x4CF) return 0x4C0;
+    if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x52F)) return (c % 2 == 1) ? c - 1 : c;
     return c;
   }
   if (c >= 'A' && c <= 'Z') return c + 32;
@@ -5867,10 +6276,32 @@ inline uint32_t caseMap(uint32_t c, bool upper) {
     if (c == 0x131 || c == 0x138 || c == 0x149 || c == 0x17F) return c;
     return (c % 2 == 0) ? c + 1 : c;
   }
-  if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) return c + 32;
+  if (c >= 0x218 && c <= 0x21B) return (c % 2 == 0) ? c + 1 : c;
+  if (c == 0x386) return 0x3AC;
+  if (c >= 0x388 && c <= 0x38A) return c + 37;
+  if (c == 0x38C) return 0x3CC;
+  if (c == 0x38E || c == 0x38F) return c + 63;
+  if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) return c + 32;
   if (c >= 0x410 && c <= 0x42F) return c + 32;
   if (c >= 0x400 && c <= 0x40F) return c + 80;
+  if (c == 0x4C0 || c == 0x4CF) return 0x4CF;
+  if (c >= 0x4C1 && c <= 0x4CE) return (c % 2 == 1) ? c + 1 : c;
+  if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x52F)) return (c % 2 == 0) ? c + 1 : c;
   return c;
+}
+
+/** A letter that has a case, though it may have no other. */
+inline bool isCased(uint32_t c) {
+  return caseMap(c, true) != c || caseMap(c, false) != c || c == 0xDF || c == 0x138 || c == 0x149 || c == 0x390 ||
+         c == 0x3B0;
+}
+
+/** What may stand in a word without ending it: the marks that go on a letter,
+ *  and the punctuation found inside words. */
+inline bool isCaseIgnorable(uint32_t c) {
+  return c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xA8 || c == 0xAD || c == 0xAF ||
+         c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) ||
+         (c >= 0x200B && c <= 0x200F) || c == 0x2019;
 }
 
 inline std::string changeCase(const std::string& text, bool upper) {
@@ -5878,12 +6309,34 @@ inline std::string changeCase(const std::string& text, bool upper) {
   out.reserve(text.size());
   const unsigned char* s = (const unsigned char*) text.data();
   size_t i = 0;
+  uint32_t before = 0; // the last that is not ignorable
   while (i < text.size()) {
     const uint32_t cp = decodeCodePoint(s, text.size(), i);
     if (upper && cp == 0xDF) { // ß has no capital in one letter
       out += "SS";
       continue;
     }
+    if (upper && (cp == 0x390 || cp == 0x3B0)) { // nor have ΐ and ΰ, with both accents
+      appendCodePoint(out, cp == 0x390 ? 0x399 : 0x3A5);
+      appendCodePoint(out, 0x308);
+      appendCodePoint(out, 0x301);
+      continue;
+    }
+    if (!upper && cp == 0x3A3 && isCased(before)) { // Σ, which is ς at the end of a word
+      uint32_t after = 0;
+      for (size_t j = i; j < text.size();) {
+        const uint32_t next = decodeCodePoint(s, text.size(), j);
+        if (isCaseIgnorable(next)) continue;
+        after = next;
+        break;
+      }
+      if (!isCased(after)) {
+        appendCodePoint(out, 0x3C2);
+        before = cp;
+        continue;
+      }
+    }
+    if (!isCaseIgnorable(cp)) before = cp;
     appendCodePoint(out, caseMap(cp, upper));
   }
   return out;
@@ -5900,6 +6353,11 @@ inline ArrayObject* thisArray(Interp& I, const JsVar& self, const char* name) {
     I.throwType(std::string("Array.prototype.") + name + " called on a value that is not an array");
   I.ensureMetered(self);
   return static_cast<ArrayObject*>(Access::obj(self));
+}
+
+/** Before a method changes `arr`: a frozen array says no, aloud. */
+inline void refuseFrozen(Interp& I, const ArrayObject* arr, const char* name) {
+  if (I.isFrozen(arr)) I.throwType(std::string("Array.prototype.") + name + " called on a frozen array");
 }
 
 /** Merge sort, because std::sort with a comparator that is not a strict weak
@@ -5997,7 +6455,7 @@ inline void Interp::installGlobalBuiltins(Interp& I) {
   });
   I.method(g, "eval", 1, [](Interp& I, const JsVar&, const Args& a) {
     if (!a[0].isString()) return a[0];
-    return I.evaluateCode(Access::str(a[0])->text, false);
+    return I.evaluateCode(Access::str(a[0])->text, false, true);
   });
   auto log = [](Interp& I, const JsVar&, const Args& a) {
     // One line is at most a script's longest string, whatever it shows.
@@ -6069,7 +6527,11 @@ inline void Interp::installGlobalBuiltins(Interp& I) {
   // JSON.
   auto json = I.newObject();
   I.method(json, "parse", 2, [](Interp& I, const JsVar&, const Args& a) {
-    return I.parseJson(I.toText(a[0]));
+    const JsVar value = I.parseJson(I.toText(a[0]));
+    if (!a[1].isFunction()) return value;
+    const JsVar holder = Access::fromObject(I.newObject());
+    Access::obj(holder)->put("", value, DynamicObject::kEnumerable);
+    return I.reviveJson(holder, "", value, a[1]);
   });
   I.method(json, "stringify", 3, [](Interp& I, const JsVar&, const Args& a) {
     std::string indent;
@@ -6120,7 +6582,15 @@ inline void Interp::installObjectBuiltins(Interp& I) {
     if (a[0].isVoid()) I.throwType("Cannot convert undefined or null to object");
     for (int i = 1; i < a.n; ++i) {
       if (a[i].isVoid()) continue;
-      for (const std::string& k : I.ownKeys(a[i])) I.setProp(a[0], k, I.getProp(a[i], k));
+      for (const std::string& k : I.ownKeys(a[i])) {
+        // Assigning what is there already makes nothing, and a spread can
+        // name one large object a million times.
+        I.worked(sizeof(DynamicObject::Property));
+        const JsVar value = I.getProp(a[i], k);
+        const DynamicObject* o = Access::obj(a[0]);
+        if (o && o->frozen_) I.throwType("Cannot assign to property '" + k + "' of a frozen object");
+        I.setProp(a[0], k, value);
+      }
     }
     return a[0];
   });
@@ -6156,11 +6626,12 @@ inline void Interp::installObjectBuiltins(Interp& I) {
       for (const JsVar& e : entries) {
         if (Access::kind(e) < Kind::Array) I.throwType("Iterator value " + I.toText(e) + " is not an entry object");
         const std::string key = I.keyOf(I.getIndex(e, JsVar(0)));
-        I.ensureRoom(key.size() + sizeof(DynamicObject::Property) + 64);
-        o->setProperty(key, I.getIndex(e, JsVar(1)));
+        const JsVar v = I.getIndex(e, JsVar(1));
+        I.roomForProperty(o.get(), key);
+        o->setProperty(key, v);
       }
-    } else if (!a[0].isVoid()) {
-      I.throwType(I.toText(a[0]) + " is not iterable");
+    } else if (!a[0].isString() || Access::str(a[0])->units > 0) {
+      I.throwType(I.toText(a[0]) + (a[0].isString() ? " has no entry objects" : " is not iterable"));
     }
     return Access::fromObject(o);
   });
@@ -6182,8 +6653,10 @@ inline void Interp::installObjectBuiltins(Interp& I) {
     return I.arrayOf(std::move(out));
   });
   I.method(objectCtor, "freeze", 1, [](Interp&, const JsVar&, const Args& a) {
-    if (Access::kind(a[0]) == Kind::Object || Access::kind(a[0]) == Kind::Function)
-      for (auto& p : Access::obj(a[0])->props_) p.flags |= DynamicObject::kReadOnly;
+    if (DynamicObject* o = Access::obj(a[0])) {
+      for (auto& p : o->props_) p.flags |= DynamicObject::kReadOnly;
+      o->frozen_ = true;
+    }
     return a[0];
   });
 
@@ -6349,11 +6822,13 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   auto& ap = I.arrayProto_;
   I.method(ap, "push", 1, [](Interp& I, const JsVar& self, const Args& a) {
     ArrayObject* arr = thisArray(I, self, "push");
+    refuseFrozen(I, arr, "push");
     for (int i = 0; i < a.n; ++i) I.push(arr, a[i]);
     return JsVar((double) arr->elements.size());
   });
   I.method(ap, "pop", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "pop");
+    refuseFrozen(I, arr, "pop");
     if (arr->elements.empty()) return JsVar();
     JsVar v = std::move(arr->elements.back());
     arr->elements.pop_back();
@@ -6361,6 +6836,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "shift", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "shift");
+    refuseFrozen(I, arr, "shift");
     if (arr->elements.empty()) return JsVar();
     JsVar v = std::move(arr->elements.front());
     arr->elements.erase(arr->elements.begin());
@@ -6368,6 +6844,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "unshift", 1, [](Interp& I, const JsVar& self, const Args& a) {
     ArrayObject* arr = thisArray(I, self, "unshift");
+    refuseFrozen(I, arr, "unshift");
     if (arr->elements.size() + (size_t) a.n > I.maxArray) I.throwRange("Invalid array length");
     I.ensureRoom((size_t) a.n * sizeof(JsVar));
     arr->elements.insert(arr->elements.begin(), a.v, a.v + a.n);
@@ -6394,6 +6871,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     else count = clampIndex(argInteger(I, a[1]), len - start);
     const size_t inserting = a.n > 2 ? (size_t) a.n - 2 : 0;
     if (len - count + inserting > I.maxArray) I.throwRange("Invalid array length");
+    refuseFrozen(I, arr, "splice"); // here, as the arguments' own conversions may have frozen it
     auto& e = arr->elements;
     const size_t s = (std::min)(start, e.size());
     const size_t c = (std::min)(count, e.size() - s);
@@ -6430,6 +6908,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
   });
   I.method(ap, "reverse", 0, [](Interp& I, const JsVar& self, const Args&) {
     ArrayObject* arr = thisArray(I, self, "reverse");
+    if (arr->elements.size() > 1) refuseFrozen(I, arr, "reverse");
     std::reverse(arr->elements.begin(), arr->elements.end());
     return self;
   });
@@ -6437,7 +6916,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     ArrayObject* arr = thisArray(I, self, "indexOf");
     const size_t from = relativeIndex(argInteger(I, a[1]), arr->elements.size());
     for (size_t i = from; i < arr->elements.size(); ++i)
-      if (Interp::strictEquals(arr->elements[i], a[0])) return JsVar((double) i);
+      if (I.equals(arr->elements[i], a[0])) return JsVar((double) i);
     return JsVar(-1);
   });
   I.method(ap, "lastIndexOf", 1, [](Interp& I, const JsVar& self, const Args& a) {
@@ -6448,7 +6927,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     if (from < 0) from += (double) len;
     if (from < 0) return JsVar(-1);
     for (size_t i = (size_t) (std::min)(from, (double) len - 1) + 1; i-- > 0;)
-      if (i < arr->elements.size() && Interp::strictEquals(arr->elements[i], a[0])) return JsVar((double) i);
+      if (i < arr->elements.size() && I.equals(arr->elements[i], a[0])) return JsVar((double) i);
     return JsVar(-1);
   });
   auto includes = [](Interp& I, const JsVar& self, const Args& a) {
@@ -6457,7 +6936,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     const bool nan = a[0].isNumber() && Access::num(a[0]) != Access::num(a[0]);
     for (size_t i = from; i < arr->elements.size(); ++i) {
       const JsVar& e = arr->elements[i];
-      if (Interp::strictEquals(e, a[0]) || (nan && e.isNumber() && Access::num(e) != Access::num(e)))
+      if (I.equals(e, a[0]) || (nan && e.isNumber() && Access::num(e) != Access::num(e)))
         return JsVar(true);
     }
     return JsVar(false);
@@ -6468,9 +6947,20 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     // The reference's Array.remove: every element equal to the value goes.
     ArrayObject* arr = thisArray(I, self, "remove");
     auto& e = arr->elements;
-    e.erase(std::remove_if(e.begin(), e.end(),
-                           [&a](const JsVar& v) { return Interp::strictEquals(v, a[0]); }),
-            e.end());
+    // Compared first and moved after: the time limit may end the comparing,
+    // and must not leave the array with moved-from elements in it.
+    std::vector<bool> goes(e.size());
+    bool any = false;
+    for (size_t i = 0; i < e.size(); ++i)
+      if (I.equals(e[i], a[0])) goes[i] = any = true;
+    if (any) refuseFrozen(I, arr, "remove");
+    size_t kept = 0;
+    for (size_t i = 0; i < e.size(); ++i) {
+      if (goes[i]) continue;
+      if (kept != i) e[kept] = std::move(e[i]);
+      ++kept;
+    }
+    e.resize(kept);
     return JsVar();
   });
   I.method(ap, "at", 1, [](Interp& I, const JsVar& self, const Args& a) {
@@ -6485,6 +6975,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     const size_t len = arr->elements.size();
     const size_t from = relativeIndex(argInteger(I, a[1]), len);
     const size_t to = a[2].isUndefined() ? len : relativeIndex(argInteger(I, a[2]), len);
+    if (from < to) refuseFrozen(I, arr, "fill");
     for (size_t i = from; i < to && i < arr->elements.size(); ++i) arr->elements[i] = a[0];
     return self;
   });
@@ -6628,8 +7119,8 @@ inline void Interp::installArrayBuiltins(Interp& I) {
       for (const JsVar& v : defined) texts.push_back(I.toStr(v));
       std::vector<size_t> order(defined.size());
       for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-      mergeSort(order, [&texts](size_t x, size_t y) {
-        return Interp::compareText(Access::str(texts[x]), Access::str(texts[y])) < 0;
+      mergeSort(order, [&I, &texts](size_t x, size_t y) {
+        return I.compareText(Access::str(texts[x]), Access::str(texts[y])) < 0;
       });
       std::vector<JsVar> sorted;
       sorted.reserve(order.size());
@@ -6637,6 +7128,7 @@ inline void Interp::installArrayBuiltins(Interp& I) {
       defined.swap(sorted);
     }
     defined.resize(defined.size() + undefinedCount);
+    if (defined.size() > 1) refuseFrozen(I, arr, "sort"); // the comparator may have frozen it
     arr->elements.swap(defined);
     arr->touch();
     return self;
@@ -6645,6 +7137,9 @@ inline void Interp::installArrayBuiltins(Interp& I) {
     static void run(Interp& I, const JsVar& v, double depth, std::vector<JsVar>& out) {
       I.checkStack();
       for (const JsVar& e : static_cast<ArrayObject*>(Access::obj(v))->elements) {
+        // Every element met, not only those kept: [x, x] nested N deep around
+        // an empty array is 2^N visits that produce nothing.
+        I.worked(sizeof(JsVar));
         if (e.isArray() && depth >= 1) {
           JsVar keep = e;
           run(I, keep, depth - 1, out);
@@ -6773,20 +7268,14 @@ inline void Interp::installStringBuiltins(Interp& I) {
     const Units u(thisString(I, self, "startsWith", keep));
     const Units n(Access::str(needle));
     const size_t from = clampIndex(argInteger(I, a[1]), u.size());
-    if (from + n.size() > u.size()) return JsVar(false);
-    for (size_t i = 0; i < n.size(); ++i)
-      if (u.at(from + i) != n.at(i)) return JsVar(false);
-    return JsVar(true);
+    return JsVar(from + n.size() <= u.size() && u.has(I, n, from));
   });
   I.method(sp, "endsWith", 1, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep, needle = I.toStr(a[0]);
     const Units u(thisString(I, self, "endsWith", keep));
     const Units n(Access::str(needle));
     const size_t end = a[1].isUndefined() ? u.size() : clampIndex(argInteger(I, a[1]), u.size());
-    if (n.size() > end) return JsVar(false);
-    for (size_t i = 0; i < n.size(); ++i)
-      if (u.at(end - n.size() + i) != n.at(i)) return JsVar(false);
-    return JsVar(true);
+    return JsVar(n.size() <= end && u.has(I, n, end - n.size()));
   });
   I.method(sp, "slice", 2, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep;
@@ -6910,7 +7399,7 @@ inline void Interp::installStringBuiltins(Interp& I) {
   I.method(sp, "localeCompare", 1, [](Interp& I, const JsVar& self, const Args& a) {
     JsVar keep, other = I.toStr(a[0]);
     const StringRep* r = thisString(I, self, "localeCompare", keep);
-    return JsVar((double) Interp::compareText(r, Access::str(other)));
+    return JsVar((double) I.compareText(r, Access::str(other)));
   });
   I.method(sp, "normalize", 0, [](Interp& I, const JsVar& self, const Args&) {
     JsVar keep;
@@ -6929,6 +7418,7 @@ inline void Interp::installStringBuiltins(Interp& I) {
     }
     JsVar sepValue = I.toStr(a[0]);
     const Units sep(Access::str(sepValue));
+    if (!u.ascii) u.data16(); // all of it is about to be read
     if (sep.size() == 0) {
       if (u.size() > I.maxArray) I.throwRange("Invalid array length");
       for (size_t i = 0; i < u.size() && out.size() < limit; ++i) {
@@ -7361,7 +7851,7 @@ inline void DynamicObject::rebuildIndex() {
     index_.reset();
     return;
   }
-  if (!index_) index_.reset(new std::unordered_map<std::string, uint32_t>());
+  if (!index_) index_.reset(new detail::js::NameMap<uint32_t>());
   index_->clear();
   index_->reserve(props_.size());
   for (size_t i = 0; i < props_.size(); ++i) (*index_)[props_[i].key] = (uint32_t) i;
@@ -7415,7 +7905,7 @@ inline void DynamicObject::setProperty(const std::string& name, const JsVar& val
     p->value = value;
     return;
   }
-  put(name, value, kEnumerable);
+  put(name, value, (uint8_t) (kEnumerable | (frozen_ ? kReadOnly : 0)));
 }
 
 inline bool DynamicObject::removeProperty(const std::string& name) {
@@ -7439,7 +7929,7 @@ inline void DynamicObject::setMethod(const std::string& name, JsVar::NativeFunct
   f->type = detail::js::FunctionObject::Type::Native;
   f->native = std::move(function);
   f->name = name;
-  put(name, JsVar(std::shared_ptr<DynamicObject>(std::move(f))), 0);
+  put(name, JsVar(std::shared_ptr<DynamicObject>(std::move(f))), (uint8_t) (frozen_ ? kReadOnly : 0));
 }
 
 inline JsVar DynamicObject::invokeMethod(const JsVar& thisObject, const std::string& name,
@@ -7450,7 +7940,9 @@ inline JsVar DynamicObject::invokeMethod(const JsVar& thisObject, const std::str
   auto* f = static_cast<detail::js::FunctionObject*>(detail::js::Access::obj(fn));
   JsVar::NativeFunction native = f->native;
   if (!native) return JsVar();
-  return native(JsVar::NativeFunctionArgs(thisObject, args.data(), (int) args.size()));
+  const JsVar self = thisObject; // and so are these, which the caller may replace meanwhile
+  const std::vector<JsVar> given = args;
+  return native(JsVar::NativeFunctionArgs(self, given.data(), (int) given.size()));
 }
 
 inline void DynamicObject::clear() {
@@ -7520,6 +8012,7 @@ inline JsVar Access::cloneValue(const JsVar& root, const DynamicObject* seedSour
       for (size_t i = 0; i < from.size(); ++i) to[i] = copyOf(from[i]);
     }
     for (const auto& p : src->props_) dst->put(p.key, copyOf(p.value), p.flags);
+    dst->frozen_ = src->frozen_; // as its properties are read-only in the copy too
     dst->explicitProto_ = src->explicitProto_;
     dst->proto_ = src->proto_;
   }
@@ -7873,7 +8366,8 @@ inline JsVar JsVar::parseJson(const std::string& text, std::string* error) {
  *
  * Every entry point reports failure in a Result -- a syntax error, an
  * uncaught throw, a limit -- and never throws. Globals persist between calls:
- * what one execute() defines, the next can use.
+ * what one execute() defines, the next can use, and define again -- a const as
+ * a function too, so an edited script can simply be run again.
  *
  * The limits below are read at the start of each outermost call; change them
  * between calls, not during one.
@@ -7926,8 +8420,12 @@ public:
 
   /** An engine with an empty global scope and the default limits. */
   JavascriptEngine() : interp_(new detail::js::Interp()) {}
-  /** Frees the global scope and what only it held. */
-  ~JavascriptEngine() = default;
+  /** Frees the global scope and what only it held. A native function may
+   *  destroy the engine that is calling it: the script ends there, failing
+   *  with "Interrupted", and the rest is freed once it has unwound. */
+  ~JavascriptEngine() {
+    if (interp_->running()) interp_->stopFlag.store(true);
+  }
   ///@{
   /** Not copyable: a global scope has one owner. */
   JavascriptEngine(const JavascriptEngine&) = delete;
@@ -7949,7 +8447,10 @@ public:
    *  1.7 KB of native stack in an optimised build, several times that in a
    *  debug or sanitizer build. */
   size_t maximumStackBytes = (size_t) 4 << 20;
-  /** Everything the engine's scripts have allocated and still hold. */
+  /** Everything the engine's scripts have allocated and still hold. A script
+   *  that starts with the engine full, or nearly, may go a sixteenth over it
+   *  (64 KB at least): without that room `big = null` could not run either,
+   *  and the engine would be stuck for good. */
   size_t maximumMemoryBytes = (size_t) 64 << 20;
   /** The longest string a script may make, in UTF-8 bytes. */
   size_t maximumStringLength = (size_t) 8 << 20;
@@ -7995,24 +8496,31 @@ public:
                      Result* result = nullptr) {
     return run(
         [&name, &args](detail::js::Interp& I) {
+          const std::vector<JsVar> given = args; // as callFunctionObject()
           JsVar fn;
           detail::js::Binding* b = I.globalScope_->find(name);
           if (b && !(b->flags & detail::js::Binding::kUninitialised)) fn = b->value;
           else fn = I.global_->getProperty(name);
           if (!fn.isFunction()) I.throwType(name + " is not a function");
-          return I.call(fn, JsVar(), args.data(), args.size());
+          return I.call(fn, JsVar(), given.data(), given.size());
         },
         result);
   }
 
   /** Calls a function value -- a callback a script handed to a native
-   *  function, say -- with `thisObject` as `this`. */
+   *  function, say -- with `thisObject` as `this`. The callback may replace
+   *  or clear the variable it was passed in: what is called is held until it
+   *  returns. */
   JsVar callFunctionObject(const JsVar& thisObject, const JsVar& function,
                            const std::vector<JsVar>& args = {}, Result* result = nullptr) {
     return run(
         [&thisObject, &function, &args](detail::js::Interp& I) {
-          if (!function.isFunction()) I.throwType(function.toString() + " is not a function");
-          return I.call(function, thisObject, args.data(), args.size());
+          // Copies: a one-shot callback clears the plugin's own variable from
+          // inside itself, and freed the function that was running.
+          const JsVar fn = function, self = thisObject;
+          const std::vector<JsVar> given = args;
+          if (!fn.isFunction()) I.throwType(fn.toString() + " is not a function");
+          return I.call(fn, self, given.data(), given.size());
         },
         result);
   }
@@ -8042,7 +8550,8 @@ public:
   }
 
 private:
-  std::unique_ptr<detail::js::Interp> interp_;
+  /** Shared with a run() in progress, whose script may destroy the engine. */
+  std::shared_ptr<detail::js::Interp> interp_;
 
   static std::string describeThrow(detail::js::Interp& I, const JsVar& value) {
     using detail::js::Access;
@@ -8061,12 +8570,17 @@ private:
 
   template <typename Body>
   JsVar run(Body&& body, Result* result) {
-    detail::js::Interp& I = *interp_;
+    const std::shared_ptr<detail::js::Interp> held = interp_; // `this` may go during the script
+    detail::js::Interp& I = *held;
     if (!I.running()) {
       I.timeLimit = maximumExecutionTime;
       I.maxDepth = maximumRecursionDepth > 0 ? maximumRecursionDepth : 1;
       I.maxStack = maximumStackBytes;
-      I.maxMemory = (long long) (std::min)(maximumMemoryBytes, (size_t) 1 << 62);
+      // In 64 bits: size_t's own 1 << 62 is 0 in a 32-bit build, and a limit of
+      // 0 refused every script there.
+      I.maxMemory = (long long) (std::min)((unsigned long long) maximumMemoryBytes, 1ull << 61);
+      const long long reserve = (std::max)(I.maxMemory / 16, 64ll << 10);
+      if (I.meter_->bytes.load(std::memory_order_relaxed) > I.maxMemory - reserve) I.maxMemory += reserve;
       I.maxString = maximumStringLength;
       I.maxArray = maximumArrayLength;
       I.consoleHook = consoleOutput;

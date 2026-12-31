@@ -9,17 +9,16 @@
 // file at its end; a host that wants AU need include nothing else, and
 // loadPlugin() takes a description whose format is "AU".
 //
-// ── Written blind, and built to be checked ──────────────────────────────────
+// ── Written blind first, and built to be checked ────────────────────────────
 //
-// There is no Mac in this loop and macOS CI is not running, so NOT ONE LINE of
-// the Apple half has executed. It is compiled -- by MSVC, for macOS, against
-// the declarations in tests/au_shim (tests/mac_syntax_mac_host.cpp) -- which
-// proves every name exists and every call fits its declaration, and proves
-// nothing about whether Apple's runtime agrees. Every Apple call's status is
-// checked and every failure lands in lastError() or the error string a
-// loader is handed, so a run on a Mac says what went wrong instead of quietly
-// hosting nothing. tests/mac_host_selftest.cpp is that run: it loads Apple's
-// own AUDelay and DLSMusicDevice and prints what each step returned.
+// The Apple half was compiled for a long time before a Mac ran it -- by MSVC,
+// for macOS, against the declarations in tests/au_shim
+// (tests/mac_syntax_mac_host.cpp), as it still is where there is no Mac. So
+// every Apple call's status is checked and every failure lands in lastError()
+// or the error string a loader is handed: a run on a Mac says what went wrong
+// instead of quietly hosting nothing. On a Mac tests/mac_host_selftest.cpp
+// loads Apple's own AUDelay and DLSMusicDevice, and tests/host_test.cpp the
+// example plugins beside their CLAP, VST3 and LV2 builds.
 //
 // The parts that need no Mac -- the ids, the parameter mapping, the channel
 // negotiation, the MIDI a unit emits, the error names -- are portable
@@ -37,7 +36,8 @@
 // "type:subtype:manufacturer" ("aufx:dely:appl"). A .component in a folder
 // host.h's scanDirectory walks is described too, from its Info.plist's
 // AudioComponents list, so a folder scan and the plugin cache see AUs as they
-// see everything else.
+// see everything else. One the registry does not have is opened from its
+// bundle, for this process alone (detail::auRegisterFromBundle).
 //
 // ── Why the frameworks are opened, not linked ───────────────────────────────
 //
@@ -88,6 +88,8 @@
 #include <pthread.h>
 
 #include "apple_block.h"
+#include "apple_channel_layout.h"
+#include "core_midi_packets.h"
 #endif
 
 namespace sonore {
@@ -132,6 +134,7 @@ constexpr uint32_t kParamMeterReadOnly = 1u << 15;
 constexpr uint32_t kParamHasClump = 1u << 20;
 constexpr uint32_t kParamValuesHaveStrings = 1u << 21;
 constexpr uint32_t kParamDisplayLogarithmic = 1u << 22;
+constexpr uint32_t kParamNonRealTime = 1u << 24;
 constexpr uint32_t kParamHasCFNameString = 1u << 27;
 constexpr uint32_t kParamIsReadable = 1u << 30;
 constexpr uint32_t kParamIsWritable = 1u << 31;
@@ -403,6 +406,8 @@ inline HostedParam auHostedParam(const AuParamFacts& facts) {
   if (def > hi) def = hi;
   p.defaultValue = def;
   p.stepped = auUnitIsStepped(facts.unit);
+  p.readOnly = !auParamIsSettable(facts.flags);
+  p.automatable = !p.readOnly && (facts.flags & aucode::kParamNonRealTime) == 0;
   return p;
 }
 
@@ -595,6 +600,7 @@ struct AuApi {
   decltype(&::AudioComponentInstanceNew) instanceNew = nullptr;
   AuInstantiateFn instantiate = nullptr;
   decltype(&::AudioComponentInstanceDispose) instanceDispose = nullptr;
+  decltype(&::AudioComponentRegister) registerComponent = nullptr; // may be null: see auRegisterFromBundle
   decltype(&::AudioUnitInitialize) initialize = nullptr;
   decltype(&::AudioUnitUninitialize) uninitialize = nullptr;
   decltype(&::AudioUnitGetPropertyInfo) getPropertyInfo = nullptr;
@@ -609,6 +615,8 @@ struct AuApi {
   decltype(&::AUEventListenerCreate) eventListenerCreate = nullptr;
   decltype(&::AUEventListenerAddEventType) eventListenerAdd = nullptr;
   decltype(&::AUListenerDispose) listenerDispose = nullptr;
+  decltype(&::AUParameterSet) parameterSet = nullptr;               // these two may be null: an open
+  decltype(&::AUParameterListenerNotify) parameterNotify = nullptr; // editor is then not told
 
   // CoreFoundation
   decltype(&::CFRelease) release = nullptr;
@@ -629,11 +637,14 @@ struct AuApi {
   decltype(&::CFArrayGetCount) arrayGetCount = nullptr;
   decltype(&::CFArrayGetValueAtIndex) arrayGetValueAtIndex = nullptr;
   decltype(&::CFDictionaryGetValue) dictionaryGetValue = nullptr;
+  decltype(&::CFDictionaryCreateMutableCopy) dictionaryCopy = nullptr;
+  decltype(&::CFDictionarySetValue) dictionarySetValue = nullptr;
   decltype(&::CFNumberGetValue) numberGetValue = nullptr;
   decltype(&::CFURLCreateFromFileSystemRepresentation) urlCreateFromPath = nullptr;
   decltype(&::CFURLGetFileSystemRepresentation) urlGetPath = nullptr;
   decltype(&::CFBundleCreate) bundleCreate = nullptr;
   decltype(&::CFBundleGetValueForInfoDictionaryKey) bundleInfoValue = nullptr;
+  decltype(&::CFBundleGetFunctionPointerForName) bundleFunction = nullptr; // may be null, as above
   decltype(&::CFRunLoopGetMain) runLoopGetMain = nullptr;
   decltype(&::CFRunLoopRunInMode) runLoopRunInMode = nullptr;
 
@@ -676,6 +687,7 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AudioComponentInstanceNew", &a.instanceNew, &missing);
     find(toolbox, audioUnit, "AudioComponentInstantiate", &a.instantiate, nullptr);
     find(toolbox, audioUnit, "AudioComponentInstanceDispose", &a.instanceDispose, &missing);
+    find(toolbox, audioUnit, "AudioComponentRegister", &a.registerComponent, nullptr);
     find(toolbox, audioUnit, "AudioUnitInitialize", &a.initialize, &missing);
     find(toolbox, audioUnit, "AudioUnitUninitialize", &a.uninitialize, &missing);
     find(toolbox, audioUnit, "AudioUnitGetPropertyInfo", &a.getPropertyInfo, &missing);
@@ -690,6 +702,8 @@ inline const AuApi& auApi() {
     find(toolbox, audioUnit, "AUEventListenerCreate", &a.eventListenerCreate, &missing);
     find(toolbox, audioUnit, "AUEventListenerAddEventType", &a.eventListenerAdd, &missing);
     find(toolbox, audioUnit, "AUListenerDispose", &a.listenerDispose, &missing);
+    find(toolbox, audioUnit, "AUParameterSet", &a.parameterSet, nullptr);
+    find(toolbox, audioUnit, "AUParameterListenerNotify", &a.parameterNotify, nullptr);
 
     find(cf, nullptr, "CFRelease", &a.release, &missing);
     find(cf, nullptr, "CFGetTypeID", &a.getTypeID, &missing);
@@ -709,11 +723,14 @@ inline const AuApi& auApi() {
     find(cf, nullptr, "CFArrayGetCount", &a.arrayGetCount, &missing);
     find(cf, nullptr, "CFArrayGetValueAtIndex", &a.arrayGetValueAtIndex, &missing);
     find(cf, nullptr, "CFDictionaryGetValue", &a.dictionaryGetValue, &missing);
+    find(cf, nullptr, "CFDictionaryCreateMutableCopy", &a.dictionaryCopy, &missing);
+    find(cf, nullptr, "CFDictionarySetValue", &a.dictionarySetValue, &missing);
     find(cf, nullptr, "CFNumberGetValue", &a.numberGetValue, &missing);
     find(cf, nullptr, "CFURLCreateFromFileSystemRepresentation", &a.urlCreateFromPath, &missing);
     find(cf, nullptr, "CFURLGetFileSystemRepresentation", &a.urlGetPath, &missing);
     find(cf, nullptr, "CFBundleCreate", &a.bundleCreate, &missing);
     find(cf, nullptr, "CFBundleGetValueForInfoDictionaryKey", &a.bundleInfoValue, &missing);
+    find(cf, nullptr, "CFBundleGetFunctionPointerForName", &a.bundleFunction, nullptr);
     find(cf, nullptr, "CFRunLoopGetMain", &a.runLoopGetMain, &missing);
     find(cf, nullptr, "CFRunLoopRunInMode", &a.runLoopRunInMode, &missing);
 
@@ -983,8 +1000,28 @@ public:
   uint32_t tailSamples() const override { return secondsProperty(kAudioUnitProperty_TailTime); }
   bool takeRestartRequest() override { return restartRequested_.exchange(false); }
   bool takeStateDirty() override { return stateDirty_.exchange(false); }
+  bool takeParameterInfoChanged() override {
+    if (infoStale_.exchange(false)) {
+      // Names, in place: the ids are the list's business, which is read by
+      // prepare(), with the listener that goes by them.
+      std::vector<uint32_t> before;
+      for (const HostedParam& p : params_) before.push_back(p.id);
+      const bool listStale = parametersStale_.load();
+      readParameters();
+      bool same = before.size() == params_.size();
+      for (size_t i = 0; same && i < before.size(); ++i) same = before[i] == params_[i].id;
+      if (listStale || !same) {
+        parametersStale_.store(true);
+        restartRequested_.store(true);
+      }
+      infoChanged_ = true;
+    }
+    const bool changed = infoChanged_;
+    infoChanged_ = false;
+    return changed;
+  }
   bool acceptsMidi() const override { return acceptsMidi_; }
-  bool hasAudioInput() const override { return inputBuses_ > 0 && inChannels_ > 0; }
+  bool hasAudioInput() const override { return takesInput_; }
 
   int numParameters() const override { return (int) params_.size(); }
   const HostedParam& parameter(int index) const override { return params_[(size_t) index]; }
@@ -997,18 +1034,24 @@ public:
     return status == noErr ? (double) value : params_[(size_t) index].defaultValue;
   }
 
-  /** AudioUnitSetParameter, which a unit applies to its next render and which
-   *  -- unlike AUParameterSet -- does not echo back to listeners, so the
-   *  host's own writes do not come back as edits. */
+  /** AUParameterSet, which a unit applies to its next render and which tells
+   *  whoever listens, as the unit's own editor may: AudioUnitSetParameter does
+   *  not, and an open editor went on showing the old value. Our own listener is
+   *  named as the sender and is left out, so the host's own writes do not come
+   *  back as edits. */
   bool setParameterValue(int index, double value) override {
-    if (!unit_ || index < 0 || index >= numParameters()) return false;
+    if (!unit_ || index < 0 || index >= numParameters() || !(value == value)) return false;
     if (!detail::auParamIsSettable(paramFlags_[(size_t) index])) return false;
     const HostedParam& p = params_[(size_t) index];
     const double clamped = value < p.minValue ? p.minValue : (value > p.maxValue ? p.maxValue : value);
-    const OSStatus status = detail::auApi().setParameter(unit_, p.id, kAudioUnitScope_Global, 0,
-                                                         (AudioUnitParameterValue) clamped, 0);
+    const detail::AuApi& api = detail::auApi();
+    const AudioUnitParameter parameter{unit_, p.id, kAudioUnitScope_Global, 0};
+    const OSStatus status =
+        api.parameterSet
+            ? api.parameterSet(listener_, this, &parameter, (AudioUnitParameterValue) clamped, 0)
+            : api.setParameter(unit_, p.id, kAudioUnitScope_Global, 0, (AudioUnitParameterValue) clamped, 0);
     if (status != noErr) {
-      note("AudioUnitSetParameter", status);
+      note(api.parameterSet ? "AUParameterSet" : "AudioUnitSetParameter", status);
       return false;
     }
     return true;
@@ -1033,6 +1076,15 @@ public:
     return hasBypass_ && getValue(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, on) ==
                              noErr && on != 0;
   }
+  /** The name is all an AUv2 is told. */
+  bool setTrackInfo(const TrackInfo& track) override {
+    if (!unit_) return false;
+    const detail::AuApi& api = detail::auApi();
+    CFStringRef name = track.hasName ? detail::auCfString(api, track.name.c_str()) : nullptr;
+    const OSStatus heard = setValue(kAudioUnitProperty_ContextName, kAudioUnitScope_Global, 0, name);
+    if (name) api.release(name);
+    return heard == noErr;
+  }
   bool setBypassed(bool bypassed) override {
     if (!hasBypass_) return false;
     const UInt32 on = bypassed ? 1 : 0;
@@ -1047,6 +1099,21 @@ public:
     return presets_[(size_t) index].name;
   }
   bool loadPreset(int index) override;
+  int currentPreset() const override {
+    std::string name;
+    SInt32 number = -1;
+    if (!presentPreset(number, name) || number < 0) return -1;
+    for (size_t i = 0; i < presets_.size(); ++i)
+      if (presets_[i].number == number) return (int) i;
+    return -1;
+  }
+  std::string currentPresetName() const override {
+    const int at = currentPreset();
+    std::string name;
+    SInt32 number = -1;
+    if (at < 0) presentPreset(number, name);
+    return at >= 0 ? presetName(at) : name;
+  }
 
   size_t drainParameterEdits(std::vector<ParamEdit>& out) override {
     std::lock_guard<std::mutex> lock(editLock_);
@@ -1061,8 +1128,18 @@ public:
   }
   bool openEditor(void* parent) override;
   void closeEditor() override;
-  /** Nothing to do: an AU's view runs on the platform's own run loop. */
-  void idleEditor() override {}
+  /** An AU's view runs on the platform's own run loop, but tells nobody of a
+   *  size it wants: an AUv3's controller prefers another, an AUv2's view just
+   *  is another. This is where either is seen. */
+  void idleEditor() override {
+    if (!editorView_) return;
+    const detail::AuSize wants = preferredSize();
+    if (wants.width > 0.0 && (wants.width != preferred_.width || wants.height != preferred_.height)) {
+      preferred_ = wants;
+      detail::auSend<void>(editorView_, "setFrameSize:", wants);
+    }
+    keepAtTop();
+  }
   bool editorSize(uint32_t& width, uint32_t& height) const override {
     if (!editorView_) return false;
     const detail::AuRect frame = detail::auSendRect(editorView_, "frame");
@@ -1070,6 +1147,15 @@ public:
     width = (uint32_t) (frame.size.width + 0.5);
     height = (uint32_t) (frame.size.height + 0.5);
     return true;
+  }
+  /** A view that lays itself out to its frame follows it; one drawn at a size
+   *  of its own has nothing in it that does, and is refused. */
+  bool setEditorSize(uint32_t width, uint32_t height) override {
+    if (!editorView_ || width == 0 || height == 0 || !followsItsFrame(editorView_)) return false;
+    detail::auSend<void>(editorView_, "setFrameSize:", detail::AuSize{(double) width, (double) height});
+    keepAtTop();
+    uint32_t w = 0, h = 0;
+    return editorSize(w, h);
   }
   /** Cocoa scales a view itself, by its window's backing factor; there is
    *  nothing to tell an AU. */
@@ -1110,6 +1196,17 @@ private:
   static constexpr UInt32 kScratchBuses = 4;
   static constexpr UInt32 kScratchChannels = 8;
 
+  /** kAudioUnitProperty_PresentPreset, whose name is a reference of ours to
+   *  let go of. A number below zero is one of the user's. */
+  bool presentPreset(SInt32& number, std::string& name) const {
+    AUPreset now{};
+    if (!unit_ || getValue(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, now) != noErr) return false;
+    number = now.presetNumber;
+    name = detail::auCfText(detail::auApi(), now.presetName);
+    if (now.presetName) detail::auApi().release(now.presetName);
+    return true;
+  }
+
   // ── Small helpers, each one status-checked ─────────────────────────────
 
   void note(const char* what, OSStatus status) const {
@@ -1122,6 +1219,8 @@ private:
     UInt32 size = (UInt32) sizeof(T);
     return detail::auApi().getProperty(unit_, property, scope, element, &out, &size);
   }
+
+  void setMainLayout(AudioUnitScope scope, uint32_t channels);
 
   template <typename T>
   OSStatus setValue(AudioUnitPropertyID property, AudioUnitScope scope, AudioUnitElement element,
@@ -1149,6 +1248,31 @@ private:
     return samples >= 4294967295.0 ? 0xFFFFFFFFu : (uint32_t) (samples + 0.5);
   }
 
+  std::vector<HostedBus> buses(bool input) const override {
+    std::vector<HostedBus> all;
+    if (!unit_) return all;
+    const AudioUnitScope scope = input ? kAudioUnitScope_Input : kAudioUnitScope_Output;
+    const UInt32 n = (std::min)(elementCount(scope), (UInt32) kMaxSideBuses);
+    for (UInt32 b = 0; b < n; ++b) {
+      HostedBus bus;
+      bus.channels = busWidth(scope, b);
+      CFStringRef name = nullptr;
+      if (getValue(kAudioUnitProperty_ElementName, scope, b, name) == noErr && name) {
+        bus.name = detail::auCfText(detail::auApi(), name);
+        detail::auApi().release(name);
+      }
+      all.push_back(bus);
+    }
+    return all;
+  }
+  static constexpr UInt32 kMaxSideBuses = 64, kMaxSideChannels = 64;
+  uint32_t busWidth(AudioUnitScope scope, UInt32 bus) const {
+    AudioStreamBasicDescription format;
+    std::memset(&format, 0, sizeof(format));
+    if (getValue(kAudioUnitProperty_StreamFormat, scope, bus, format) != noErr) return 0;
+    return (std::min)(format.mChannelsPerFrame, (UInt32) kMaxSideChannels);
+  }
+
   UInt32 elementCount(AudioUnitScope scope) const {
     UInt32 count = 0;
     return getValue(kAudioUnitProperty_ElementCount, scope, 0, count) == noErr ? count : 0;
@@ -1158,23 +1282,64 @@ private:
   void readParameters();
   void readPresets();
   void readCapabilities();
+  std::vector<detail::AuChannelPair> channelCandidates(int wanted);
   void listen();
   bool setStreamFormats(detail::AuChannelPair channels);
   bool openCocoaView(id parent);
   bool openViewController(id parent);
   void embed(id view, id parent);
+  /** The top left of the parent, whichever way up it is: a flipped view's
+   *  origin is its top, an ordinary one's its bottom, so there a view that
+   *  grows grows out of the window. */
+  void keepAtTop() {
+    id parent = detail::auSend<id>(editorView_, "superview");
+    if (!parent) return;
+    const BOOL flipped = detail::auSend<BOOL>(parent, "isFlipped");
+    const detail::AuRect bounds = detail::auSendRect(parent, "bounds");
+    const detail::AuRect frame = detail::auSendRect(editorView_, "frame");
+    const detail::AuPoint origin{0.0, flipped ? 0.0 : bounds.size.height - frame.size.height};
+    if (frame.origin.x != origin.x || frame.origin.y != origin.y)
+      detail::auSend<void>(editorView_, "setFrameOrigin:", origin);
+  }
+  /** What an AUv3's view controller prefers, nothing for an AUv2. */
+  detail::AuSize preferredSize() const {
+    if (!editorController_) return {0.0, 0.0};
+    return detail::auSend<detail::AuSize>(editorController_, "preferredContentSize");
+  }
+  /** Whether Cocoa resizes the view, or something in it, with what it is in. */
+  static bool followsItsFrame(id view) {
+    const auto flexible = [](id v) { // NSViewWidthSizable | NSViewHeightSizable
+      return (detail::auSend<unsigned long>(v, "autoresizingMask") & 18ul) == 18ul;
+    };
+    if (flexible(view)) return true;
+    id inside = detail::auSend<id>(view, "subviews");
+    const unsigned long count = inside ? detail::auSend<unsigned long>(inside, "count") : 0ul;
+    for (unsigned long i = 0; i < count; ++i)
+      if (flexible(detail::auSend<id>(inside, "objectAtIndex:", i))) return true;
+    return false;
+  }
+
+  /** Tell whoever listens that any of the parameters may have moved, after a
+   *  state or a preset: a unit need not, and its open editor kept the old
+   *  knobs. Not our own listener, which hears what somebody else moved. */
+  void announceParameters() {
+    const detail::AuApi& api = detail::auApi();
+    if (!api.parameterNotify) return;
+    const AudioUnitParameter any{unit_, detail::aucode::kAnyParameter, kAudioUnitScope_Global, 0};
+    api.parameterNotify(listener_, this, &any);
+  }
 
   void recordEdit(ParamEdit::Kind kind, uint32_t id, double value) {
     if (edits_.size() >= 4096) return;
     if (id == detail::aucode::kAnyParameter) {
       // "Everything moved", from a preset or a restored state: each one as
-      // the value it now has.
+      // the value it now has. But for the meters, which are nobody's edit.
       for (size_t i = 0; i < params_.size() && edits_.size() < 4096; ++i)
-        edits_.push_back({ParamEdit::Kind::kValue, (int) i, parameterValue((int) i)});
+        if (!params_[i].readOnly) edits_.push_back({ParamEdit::Kind::kValue, (int) i, parameterValue((int) i)});
       return;
     }
     const int index = paramIndex_.find(id);
-    if (index >= 0) edits_.push_back({kind, index, value});
+    if (index >= 0 && !params_[(size_t) index].readOnly) edits_.push_back({kind, index, value});
   }
 
   // ── Callbacks the unit makes ───────────────────────────────────────────
@@ -1188,9 +1353,17 @@ private:
                               AudioBufferList* data) {
     auto* self = static_cast<AuPlugin*>(refCon);
     if (!self || !data) return noErr;
+    // The main bus has the caller's block, another what feedBus() gave it.
+    AudioBlock<float> fed;
     const AudioBlock<float>* source = bus == 0 ? self->currentInput_ : nullptr;
+    if (bus > 0 && bus < self->side_[0].size() && self->side_[0][bus].connected) {
+      const SideBus& side = self->side_[0][bus];
+      fed = AudioBlock<float>(side.channels.data(), side.channels.size(),
+                              self->partStart_ + self->blockFrames_);
+      source = &fed;
+    }
     const size_t sourceChannels = source ? source->getNumChannels() : 0;
-    const size_t sourceFrames = source ? source->getNumSamples() : 0;
+    const size_t sourceFrames = source ? self->blockFrames_ : 0; // from partStart_ on
     for (UInt32 b = 0; b < data->mNumberBuffers; ++b) {
       AudioBuffer& buffer = data->mBuffers[b];
       if (!buffer.mData) {
@@ -1211,7 +1384,7 @@ private:
         // as the LV2 host does.
         const size_t channel = b < sourceChannels ? b : sourceChannels - 1;
         const UInt32 copy = (UInt32) (sourceFrames < n ? sourceFrames : n);
-        std::memcpy(dest, source->getChannelPointer(channel), copy * sizeof(float));
+        std::memcpy(dest, source->getChannelPointer(channel) + self->partStart_, copy * sizeof(float));
         if (copy < n) std::memset(dest + copy, 0, (n - copy) * sizeof(float));
       } else {
         std::memset(dest, 0, n * sizeof(float));
@@ -1224,17 +1397,64 @@ private:
   /** What the unit emits, during AudioUnitRender, on the audio thread. Each
    *  packet's timestamp is its sample offset in the block -- what
    *  au_wrapper.h writes, and what AU hosts read. */
+  // The song, for a unit that asks. AU's hosts do not send it: the unit calls
+  // back from its render. Any pointer may be null.
+  const TransportInfo* songNow() const {
+    return renderThread_.load(std::memory_order_acquire) == std::this_thread::get_id() ? song_
+                                                                                       : nullptr;
+  }
+  static OSStatus beatAndTempo(void* user, Float64* beat, Float64* tempo) {
+    const TransportInfo* t = static_cast<AuPlugin*>(user)->songNow();
+    if (!t || (!t->hasBeats && !t->hasTempo)) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (beat) *beat = t->positionBeats;
+    if (tempo) *tempo = t->tempo;
+    return noErr;
+  }
+  static OSStatus musicalTime(void* user, UInt32* toNextBeat, Float32* numerator,
+                              UInt32* denominator, Float64* downBeat) {
+    auto* self = static_cast<AuPlugin*>(user);
+    const TransportInfo* t = self->songNow();
+    if (!t) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (toNextBeat) {
+      const double left = std::ceil(t->positionBeats) - t->positionBeats;
+      const double samples = left * t->secondsPerBeat() * self->sampleRate_;
+      *toNextBeat = samples > 0.0 && samples < 4.0e9 ? (UInt32) samples : 0;
+    }
+    if (numerator) *numerator = (Float32) t->timeSigNumerator;
+    if (denominator) *denominator = (UInt32) t->timeSigDenominator;
+    if (downBeat) *downBeat = t->barStartBeats;
+    return noErr;
+  }
+  static OSStatus transportState2(void* user, Boolean* playing, Boolean* recording,
+                                  Boolean* changed, Float64* sample, Boolean* cycling,
+                                  Float64* cycleStart, Float64* cycleEnd) {
+    auto* self = static_cast<AuPlugin*>(user);
+    const TransportInfo* t = self->songNow();
+    if (!t) return kAudioUnitErr_CannotDoInCurrentContext;
+    if (playing) *playing = t->isPlaying ? 1 : 0;
+    if (recording) *recording = t->isRecording ? 1 : 0;
+    if (changed) *changed = self->playChanged_ ? 1 : 0;
+    if (sample)
+      *sample = t->hasSeconds ? t->positionSeconds * self->sampleRate_ : self->sampleTime_;
+    if (cycling) *cycling = t->isLooping ? 1 : 0;
+    if (cycleStart) *cycleStart = t->hasLoop ? t->loopStartBeats : 0.0;
+    if (cycleEnd) *cycleEnd = t->hasLoop ? t->loopEndBeats : 0.0;
+    return noErr;
+  }
+  static OSStatus transportState(void* user, Boolean* playing, Boolean* changed, Float64* sample,
+                                 Boolean* cycling, Float64* cycleStart, Float64* cycleEnd) {
+    return transportState2(user, playing, nullptr, changed, sample, cycling, cycleStart, cycleEnd);
+  }
   static OSStatus midiOutput(void* userData, const AudioTimeStamp*, UInt32,
                              const MIDIPacketList* list) {
     auto* self = static_cast<AuPlugin*>(userData);
     if (!self || !list) return noErr;
     const int last = self->blockFrames_ > 0 ? (int) self->blockFrames_ - 1 : 0;
-    const MIDIPacket* packet = &list->packet[0];
-    for (UInt32 i = 0; i < list->numPackets; ++i) {
-      const int at = packet->timeStamp > (MIDITimeStamp) last ? last : (int) packet->timeStamp;
-      detail::auParseMidiPacket(packet->data, packet->length, at, self->produced_);
-      packet = MIDIPacketNext(packet);
-    }
+    ::sonore::detail::forEachMidiPacket(list, [&](MIDITimeStamp when, const uint8_t* data, UInt16 length) {
+      detail::auParseMidiPacket(data, length,
+                                (int) self->partStart_ + (when > (MIDITimeStamp) last ? last : (int) when),
+                                self->produced_);
+    });
     return noErr;
   }
 
@@ -1264,12 +1484,20 @@ private:
       case kAudioUnitEvent_PropertyChange:
         switch (event->mArgument.mProperty.mPropertyID) {
           case kAudioUnitProperty_Latency:
-          case kAudioUnitProperty_ParameterList:
             // A new latency is applied by preparing again, as for the other
-            // formats; a new parameter list is read there too.
+            // formats. Not one that prepare() left: a unit that says it each
+            // time it is initialized is heard here after prepare() is over,
+            // and was restarted for it again and again.
+            if (self->prepared_ && self->latencySamples() != self->preparedLatency_)
+              self->restartRequested_.store(true);
+            break;
+          case kAudioUnitProperty_ParameterList:
+            // A new parameter list is read by preparing again too.
             self->restartRequested_.store(true);
-            if (event->mArgument.mProperty.mPropertyID == kAudioUnitProperty_ParameterList)
-              self->parametersStale_.store(true);
+            self->parametersStale_.store(true);
+            break;
+          case kAudioUnitProperty_ParameterInfo:
+            self->infoStale_.store(true); // a name, a unit: takeParameterInfoChanged()
             break;
           case kAudioUnitProperty_ClassInfo:
             // How an AU says its state moved without a parameter: the host's
@@ -1315,7 +1543,7 @@ private:
   std::vector<uint32_t> paramUnits_;
   /** Per parameter: the names an indexed parameter's values have, if any. */
   std::vector<std::vector<std::string>> valueStrings_;
-  ParamIdIndex paramIndex_;
+  detail::ParamIdIndex paramIndex_;
   std::vector<Preset> presets_;
 
   std::mutex editLock_;
@@ -1323,9 +1551,12 @@ private:
   std::atomic<bool> restartRequested_{false};
   std::atomic<bool> stateDirty_{false};
   std::atomic<bool> parametersStale_{false};
+  std::atomic<bool> infoStale_{false};
+  bool infoChanged_ = false; // main thread: the caller is owed the news
 
   bool acceptsMidi_ = false;
   bool hasBypass_ = false;
+  static constexpr const char* kBypassKey = "com.sonorie.host.bypass";
   bool cocoaView_ = false;
   bool viewController_ = false;
   bool emitsMidi_ = false;
@@ -1335,18 +1566,33 @@ private:
   double sampleRate_ = 44100.0;
   uint32_t maxBlock_ = 0;
   uint32_t inChannels_ = 0, outChannels_ = 0;
+  bool takesInput_ = false;
   bool initialized_ = false;
   bool prepared_ = false;
+  uint32_t preparedLatency_ = 0; // main thread: what a new one is told by
+  bool saidOffline_ = false; ///< what the unit was last told of setOffline()
   std::vector<float> inStore_, outStore_;
   std::vector<float*> outPtrs_;
   /** The output AudioBufferList: a header and outChannels_ buffers, in
    *  64-bit words so the list is aligned as Apple's struct is. */
   std::vector<uint64_t> outList_;
+  /** The buses besides the main ones that are in use, and the list the
+   *  outputs among them are rendered into. */
+  std::vector<float> sideStore_;
+  std::vector<uint64_t> sideList_;
 
   // process()'s state, touched only on the audio thread
   const AudioBlock<float>* currentInput_ = nullptr;
-  uint32_t blockFrames_ = 0;
+  /** The block's transport, while it renders and on the thread that renders
+   *  it: a unit that asks at any other time is told that nobody knows. */
+  const TransportInfo* song_ = nullptr;
+  std::atomic<std::thread::id> renderThread_{std::thread::id()};
+  bool wasPlaying_ = false, playChanged_ = false;
+  uint32_t partStart_ = 0, blockFrames_ = 0; ///< What is being rendered of the block.
+  bool renderPart(AudioBlock<float>& io, uint32_t from, uint32_t to, bool lastPart, const TransportInfo* song,
+                  const MidiBuffer* midi, const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex);
   Float64 sampleTime_ = 0.0;
+  transportdetail::BeatCount beats_;
   MidiBuffer produced_;
   std::atomic<uint32_t> renderFailures_{0};
   std::atomic<uint32_t> midiFailures_{0};
@@ -1354,6 +1600,7 @@ private:
 
   // The editor
   id editorView_ = nullptr;
+  detail::AuSize preferred_{0.0, 0.0}; ///< What an AUv3's controller last preferred.
   id editorController_ = nullptr;
 
   mutable std::string lastError_;
@@ -1481,10 +1728,36 @@ inline void AuPlugin::readPresets() {
   api.release(list);
 }
 
+/** What auChannelCandidates() makes of this unit; never empty. */
+inline std::vector<detail::AuChannelPair> AuPlugin::channelCandidates(int wanted) {
+  std::vector<detail::AuChannelPair> entries;
+  UInt32 size = 0;
+  if (hasProperty(kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size) &&
+      size >= sizeof(AUChannelInfo)) {
+    std::vector<AUChannelInfo> infos(size / sizeof(AUChannelInfo));
+    const OSStatus status = detail::auApi().getProperty(
+            unit_, kAudioUnitProperty_SupportedNumChannels,
+            kAudioUnitScope_Global, 0, infos.data(), &size);
+    if (status == noErr) {
+      infos.resize(size / sizeof(AUChannelInfo));
+      for (const AUChannelInfo& info : infos) entries.push_back({info.inChannels, info.outChannels});
+    } else {
+      note("get kAudioUnitProperty_SupportedNumChannels", status);
+    }
+  }
+  std::vector<detail::AuChannelPair> candidates =
+      detail::auChannelCandidates(entries, wanted, inputBuses_ > 0);
+  if (candidates.empty()) candidates.push_back({inputBuses_ > 0 ? wanted : 0, wanted});
+  return candidates;
+}
+
 inline void AuPlugin::readCapabilities() {
   inputBuses_ = elementCount(kAudioUnitScope_Input);
   outputBuses_ = elementCount(kAudioUnitScope_Output);
   acceptsMidi_ = detail::auTypeTakesMidi(component_.componentType);
+  // By what it would be prepared with. Known from prepare() on only, an effect
+  // just loaded passed for an instrument.
+  takesInput_ = channelCandidates(2).front().in > 0;
   Boolean writable = false;
   hasBypass_ = hasProperty(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0, nullptr,
                            &writable) &&
@@ -1532,7 +1805,8 @@ inline void AuPlugin::listen() {
       if (status != noErr) note("AUEventListenerAddEventType(parameter)", status);
     }
   const AudioUnitPropertyID properties[] = {kAudioUnitProperty_Latency, kAudioUnitProperty_ClassInfo,
-                                            kAudioUnitProperty_ParameterList};
+                                            kAudioUnitProperty_ParameterList,
+                                            kAudioUnitProperty_ParameterInfo};
   for (AudioUnitPropertyID property : properties) {
     AudioUnitEvent event;
     std::memset(&event, 0, sizeof(event));
@@ -1544,6 +1818,24 @@ inline void AuPlugin::listen() {
     status = api.eventListenerAdd(listener_, this, &event);
     if (status != noErr) note("AUEventListenerAddEventType(property)", status);
   }
+}
+
+/** Say which speaker each channel of a main bus is, wider than stereo: the
+ *  order this host has everywhere, a WAV's. A unit nobody told takes a Mac's
+ *  own, whose 7.1 has the sides before the back. By tag first, which is what
+ *  most units know a layout by. One that takes neither has no layouts. */
+inline void AuPlugin::setMainLayout(AudioUnitScope scope, uint32_t channels) {
+  if (channels <= 2 || channels > 8) return;
+  AudioChannelLayout layout{};
+  layout.mChannelLayoutTag = channels == 8 ? (188u << 16) | 8 : apple::usualLayoutTag(channels); // 188: WAVE_7_1
+  const auto set = [&] {
+    return detail::auApi().setProperty(unit_, kAudioUnitProperty_AudioChannelLayout, scope, 0, &layout,
+                                       (UInt32) apple::kLayoutHead) == noErr;
+  };
+  if (set()) return;
+  layout.mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelBitmap;
+  layout.mChannelBitmap = (UInt32) defaultChannelMask(channels);
+  set();
 }
 
 inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
@@ -1562,6 +1854,8 @@ inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
       return false;
     }
   }
+  if (inputBuses_ > 0) setMainLayout(kAudioUnitScope_Input, (uint32_t) channels.in);
+  setMainLayout(kAudioUnitScope_Output, (uint32_t) channels.out);
   // Every other bus keeps its width and takes the rate: a unit whose buses
   // disagree on the rate may refuse to initialise. A refusal here is noted,
   // not fatal -- host.h renders bus 0 only.
@@ -1579,6 +1873,7 @@ inline bool AuPlugin::setStreamFormats(detail::AuChannelPair channels) {
     }
   }
   inChannels_ = inputBuses_ > 0 ? (uint32_t) channels.in : 0;
+  takesInput_ = inChannels_ > 0;
   outChannels_ = (uint32_t) channels.out;
   return true;
 }
@@ -1594,6 +1889,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   prepared_ = false;
   if (parametersStale_.load()) {
     readParameters();
+    infoChanged_ = true;
     if (listener_) {
       const OSStatus status = api.listenerDispose(listener_);
       if (status != noErr) note("AUListenerDispose", status);
@@ -1615,23 +1911,7 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   }
 
   // What widths the unit takes, then the first that it actually accepts.
-  std::vector<detail::AuChannelPair> entries;
-  UInt32 size = 0;
-  if (hasProperty(kAudioUnitProperty_SupportedNumChannels, kAudioUnitScope_Global, 0, &size) &&
-      size >= sizeof(AUChannelInfo)) {
-    std::vector<AUChannelInfo> infos(size / sizeof(AUChannelInfo));
-    const OSStatus status = api.getProperty(unit_, kAudioUnitProperty_SupportedNumChannels,
-                                            kAudioUnitScope_Global, 0, infos.data(), &size);
-    if (status == noErr) {
-      infos.resize(size / sizeof(AUChannelInfo));
-      for (const AUChannelInfo& info : infos) entries.push_back({info.inChannels, info.outChannels});
-    } else {
-      note("get kAudioUnitProperty_SupportedNumChannels", status);
-    }
-  }
-  std::vector<detail::AuChannelPair> candidates =
-      detail::auChannelCandidates(entries, wanted, inputBuses_ > 0);
-  if (candidates.empty()) candidates.push_back({inputBuses_ > 0 ? wanted : 0, wanted});
+  const std::vector<detail::AuChannelPair> candidates = channelCandidates(wanted);
   bool formatted = false;
   for (const detail::AuChannelPair& candidate : candidates)
     if (setStreamFormats(candidate)) {
@@ -1639,6 +1919,13 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
       break;
     }
   if (!formatted) return false; // lastError_ says which format was refused
+
+  if (offline_ != saidOffline_ && hasProperty(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0)) {
+    const UInt32 offline = offline_ ? 1 : 0;
+    const OSStatus said = setValue(kAudioUnitProperty_OfflineRender, kAudioUnitScope_Global, 0, offline);
+    if (said == noErr) saidOffline_ = offline_;
+    else note("set kAudioUnitProperty_OfflineRender", said);
+  }
 
   const UInt32 maxFrames = maxBlock_;
   OSStatus status = setValue(kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
@@ -1669,6 +1956,16 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
     if (status != noErr) note("set kAudioUnitProperty_MIDIOutputCallback", status);
   }
 
+  // Where the song is, for a unit that wants to know; most do not take it.
+  HostCallbackInfo song;
+  std::memset(&song, 0, sizeof(song));
+  song.hostUserData = this;
+  song.beatAndTempoProc = &AuPlugin::beatAndTempo;
+  song.musicalTimeLocationProc = &AuPlugin::musicalTime;
+  song.transportStateProc = &AuPlugin::transportState;
+  song.transportStateProc2 = &AuPlugin::transportState2;
+  (void) setValue(kAudioUnitProperty_HostCallbacks, kAudioUnitScope_Global, 0, song);
+
   status = api.initialize(unit_);
   if (status != noErr) {
     note("AudioUnitInitialize", status);
@@ -1684,37 +1981,99 @@ inline bool AuPlugin::prepare(double sampleRate, uint32_t maxBlockSize, uint32_t
   const size_t listBytes = offsetof(AudioBufferList, mBuffers) + (size_t) outChannels_ * sizeof(AudioBuffer);
   outList_.assign((listBytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
 
+  // The other buses that are going to be used, and a list as long as the
+  // widest of them.
+  size_t sideChannels = 0;
+  size_t widest = 0;
+  for (const bool input : {true, false}) {
+    const UInt32 buses = (std::min)(input ? inputBuses_ : outputBuses_, (UInt32) kMaxSideBuses);
+    laySideBuses(input, buses, maxBlock_);
+    for (UInt32 b = 1; b < buses; ++b) {
+      SideBus& side = side_[input ? 0 : 1][b];
+      if (!side.active) continue;
+      side.channels.assign(busWidth(input ? kAudioUnitScope_Input : kAudioUnitScope_Output, b), nullptr);
+      sideChannels += side.channels.size();
+      if (!input && side.channels.size() > widest) widest = side.channels.size();
+    }
+  }
+  sideStore_.assign(sideChannels * maxBlock_, 0.0f);
+  float* room = sideStore_.data();
+  for (std::vector<SideBus>& direction : side_)
+    for (SideBus& side : direction)
+      for (float*& channel : side.channels) {
+        channel = room;
+        room += maxBlock_;
+      }
+  sideList_.assign((offsetof(AudioBufferList, mBuffers) + widest * sizeof(AudioBuffer) +
+                    sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
+
   sampleTime_ = 0.0;
+  beats_ = {};
   renderFailures_.store(0);
   midiFailures_.store(0);
   lastRenderStatus_.store(0);
+  layAutomation();
+  preparedLatency_ = latencySamples();
   prepared_ = true;
   return true;
 }
 
 inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
+  const MovesOver over{moves_};
   produced_.clear(); // this block's emissions only, whether or not it renders
+  const TransportInfo* song = takeTransport((uint32_t) io.getNumSamples(), sampleRate_);
+  beginSideBuses((uint32_t) io.getNumSamples());
   if (!prepared_ || !unit_) return;
   const uint32_t frames = (uint32_t) io.getNumSamples();
   if (frames == 0 || frames > maxBlock_) return;
   const detail::AuApi& api = detail::auApi();
 
+  currentInput_ = &io;
+  playChanged_ = song && song->isPlaying != wasPlaying_;
+  if (song) wasPlaying_ = song->isPlaying;
+  // Once, or in parts, each from where a parameter moves to where the next
+  // does. A move can be scheduled with a unit, at its offset, and of Apple's
+  // own effects not one was found to go by that.
+  auto note = midi ? midi->begin() : nullptr;
+  auto sysex = midi ? midi->sysexBegin() : nullptr;
+  size_t moved = 0;
+  bool rendered = false;
+  for (uint32_t from = 0, to = 0; from < frames; from = to) {
+    to = partFrom(from, frames, moved, [&](const Move& m) {
+      const Span& span = spans_[(size_t) m.index];
+      api.setParameter(unit_, (AudioUnitParameterID) span.id, kAudioUnitScope_Global, 0,
+                       (AudioUnitParameterValue) span.plain(m.value), 0);
+    });
+    rendered = renderPart(io, from, to, to == frames, song, midi, note, sysex) || rendered;
+    playChanged_ = false;
+  }
+  if (rendered) endSideBuses(frames);
+  currentInput_ = nullptr;
+}
+
+/** [audio-thread] One render, of the samples from `from` to `to` of the block,
+ *  with the MIDI due in it from `note` and `sysex` on. False if the unit
+ *  refused, and those samples are as they came. */
+inline bool AuPlugin::renderPart(AudioBlock<float>& io, uint32_t from, uint32_t to, bool lastPart,
+                                 const TransportInfo* song, const MidiBuffer* midi,
+                                 const MidiBuffer::Entry*& note, const MidiBuffer::SysexEntry*& sysex) {
+  const detail::AuApi& api = detail::auApi();
+  const uint32_t frames = to - from;
   if (midi && acceptsMidi_) {
     // Ahead of the render, each at its offset: MusicDeviceMIDIEvent is how
-    // AU schedules MIDI into the next AudioUnitRender.
-    for (const auto& entry : *midi) {
-      const MidiMessage& m = entry.getMessage();
+    // AU schedules MIDI into the next AudioUnitRender. The block's last part
+    // has what is past its end as well.
+    for (; note != midi->end() && (lastPart || note->samplePosition < (int) to); ++note) {
+      const MidiMessage& m = note->getMessage();
       const int status = m.getRawStatus();
       if (shortMessageLength(status) <= 0) continue;
-      const int at = entry.samplePosition < 0
-                         ? 0
-                         : (entry.samplePosition >= (int) frames ? (int) frames - 1 : entry.samplePosition);
+      const int at = (std::min)((std::max)(note->samplePosition, (int) from), (int) to - 1) - (int) from;
       if (api.midiEvent(unit_, (UInt32) status, (UInt32) m.getRawData1(), (UInt32) m.getRawData2(),
                         (UInt32) at) != noErr)
         midiFailures_.fetch_add(1, std::memory_order_relaxed);
     }
-    for (const MidiBuffer::SysexEntry* s = midi->sysexBegin(); s != midi->sysexEnd(); ++s)
-      if (api.sysEx(unit_, midi->sysexData(*s), (UInt32) s->length) != noErr)
+    for (; sysex != midi->sysexEnd() && (lastPart || sysex->samplePosition < (int) to); ++sysex)
+      if (api.sysEx(unit_, midi->sysexData(*sysex), (UInt32) sysex->length) != noErr)
         midiFailures_.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1733,26 +2092,69 @@ inline void AuPlugin::process(AudioBlock<float>& io, const MidiBuffer* midi) {
   stamp.mSampleTime = sampleTime_;
   stamp.mFlags = kAudioTimeStampSampleTimeValid;
   AudioUnitRenderActionFlags flags = 0;
-  currentInput_ = &io;
+  partStart_ = from;
   blockFrames_ = frames;
+  TransportInfo here;
+  if (song) {
+    here = *song;
+    if (from > 0) transportdetail::advance(here, (double) from / sampleRate_);
+    // The callback that gives the tempo gives a beat with it. With neither
+    // it gives nothing, and there is no beat to count from.
+    if (here.hasTempo || here.hasBeats) {
+      beats_.fill(here);
+      beats_.ran(here, (double) frames / sampleRate_);
+    }
+  }
+  song_ = song ? &here : nullptr;
+  renderThread_.store(std::this_thread::get_id(), std::memory_order_release);
   const OSStatus status = api.render(unit_, &flags, &stamp, 0, frames, list);
-  currentInput_ = nullptr;
+  // The other outputs in use, each its own render at the same time stamp: the
+  // unit works a block out once and hands each bus its part. Into a list of
+  // their own, and before `io` is written: a unit may pull its input again.
+  if (status == noErr) {
+    auto* sideList = reinterpret_cast<AudioBufferList*>(sideList_.data());
+    for (UInt32 b = 1; b < (UInt32) side_[1].size(); ++b) {
+      SideBus& side = side_[1][b];
+      const UInt32 width = (UInt32) side.channels.size();
+      if (!side.active || width == 0) continue;
+      sideList->mNumberBuffers = width;
+      for (UInt32 c = 0; c < width; ++c) {
+        sideList->mBuffers[c].mNumberChannels = 1;
+        sideList->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
+        sideList->mBuffers[c].mData = side.channels[c] + from;
+      }
+      AudioUnitRenderActionFlags sideFlags = 0;
+      const bool rendered = api.render(unit_, &sideFlags, &stamp, b, frames, sideList) == noErr;
+      for (UInt32 c = 0; c < width; ++c) {
+        const void* got = sideList->mBuffers[c].mData;
+        float* dest = side.channels[c] + from;
+        if (!rendered || !got) std::memset(dest, 0, frames * sizeof(float));
+        else if (got != dest) std::memcpy(dest, got, frames * sizeof(float));
+      }
+    }
+  } else {
+    for (size_t b = 1; b < side_[1].size(); ++b)
+      for (float* channel : side_[1][b].channels) std::memset(channel + from, 0, frames * sizeof(float));
+  }
+  renderThread_.store(std::thread::id(), std::memory_order_release);
+  song_ = nullptr;
   sampleTime_ += frames;
   if (status != noErr) {
-    // Refused: the block is left as it came, as a block too long is.
+    // Refused: the audio is left as it came, as a block too long is.
     lastRenderStatus_.store(status, std::memory_order_relaxed);
     renderFailures_.fetch_add(1, std::memory_order_relaxed);
-    return;
+    return false;
   }
   const uint32_t chans = (uint32_t) io.getNumChannels();
   for (uint32_t c = 0; c < chans && outChannels_ > 0; ++c) {
     const AudioBuffer& buffer = list->mBuffers[c < outChannels_ ? c : outChannels_ - 1];
-    float* dest = io.getChannelPointer(c);
+    float* dest = io.getChannelPointer(c) + from;
     if (buffer.mData)
       std::memcpy(dest, buffer.mData, frames * sizeof(float));
     else
       std::memset(dest, 0, frames * sizeof(float));
   }
+  return true;
 }
 
 inline std::string AuPlugin::parameterText(int index, double value) const {
@@ -1762,8 +2164,10 @@ inline std::string AuPlugin::parameterText(int index, double value) const {
   // An indexed parameter's own names first: what its menu says.
   const std::vector<std::string>& names = valueStrings_[(size_t) index];
   if (!names.empty()) {
-    const long k = (long) (value - p.minValue + 0.5);
-    if (k >= 0 && (size_t) k < names.size()) return names[(size_t) k];
+    // Range-checked before the cast, which is undefined for NaN or a value
+    // far out.
+    const double at = value - p.minValue + 0.5;
+    if (at >= 0.0 && at < (double) names.size()) return names[(size_t) at];
   }
   // Then the unit's text for the value, which AU hosts show.
   if (unit_) {
@@ -1783,8 +2187,8 @@ inline std::string AuPlugin::parameterText(int index, double value) const {
   }
   char buffer[64];
   const char* label = detail::auUnitLabel(paramUnits_[(size_t) index]);
-  std::snprintf(buffer, sizeof(buffer), label[0] ? "%g %s" : "%g", value, label);
-  return std::string(buffer);
+  numtext::format(buffer, sizeof(buffer), value, "%g");
+  return label[0] ? std::string(buffer) + " " + label : std::string(buffer);
 }
 
 inline bool AuPlugin::saveState(std::vector<uint8_t>& out) const {
@@ -1796,6 +2200,19 @@ inline bool AuPlugin::saveState(std::vector<uint8_t>& out) const {
   if (status != noErr || !plist) {
     note("get kAudioUnitProperty_ClassInfo", status);
     return false;
+  }
+  // A unit's bypass is a property of its own and in no ClassInfo: a session
+  // had it switched on again. Under a name no unit looks for.
+  if (hasBypass_ && api.getTypeID(plist) == api.dictionaryTypeID()) {
+    if (CFMutableDictionaryRef with = api.dictionaryCopy(nullptr, 0, (CFDictionaryRef) plist)) {
+      const CFStringRef key = detail::auCfString(api, kBypassKey);
+      const CFStringRef value = detail::auCfString(api, isBypassed() ? "1" : "0");
+      if (key && value) api.dictionarySetValue(with, key, value);
+      if (key) api.release(key);
+      if (value) api.release(value);
+      api.release(plist);
+      plist = with;
+    }
   }
   CFErrorRef error = nullptr;
   CFDataRef data = api.plistCreateData(nullptr, plist, kCFPropertyListXMLFormat_v1_0, 0, &error);
@@ -1830,12 +2247,20 @@ inline bool AuPlugin::loadState(const uint8_t* data, size_t size) {
     lastError_ = "the state is not a property list (CFPropertyListCreateWithData refused it)";
     return false;
   }
+  std::string bypassed; // empty in a session from before it was saved, which leaves it as it is
+  if (api.getTypeID(plist) == api.dictionaryTypeID())
+    if (const CFStringRef key = detail::auCfString(api, kBypassKey)) {
+      bypassed = detail::auCfText(api, api.dictionaryGetValue((CFDictionaryRef) plist, key));
+      api.release(key);
+    }
   const OSStatus status = setValue(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0, plist);
   api.release(plist);
   if (status != noErr) {
     note("set kAudioUnitProperty_ClassInfo", status);
     return false;
   }
+  if (!bypassed.empty()) setBypassed(bypassed == "1");
+  announceParameters();
   return true;
 }
 
@@ -1852,20 +2277,18 @@ inline bool AuPlugin::loadPreset(int index) {
     note("set kAudioUnitProperty_PresentPreset", status);
     return false;
   }
+  announceParameters();
   return true;
 }
 
 inline void AuPlugin::embed(id view, id parent) {
   detail::auSend<id>(view, "retain");
   detail::auSend<void>(parent, "addSubview:", view);
-  // The top left of the parent, whichever way up it is: a flipped view's
-  // origin is its top, an ordinary one's its bottom.
-  const BOOL flipped = detail::auSend<BOOL>(parent, "isFlipped");
-  const detail::AuRect bounds = detail::auSendRect(parent, "bounds");
-  const detail::AuRect frame = detail::auSendRect(view, "frame");
-  const detail::AuPoint origin{0.0, flipped ? 0.0 : bounds.size.height - frame.size.height};
-  detail::auSend<void>(view, "setFrameOrigin:", origin);
   editorView_ = view;
+  preferred_ = preferredSize();
+  if (preferred_.width > 0.0 && preferred_.height > 0.0)
+    detail::auSend<void>(view, "setFrameSize:", preferred_);
+  keepAtTop();
 }
 
 inline bool AuPlugin::openCocoaView(id parent) {
@@ -2021,6 +2444,86 @@ inline void AuPlugin::closeEditor() {
   }
 }
 
+namespace detail {
+
+/**
+ * [main-thread] The unit `wanted` names out of the .component at `path`, made
+ * known to this process and to nobody else. Null when it cannot be, with why.
+ *
+ * What a folder scan describes and the registry has never heard of: a plugin
+ * a host keeps in a folder of its own, one just built, one the registrar has
+ * not looked at yet. The scan listed it and loading it always failed. The
+ * bundle says which function makes its units (factoryFunction), and
+ * AudioComponentRegister() is Apple's call for registering one.
+ *
+ * The bundle is never let go: a registration cannot be taken back, and its
+ * function is in the bundle's code.
+ */
+inline AudioComponent auRegisterFromBundle(const AuApi& api, const std::string& path,
+                                           const AudioComponentDescription& wanted, std::string* why) {
+  if (!api.registerComponent || !api.bundleFunction) {
+    *why = "this macOS has no way to register a unit from a file";
+    return nullptr;
+  }
+  CFURLRef url = api.urlCreateFromPath(nullptr, (const UInt8*) path.c_str(), (CFIndex) path.size(), true);
+  CFBundleRef bundle = url ? api.bundleCreate(nullptr, url) : nullptr;
+  if (url) api.release(url);
+  if (!bundle) {
+    *why = "not a bundle: " + path;
+    return nullptr;
+  }
+  const auto lookUp = [&](CFDictionaryRef entry, const char* name) {
+    CFStringRef key = auCfString(api, name);
+    CFTypeRef value = key ? api.dictionaryGetValue(entry, key) : nullptr; // the Get rule: not ours
+    if (key) api.release(key);
+    return value;
+  };
+  const auto isCode = [&](CFDictionaryRef entry, const char* name, uint32_t code) {
+    const std::string text = auCfText(api, lookUp(entry, name));
+    return text.size() == 4 && aucode::fourCC(text[0], text[1], text[2], text[3]) == code;
+  };
+  *why = path + " does not declare it";
+  AudioComponent component = nullptr;
+  CFStringRef key = auCfString(api, "AudioComponents");
+  CFTypeRef list = key ? api.bundleInfoValue(bundle, key) : nullptr;
+  if (key) api.release(key);
+  const CFIndex count =
+      list && api.getTypeID(list) == api.arrayTypeID() ? api.arrayGetCount((CFArrayRef) list) : 0;
+  for (CFIndex i = 0; i < count && !component; ++i) {
+    CFTypeRef item = api.arrayGetValueAtIndex((CFArrayRef) list, i);
+    if (!item || api.getTypeID(item) != api.dictionaryTypeID()) continue;
+    const auto entry = (CFDictionaryRef) item;
+    if (!isCode(entry, "type", wanted.componentType) || !isCode(entry, "subtype", wanted.componentSubType) ||
+        !isCode(entry, "manufacturer", wanted.componentManufacturer))
+      continue;
+    CFTypeRef name = lookUp(entry, "name");
+    CFTypeRef factory = lookUp(entry, "factoryFunction");
+    if (!name || api.getTypeID(name) != api.stringTypeID() || auCfText(api, factory).empty()) {
+      *why = path + " names no factoryFunction for it";
+      continue;
+    }
+    // This is what runs the plugin's code: the bundle is loaded to find it.
+    void* const function = api.bundleFunction(bundle, (CFStringRef) factory);
+    if (!function) {
+      *why = path + " could not be loaded, or has no " + auCfText(api, factory);
+      continue;
+    }
+    AudioComponentFactoryFunction make = nullptr;
+    std::memcpy(&make, &function, sizeof(make));
+    CFTypeRef version = lookUp(entry, "version");
+    SInt64 number = 0;
+    if (!version || api.getTypeID(version) != api.numberTypeID() ||
+        !api.numberGetValue((CFNumberRef) version, kCFNumberSInt64Type, &number))
+      number = 0;
+    component = api.registerComponent(&wanted, (CFStringRef) name, (UInt32) number, make);
+    if (!component) *why = "AudioComponentRegister refused " + path;
+  }
+  if (!component) api.release(bundle);
+  return component;
+}
+
+} // namespace detail
+
 /** Instantiate an Audio Unit from its description. See host.h's loadPlugin,
  *  which calls this for format "AU". */
 inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& description,
@@ -2041,10 +2544,15 @@ inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& desc
   wanted.componentSubType = subtype;
   wanted.componentManufacturer = manufacturer;
   AudioComponent component = api.findNext(nullptr, &wanted);
-  if (!component)
-    return fail("no Audio Unit is registered as " + description.id +
-                ": not installed, or not registered yet (a new .component is seen after the "
-                "next login, or once AudioComponentRegistrar is restarted)");
+  if (!component) {
+    // Not installed, or not registered yet (a new .component is seen after the
+    // next login, or once AudioComponentRegistrar is restarted). Described from
+    // a folder, it is opened from there.
+    std::string why = "and its description has no path to open it from";
+    if (!description.path.empty())
+      component = detail::auRegisterFromBundle(api, description.path, wanted, &why);
+    if (!component) return fail("no Audio Unit is registered as " + description.id + ": " + why);
+  }
   AudioComponentDescription actual;
   std::memset(&actual, 0, sizeof(actual));
   OSStatus status = api.getDescription(component, &actual);
@@ -2098,7 +2606,7 @@ inline std::unique_ptr<HostedPlugin> loadAudioUnit(const PluginDescription& desc
 /** The units a .component bundle declares, from its Info.plist's
  *  AudioComponents list -- the bundle's code is not run. A unit the
  *  registry does not know (yet) is listed with the feature word
- *  "unregistered", which is why loading it would fail. */
+ *  "unregistered"; loadAudioUnit() opens that one from the bundle. */
 inline std::vector<PluginDescription> describeAudioUnitBundle(const std::string& path,
                                                               std::string* error) {
   std::vector<PluginDescription> found;

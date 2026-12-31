@@ -12,6 +12,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <thread>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include "audio.h"
+#include "core_midi_packets.h"
 #include "path_io.h"
 #include "sysex.h"
 
@@ -46,8 +49,12 @@
 #include "android_jni.h"
 #elif defined(__linux__) && !defined(SONORE_APPLE_SYNTAX_CHECK)
 #include <dlfcn.h>
-#include <poll.h> // the reader thread waits in poll(), not a blocking read
+#include "alsa_sequencer.h"
+#include <errno.h> // and program_invocation_short_name, the name a patchbay shows
+#include <poll.h>  // the reader thread waits in poll(), not a blocking read
 #include <time.h>
+#include <type_traits>
+#include <utility>
 #endif
 
 namespace sonore {
@@ -59,13 +66,21 @@ class MessageQueue {
 public:
   static constexpr int kCapacity = 512; ///< Ring slots; one stays empty, so 511 messages wait at most.
 
+  /** The clock arrivals are stamped by, in seconds: steady, and the same on
+   *  every thread. */
+  static double now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   /** [driver-thread] One short message, as the device sent it. Dropped
    *  without a word when the ring is full: the device thread never waits. */
-  void push(uint8_t status, uint8_t d1, uint8_t d2) {
+  void push(uint8_t status, uint8_t d1, uint8_t d2) { push(status, d1, d2, now()); }
+  /** [driver-thread] The same, that came at `arrived`, in now()'s seconds. */
+  void push(uint8_t status, uint8_t d1, uint8_t d2, double arrived) {
     const uint32_t w = write_.load(std::memory_order_relaxed);
     const uint32_t next = (w + 1) % kCapacity;
     if (next == read_.load(std::memory_order_acquire)) return; // full: drop, never block
-    slots_[w] = {status, d1, d2};
+    slots_[w] = {status, d1, d2, arrived};
     write_.store(next, std::memory_order_release);
   }
 
@@ -93,6 +108,7 @@ public:
     SysexSlot& slot = sysex_[w];
     for (size_t i = 0; i < bytes; ++i) slot.bytes[i] = data[i];
     slot.length = (uint16_t) bytes;
+    slot.arrived = now();
     sysexWrite_.store(next, std::memory_order_release);
     return true;
   }
@@ -110,13 +126,85 @@ public:
    *  included, which is a stuck note -- when waiting one block costs a few
    *  milliseconds of a latency the comment above already calls jitter. */
   void drain(MidiBuffer& out) {
+    drainUntil(out, 0, 0.0, 0.0);
+  }
+
+  /** [reader] Throw away everything that is waiting, while no block is coming
+   *  to drain it. True when there was anything. */
+  bool clear() {
+    const uint32_t w = write_.load(std::memory_order_acquire);
+    const uint32_t sw = sysexWrite_.load(std::memory_order_acquire);
+    const bool any = read_.load(std::memory_order_relaxed) != w || sysexRead_.load(std::memory_order_relaxed) != sw;
+    read_.store(w, std::memory_order_release);
+    sysexRead_.store(sw, std::memory_order_release);
+    return any;
+  }
+
+  /**
+   * The same for a block of `numFrames` at `sampleRate` begun at
+   * `nowSeconds`, and what a SEQUENCER sends lands where it came.
+   *
+   * Offset 0 is right for a keyboard and wrong for a clock. Its tempo is the
+   * time between two of its bytes, and with every byte at the start of a block
+   * that is a whole number of blocks: 120 BPM read as 107.7 at 512 frames and
+   * 44.1 kHz, 174 as 215, and anything at all as 53.8 at 2048.
+   *
+   * So while clock, transport or song position bytes come -- one in the last
+   * two seconds -- everything keeps its distance from what came before it, and
+   * sounds one device buffer after it arrived, instead of anywhere up to one.
+   * Notes too: a sequencer's note goes with its clock. A keyboard that sends
+   * none of these is at offset 0 as before.
+   *
+   * A device asks for its buffer in several blocks back to back, so the time a
+   * block is called says little of the time it stands for. That is counted in
+   * frames instead, from the earliest call of the last quarter to half second.
+   */
+  void drain(MidiBuffer& out, int numFrames, double sampleRate, double nowSeconds) {
+    if (numFrames <= 0 || !(sampleRate > 0.0)) return drain(out);
+    // To the END of the block: slices of 256 and 224 frames then meet.
+    rendered_ += (double) numFrames / sampleRate;
+    const double offset = nowSeconds - rendered_;
+    if (nowSeconds >= earliestUntil_ || !(offset - earliest_ < 0.25)) {
+      // A quarter second's stop is another start: nothing before it counts.
+      const bool goesOn = offset - earliest_ < 0.25 && nowSeconds < earliestUntil_ + 0.25;
+      earlier_ = goesOn ? earliest_ : offset;
+      earliest_ = offset;
+      earliestUntil_ = nowSeconds + 0.25;
+    } else if (offset < earliest_) {
+      earliest_ = offset;
+    }
+    const double ends = rendered_ + (earliest_ < earlier_ ? earliest_ : earlier_);
+    if (drainUntil(out, numFrames, sampleRate, ends)) sequencerAt_ = nowSeconds;
+    sequenced_ = nowSeconds - sequencerAt_ < 2.0;
+  }
+
+private:
+  /** Where in a block that stands for the time up to `ends` what came at
+   *  `arrived` belongs; numFrames or more for one that belongs to the next. */
+  static int frameOf(double arrived, double ends, int numFrames, double sampleRate) {
+    const double at = std::floor((double) numFrames + (arrived - ends) * sampleRate + 0.5);
+    if (!(at > 0.0)) return 0;
+    return at >= (double) numFrames ? numFrames : (int) at;
+  }
+
+  /** drain(), and whether anything of a sequencer's came. With no frames,
+   *  everything there is, at offset 0. */
+  bool drainUntil(MidiBuffer& out, int numFrames, double sampleRate, double ends) {
+    bool sequencer = false;
     uint32_t r = read_.load(std::memory_order_relaxed);
     const uint32_t w = write_.load(std::memory_order_acquire);
     while (r != w) {
       const Slot& s = slots_[r];
       if (deliverableToDsp(s.status)) {
         if (out.isFull()) break;
-        out.addEvent(MidiMessage(s.status, s.d1, s.d2), 0);
+        const bool sequencers = s.status == 0xF8 || (s.status >= 0xFA && s.status <= 0xFC) || s.status == 0xF2;
+        int at = 0;
+        if (numFrames > 0 && (sequenced_ || sequencer || sequencers)) {
+          at = frameOf(s.arrived, ends, numFrames, sampleRate);
+          if (at >= numFrames) break; // the next block's, and so is all that came after it
+        }
+        sequencer = sequencer || sequencers;
+        out.addEvent(MidiMessage(s.status, s.d1, s.d2), at);
       }
       r = (r + 1) % kCapacity;
     }
@@ -130,19 +218,22 @@ public:
     const uint32_t sw = sysexWrite_.load(std::memory_order_acquire);
     while (sr != sw) {
       const SysexSlot& slot = sysex_[sr];
-      if (!out.addSysex(slot.bytes, slot.length, 0)) break;
+      const int at = numFrames > 0 && (sequenced_ || sequencer) ? frameOf(slot.arrived, ends, numFrames, sampleRate) : 0;
+      if (at > 0 && at >= numFrames) break;
+      if (!out.addSysex(slot.bytes, slot.length, at)) break;
       sr = (sr + 1) % kSysexSlots;
     }
     sysexRead_.store(sr, std::memory_order_release);
+    return sequencer;
   }
 
-private:
   /** One short message as the driver gave it, unfiltered: drain() is where
    *  a status a DSP does not take is skipped. */
   struct Slot {
     uint8_t status = 0, ///< The status byte.
         d1 = 0,         ///< The first data byte, or 0.
         d2 = 0;         ///< The second, or 0.
+    double arrived = 0.0; ///< When, in now()'s seconds.
   };
   // Four in flight is generous for what actually arrives: MIDI-CI is a
   // negotiation of a few messages, not a stream. FIVE slots for four: a ring
@@ -156,6 +247,7 @@ private:
   struct SysexSlot {
     uint8_t bytes[kSysexBytes] = {0}; ///< The message, F0 to F7.
     uint16_t length = 0;              ///< Its length in bytes.
+    double arrived = 0.0;             ///< When it was whole, in now()'s seconds.
   };
   Slot slots_[kCapacity];
   std::atomic<uint32_t> write_{0};
@@ -164,6 +256,12 @@ private:
   std::atomic<uint32_t> sysexWrite_{0};
   std::atomic<uint32_t> sysexRead_{0};
   std::atomic<uint32_t> droppedSysex_{0};
+  // The audio thread's own, for where in a block what arrived belongs.
+  double rendered_ = 0.0;                  // seconds of audio asked for so far
+  double earliest_ = 0.0, earlier_ = 0.0;  // the least of (call - rendered_), in this quarter second and the last
+  double earliestUntil_ = 0.0;             // when this quarter second ends
+  double sequencerAt_ = -1.0e9;            // when a sequencer was last heard
+  bool sequenced_ = false;                 // and whether that was just now
 };
 
 /**
@@ -301,8 +399,8 @@ public:
 
   /** [main-thread] Close whatever was open, then open input `index`, as
    *  listDevices() numbers them, and start delivering into `queue`. -1, or
-   *  an index that is not there, takes the first input on Windows and every
-   *  source at once on macOS; Linux has one virtual port and ignores it.
+   *  an index that is not there, takes the first input on Windows, every
+   *  source at once on macOS and every keyboard at once on Linux.
    *  False, with error() saying why, when there is no device or it refused. */
   bool open(MessageQueue* queue, int index = -1) {
     // Idempotent, because a second open() used to OVERWRITE the handle and
@@ -314,6 +412,7 @@ public:
     // and a device that opened after a refusal -- plugged in since, say --
     // went on reporting the refusal. midiout's Device did the same.
     error_.clear();
+    lost_.store(false, std::memory_order_relaxed);
     queue_ = queue;
     lib_ = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib_) {
@@ -377,6 +476,10 @@ public:
     midiInStart_(handle_);
     return true;
   }
+
+  /** [main-thread] True once since the input that is open went away under it
+   *  and has to be opened again, even if one of the same name is there now. */
+  bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
 
   /** [driver-thread] Hand a returned buffer straight back to winmm. Without
    *  this a driver gets one SysEx buffer's worth and then goes quiet, which
@@ -456,6 +559,8 @@ private:
       }
       return;
     }
+    // Closed, and not by close(): the driver has let go of a device that went.
+    if (msg == MIM_CLOSE && self && !self->closing_) self->lost_.store(true, std::memory_order_release);
     if (msg != MIM_DATA) return;
     if (self && self->queue_)
       self->queue_->push((uint8_t) (p1 & 0xff), (uint8_t) ((p1 >> 8) & 0x7f),
@@ -477,7 +582,8 @@ private:
   MIDIHDR headers_[kSysexBuffers]{};
   uint8_t sysexBuffers_[kSysexBuffers][1024]{};
   SysexAssembler assembler_;
-  bool closing_ = false;
+  std::atomic<bool> closing_{false}; // read on the driver's thread
+  std::atomic<bool> lost_{false};
   std::string deviceName_;
 
   /** One device's name, for the log and the picker. */
@@ -601,7 +707,19 @@ public:
     return true;
   }
 
-  void setQueue(MessageQueue* queue) { queue_.store(queue, std::memory_order_release); }
+  /** Where everything goes from here on. Under the reader's lock, so that when
+   *  this returns the reader has let go of the queue there was. */
+  void setQueue(MessageQueue* queue) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_ = queue;
+  }
+
+  /** Nowhere, if it still goes to `queue`: another input may have been opened
+   *  since. The queue may be freed once this returns. */
+  void leaveQueue(const MessageQueue* queue) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (queue_ == queue) queue_ = nullptr;
+  }
 
   std::vector<std::string> names() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -641,8 +759,10 @@ private:
   void removed(int id) {
     const Api& a = api();
     std::lock_guard<std::mutex> lock(mutex_);
+    bool played = false;
     for (auto it = ports_.begin(); it != ports_.end();) {
       if (it->id == id) {
+        played = true;
         a.outputPortClose(it->port);
         it = ports_.erase(it);
       } else {
@@ -656,6 +776,12 @@ private:
       } else {
         ++it;
       }
+    }
+    // What it was holding will never be let go of by a keyboard that is gone:
+    // the pedal, which would keep the notes sounding, and then the notes.
+    for (int channel = 0; played && queue_ && channel < 16; ++channel) {
+      queue_->push((uint8_t) (0xB0 | channel), 64, 0);
+      queue_->push((uint8_t) (0xB0 | channel), 123, 0);
     }
   }
 
@@ -715,7 +841,7 @@ private:
       bool any = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        MessageQueue* q = queue_.load(std::memory_order_acquire);
+        MessageQueue* const q = queue_;
         for (Port& p : ports_) {
           any = true;
           for (;;) {
@@ -737,7 +863,7 @@ private:
   std::vector<std::pair<int, void*>> devices_;
   std::thread reader_;
   std::atomic<bool> running_{false};
-  std::atomic<MessageQueue*> queue_{nullptr};
+  MessageQueue* queue_ = nullptr; // under mutex_, for as long as anything is put in it
   bool started_ = false;
 };
 
@@ -760,9 +886,12 @@ public:
     return true;
   }
   void close() {
-    if (queue_) amididetail::Hub::instance().setQueue(nullptr);
+    if (queue_) amididetail::Hub::instance().leaveQueue(queue_);
     queue_ = nullptr;
   }
+  /** Never: the Hub opens what comes back by itself, and lets go of what a
+   *  device that went was holding. */
+  bool takeDeviceLost() { return false; }
   const std::string& error() const { return error_; }
   ~Device() { close(); }
 
@@ -773,23 +902,29 @@ private:
 
 #elif defined(__linux__) && !defined(SONORE_APPLE_SYNTAX_CHECK)
 
-/** The Linux Device: the contract of the winmm one above, over one ALSA
- *  virtual rawmidi port read by a thread of its own, which close() joins. */
+/** The Linux Device: the contract of the winmm one above, over one port of its
+ *  own in ALSA's sequencer, read by a thread that close() joins.
+ *
+ *  The sequencer and not the keyboard's own rawmidi: that one belongs to
+ *  whoever opened it first, and a desktop's sound server may have. */
 class Device {
 public:
-  /** ALSA rawmidi through a VIRTUAL port, which is one endpoint whatever is
-   *  plugged in: anything connects to it with aconnect or a patchbay. So
-   *  there is one entry rather than a hardware list, and saying so is more
-   *  honest than enumerating cards the sequencer does not route through
-   *  this. */
+  /** The port of this program's own, which anything can be connected to with
+   *  aconnect or a patchbay, then every port that can be listened to: the
+   *  keyboards that are plugged in, and other programs. */
   static std::vector<std::string> listDevices() {
-    return {std::string("ALSA virtual rawmidi port")};
+    std::vector<std::string> names{kOwnPort};
+    for (const alsaseqdetail::Port& s : alsaseqdetail::ports(alsaseqdetail::Port::plays)) names.push_back(s.name);
+    return names;
   }
 
   const std::string& deviceName() const { return deviceName_; }
 
+  /** Input `index` of listDevices(). With none chosen, or one that is not
+   *  there, every keyboard plugged in at once, as on a Mac: only this
+   *  program's own port was open, so a keyboard played nothing until somebody
+   *  connected the two from a terminal. */
   bool open(MessageQueue* queue, int index = -1) {
-    (void) index; // one virtual port; an index would be a choice with no options
     // Idempotent, because a second open() used to OVERWRITE the handle and
     // leave the first one still delivering -- the same note arriving twice,
     // then three times, with no sign of where the copies came from. Closing
@@ -797,35 +932,65 @@ public:
     close();
     error_.clear(); // the last failure is not this open's, as on Windows
     queue_ = queue;
-    deviceName_ = "ALSA virtual rawmidi port";
+    const std::vector<alsaseqdetail::Port> all = alsaseqdetail::ports(alsaseqdetail::Port::plays);
+    const bool chosen = index >= 0 && (size_t) index <= all.size();
+    wanted_ = pluggedIn(all);
     lib_ = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
     if (!lib_) {
       error_ = "libasound.so.2 is not installed";
       return false;
     }
-    // snd_rawmidi_open(inputp, outputp, name, mode): TWO handle-out pointers,
-    // input first. Passing one is how this silently opened nothing.
-    open_ = (int (*)(void**, void**, const char*, int)) dlsym(lib_, "snd_rawmidi_open");
-    close_ = (int (*)(void*)) dlsym(lib_, "snd_rawmidi_close");
-    read_ = (long (*)(void*, void*, size_t)) dlsym(lib_, "snd_rawmidi_read");
-    // Poll descriptors so the wait lives in poll() with a timeout rather than
-    // parked inside snd_rawmidi_read -- see pump(). Universally present since
-    // ALSA 1.0; pump() degrades to a short sleep if somehow absent.
-    pollCount_ = (int (*)(void*)) dlsym(lib_, "snd_rawmidi_poll_descriptors_count");
-    pollDescr_ = (int (*)(void*, struct pollfd*, unsigned)) dlsym(
-        lib_, "snd_rawmidi_poll_descriptors");
-    if (!open_ || !read_) {
-      error_ = "libasound is missing its rawmidi entry points";
+    if (!resolve()) {
+      error_ = "libasound is missing its sequencer entry points";
       return false;
     }
-    // "virtual" is a port any tool can connect to (aconnect, a DAW, a
-    // keyboard through the sequencer), which beats guessing a hardware id.
-    // NONBLOCK (0x0002): the read must return rather than park, so poll() owns
-    // the waiting and the thread can always notice running_ went false.
-    if (open_(&handle_, nullptr, "virtual", 0x0002) < 0) { // input only, no output
-      error_ = "no ALSA rawmidi input could be opened";
+    // NONBLOCK: the read must return rather than park, so poll() owns the
+    // waiting and the thread can always notice running_ went false.
+    if (api_.open(&handle_, "default", 2 /* SND_SEQ_OPEN_INPUT */, 1 /* SND_SEQ_NONBLOCK */) < 0 || !handle_) {
+      handle_ = nullptr;
+      error_ = "ALSA's MIDI sequencer is not available";
       return false;
     }
+    api_.setClientName(handle_, program_invocation_short_name);
+    // Written to by anybody, and subscribed to by anybody.
+    const int port = api_.createPort(handle_, "MIDI in", (1u << 1) | (1u << 6) /* WRITE | SUBS_WRITE */,
+                                     (1u << 1) | (1u << 20) /* MIDI_GENERIC | APPLICATION */);
+    if (port < 0 || api_.newDecoder(kLongest, &decoder_) < 0 || !decoder_) {
+      decoder_ = nullptr;
+      error_ = "ALSA's MIDI sequencer refused a port";
+      return false;
+    }
+    // Every message with its status: the parser is given whole ones.
+    api_.noStatus(decoder_, 1);
+    // Told when a port goes. The connection goes with it, and is not made again
+    // when the keyboard is back a moment later under the same name and number.
+    lost_.store(false, std::memory_order_relaxed);
+    sources_.clear();
+    (void) api_.connectFrom(handle_, port, 0, 1); // the sequencer's own announcements
+    if (chosen && index > 0) {
+      const alsaseqdetail::Port& s = all[(size_t) index - 1];
+      if (api_.connectFrom(handle_, port, s.client, s.port) < 0) {
+        error_ = "the MIDI input device refused to open";
+        return false;
+      }
+      sources_.push_back(s);
+      deviceName_ = s.name;
+    } else if (chosen) {
+      deviceName_ = kOwnPort;
+    } else {
+      // Of a MIDI 2.0 keyboard its port 0 alone, which is every group of it:
+      // connected to a group as well, each note arrived twice.
+      const auto whole = [this](const alsaseqdetail::Port& s) {
+        for (const alsaseqdetail::Port& c : sources_)
+          if (s.ump && c.client == s.client && c.port == 0) return true;
+        return false;
+      };
+      for (const alsaseqdetail::Port& s : wanted_)
+        if (!whole(s) && api_.connectFrom(handle_, port, s.client, s.port) >= 0) sources_.push_back(s);
+      deviceName_ = "every MIDI keyboard";
+    }
+    bytes_.assign(kLongest, 0);
+    parsers_.clear();
     running_.store(true, std::memory_order_release);
     thread_ = std::thread([this] { pump(); });
     return true;
@@ -833,14 +998,16 @@ public:
 
   // Stops and joins the reader before the object goes away. Without it a
   // joinable std::thread is destroyed -> std::terminate takes the whole app
-  // down, and the fix above (poll instead of a blocking read) is what makes the
-  // join actually return rather than hang.
+  // down, and poll() instead of a blocking read is what makes the join
+  // actually return rather than hang.
   ~Device() { close(); }
 
   void close() {
     running_.store(false, std::memory_order_release);
     if (thread_.joinable()) thread_.join();
-    if (handle_ && close_) close_(handle_);
+    if (decoder_) api_.freeDecoder(decoder_);
+    decoder_ = nullptr;
+    if (handle_) api_.close(handle_);
     handle_ = nullptr;
     if (lib_) {
       dlclose(lib_);
@@ -848,54 +1015,144 @@ public:
     }
   }
 
+  /** [main-thread] True once since a keyboard this was connected to went away:
+   *  it has to be opened again, even if one of the same name is there now. */
+  bool takeDeviceLost() { return lost_.exchange(false, std::memory_order_acq_rel); }
+
+  /** [main-thread] Whether the keyboards that are plugged in are still the ones
+   *  there were at open(), for one that was opened with none chosen:
+   *  listDevices() changes with every program that opens a port, too. By what
+   *  there was and not by what connected, or one that refused would have it
+   *  opened again for ever. */
+  bool sameKeyboards() const {
+    const std::vector<alsaseqdetail::Port> now = pluggedIn(alsaseqdetail::ports(alsaseqdetail::Port::plays));
+    bool same = now.size() == wanted_.size();
+    for (size_t i = 0; same && i < now.size(); ++i)
+      same = now[i].client == wanted_[i].client && now[i].port == wanted_[i].port;
+    return same;
+  }
+
   const std::string& error() const { return error_; }
 
 private:
-  void pump() {
-    // The wait happens in poll(), not in snd_rawmidi_read. A blocking read with
-    // no MIDI arriving would never come back to check running_, so close()'s
-    // join() would hang for ever -- and quitting the app while not playing is
-    // the common case, not an edge one. poll() wakes on incoming data OR on its
-    // timeout; the timeout is the only thing that lets the thread see it should
-    // stop. The handle is opened NONBLOCK so the drain below ends at EAGAIN.
-    const int nfds = (pollCount_ && handle_) ? pollCount_(handle_) : 0;
-    std::vector<struct pollfd> fds(nfds > 0 ? (size_t) nfds : 0);
-    if (nfds > 0 && pollDescr_) pollDescr_(handle_, fds.data(), (unsigned) nfds);
-    const bool canPoll = nfds > 0 && !fds.empty();
+  /** Every keyboard. Not other programs, whose notes may be meant for somebody
+   *  else, nor the kernel's loop from one of them to the next. */
+  static std::vector<alsaseqdetail::Port> pluggedIn(const std::vector<alsaseqdetail::Port>& all) {
+    std::vector<alsaseqdetail::Port> out;
+    for (const alsaseqdetail::Port& s : all)
+      if (s.hardware && s.name.compare(0, 12, "Midi Through") != 0) out.push_back(s);
+    return out;
+  }
 
-    uint8_t byte = 0;
-    parser_.reset();
+  /** Entry 0, by the name it has always had: it is what was remembered. */
+  static constexpr const char* kOwnPort = "ALSA virtual rawmidi port";
+  /** The longest piece a message comes in. The kernel cuts a keyboard's SysEx
+   *  at 4096; another program's may be larger. */
+  static constexpr size_t kLongest = 65536;
+
+  /** The slice of libasound this needs, resolved at run time. Handles and
+   *  events are its own business and stay behind pointers. */
+  struct Api {
+    int (*open)(void**, const char*, int, int) = nullptr;
+    int (*close)(void*) = nullptr;
+    int (*setClientName)(void*, const char*) = nullptr;
+    int (*createPort)(void*, const char*, unsigned, unsigned) = nullptr;
+    int (*connectFrom)(void*, int, int, int) = nullptr;
+    int (*eventInput)(void*, void**) = nullptr;
+    int (*pollCount)(void*, short) = nullptr;
+    int (*pollDescriptors)(void*, struct pollfd*, unsigned, short) = nullptr;
+    int (*newDecoder)(size_t, void**) = nullptr;
+    void (*freeDecoder)(void*) = nullptr;
+    void (*noStatus)(void*, int) = nullptr;
+    long (*decode)(void*, unsigned char*, long, const void*) = nullptr;
+  };
+
+  bool resolve() {
+    bool all = true;
+    const auto find = [&](auto& slot, const char* name) {
+      slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(dlsym(lib_, name));
+      all = all && slot;
+    };
+    find(api_.open, "snd_seq_open");
+    find(api_.close, "snd_seq_close");
+    find(api_.setClientName, "snd_seq_set_client_name");
+    find(api_.createPort, "snd_seq_create_simple_port");
+    find(api_.connectFrom, "snd_seq_connect_from");
+    find(api_.eventInput, "snd_seq_event_input");
+    find(api_.pollCount, "snd_seq_poll_descriptors_count");
+    find(api_.pollDescriptors, "snd_seq_poll_descriptors");
+    find(api_.newDecoder, "snd_midi_event_new");
+    find(api_.freeDecoder, "snd_midi_event_free");
+    find(api_.noStatus, "snd_midi_event_no_status");
+    find(api_.decode, "snd_midi_event_decode");
+    return all;
+  }
+
+  void pump() {
+    // The wait happens in poll(), with a timeout: with no MIDI arriving, a
+    // read that waited would never come back to look at running_, and quitting
+    // the app while not playing is the common case.
+    const int count = api_.pollCount(handle_, POLLIN);
+    std::vector<struct pollfd> fds(count > 0 ? (size_t) count : 0);
+    if (count > 0) api_.pollDescriptors(handle_, fds.data(), (unsigned) count, POLLIN);
     while (running_.load(std::memory_order_acquire)) {
-      if (canPoll) {
-        if (::poll(fds.data(), (nfds_t) nfds, 100 /* ms */) <= 0) continue;
-      } else {
-        // No poll descriptors: sleep briefly so the loop still bounds shutdown
-        // and does not spin a core on EAGAIN.
+      if (fds.empty()) {
         struct timespec ts{0, 5 * 1000 * 1000}; // 5 ms
         nanosleep(&ts, nullptr);
+      } else if (::poll(fds.data(), (nfds_t) fds.size(), 100 /* ms */) <= 0) {
+        continue;
       }
-      // Drain every byte the nonblocking handle has; read returns < 1 at EAGAIN.
-      // Through the shared parser: realtime bytes between the bytes of
-      // another message, SysEx framing, system common sizes, running status.
-      while (running_.load(std::memory_order_acquire) && read_(handle_, &byte, 1) == 1)
-        parser_.feed(byte, *queue_);
-      // back to poll() when the handle reports EAGAIN
+      while (running_.load(std::memory_order_acquire)) {
+        void* event = nullptr;
+        const int got = api_.eventInput(handle_, &event);
+        if (got == -ENOSPC) continue; // some were lost: more than there was room for
+        if (got < 0 || !event) break; // no more for now
+        noteDeparture(static_cast<const uint8_t*>(event));
+        // Something other than MIDI -- a port come or gone -- is no bytes.
+        const long bytes = api_.decode(decoder_, bytes_.data(), (long) bytes_.size(), event);
+        if (bytes <= 0) continue;
+        // A parser for each port it came from: a SysEx comes in pieces, and
+        // another keyboard's note may come between two of them.
+        const uint8_t* const from = static_cast<const uint8_t*>(event) + 12; // snd_seq_event_t's source
+        StreamParser& parser = parserFor((uint16_t) (from[0] << 8 | from[1]));
+        for (long i = 0; i < bytes; ++i) parser.feed(bytes_[(size_t) i], *queue_);
+      }
     }
+  }
+
+  /** An announcement that a client or a port has gone, when it is one this was
+   *  connected to. The layout is the kernel's: the type, who from at 12, and
+   *  whose client and port it is about at 16. */
+  void noteDeparture(const uint8_t* event) {
+    constexpr uint8_t kClientExit = 61, kPortExit = 64; // SND_SEQ_EVENT_CLIENT_EXIT, _PORT_EXIT
+    if (event[12] != 0 || (event[0] != kClientExit && event[0] != kPortExit)) return;
+    for (const alsaseqdetail::Port& s : sources_)
+      if (s.client == event[16] && (event[0] == kClientExit || s.port == event[17]))
+        lost_.store(true, std::memory_order_release);
+  }
+
+  StreamParser& parserFor(uint16_t source) {
+    for (auto& p : parsers_)
+      if (p.first == source) return p.second;
+    if (parsers_.size() >= 64) parsers_.clear(); // ports that come and go for ever
+    parsers_.emplace_back(source, StreamParser());
+    return parsers_.back().second;
   }
 
   void* lib_ = nullptr;
   void* handle_ = nullptr;
+  void* decoder_ = nullptr;
+  Api api_;
   MessageQueue* queue_ = nullptr;
   std::string error_;
   std::thread thread_;
-  StreamParser parser_;
+  std::vector<uint8_t> bytes_;
+  std::vector<std::pair<uint16_t, StreamParser>> parsers_; // the reader's own
+  std::vector<alsaseqdetail::Port> sources_; // what open() connected; not touched while the reader runs
+  std::vector<alsaseqdetail::Port> wanted_;  // the keyboards there were then
   std::string deviceName_;
   std::atomic<bool> running_{false};
-  int (*open_)(void**, void**, const char*, int) = nullptr;
-  int (*close_)(void*) = nullptr;
-  long (*read_)(void*, void*, size_t) = nullptr;
-  int (*pollCount_)(void*) = nullptr;
-  int (*pollDescr_)(void*, struct pollfd*, unsigned) = nullptr;
+  std::atomic<bool> lost_{false};
 };
 
 // ── macOS: CoreMIDI ─────────────────────────────────────────────────────────
@@ -975,6 +1232,8 @@ public:
     client_ = 0;
   }
 
+  bool takeDeviceLost() { return false; } // nothing here says so; the list of sources does
+
   const std::string& error() const { return error_; }
 
 private:
@@ -987,11 +1246,9 @@ private:
     // that continues in the next, a clock byte inside either, and a message
     // after a SysEx's F7. The parser keeps its state between packets, and
     // never reads past the bytes a packet actually holds.
-    const MIDIPacket* packet = &list->packet[0];
-    for (UInt32 p = 0; p < list->numPackets; ++p) {
-      for (UInt16 i = 0; i < packet->length; ++i) parser->feed(packet->data[i], *self->queue_);
-      packet = MIDIPacketNext(packet);
-    }
+    ::sonore::detail::forEachMidiPacket(list, [&](MIDITimeStamp, const uint8_t* data, UInt16 length) {
+      for (UInt16 i = 0; i < length; ++i) parser->feed(data[i], *self->queue_);
+    });
   }
 
   MIDIClientRef client_ = 0;
@@ -1029,6 +1286,7 @@ public:
     return false;
   }
   void close() {}
+  bool takeDeviceLost() { return false; }
   const std::string& error() const { return error_; }
 
 private:

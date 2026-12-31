@@ -27,6 +27,7 @@
 
 #include <sonore/audiofile.h>
 #include <sonore/dsp.h>
+#include <sonore/files.h>
 #include <sonore/sampler.h>
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
@@ -200,14 +201,12 @@ struct SonoreDsp {
   void prepare(const sonore::ProcessSpec& spec) {
     hostRate = spec.sampleRate;
     const float sr = (float) spec.sampleRate;
-    // Every voice silenced, as in the synth: the wrapper prepares a DSP with
-    // no reset() of its own in place of one, and a reset promises the host
-    // that no note it started is still sounding. A looped note kept was a
-    // note no note-off would ever end.
-    for (int i = 0; i < voices.kNumVoices; ++i) {
-      voices.voice(i).kill();
-      voices.voice(i).setSampleRate(sr);
-    }
+    // Every voice silenced and the pedals up, as in the synth: the wrapper
+    // prepares a DSP with no reset() of its own in place of one, and a reset
+    // promises the host that no note it started is still sounding. A looped
+    // note kept was a note no note-off would ever end.
+    voices.reset();
+    for (int i = 0; i < voices.kNumVoices; ++i) voices.voice(i).setSampleRate(sr);
     levelSm.setup(sr, 15.0f);
     levelArrived = false; // it lands on the control in the next block
     lastAttack = lastRelease = -1.0f;
@@ -350,6 +349,7 @@ struct SonoreDsp {
     b->path = path;
     b->bind();
     publish(b);
+    missingPath.clear(); // what is loaded now is what a session saves
     return true;
   }
 
@@ -357,20 +357,42 @@ struct SonoreDsp {
    *  [main-thread] by the wrapper's contract, and read the main thread's own
    *  view -- never `playing`, which belongs to the other thread. */
   void saveState(sonore::StateBag& bag) const {
-    bag.setString("samplePath", latest->path);
+    if (latest->path.empty() && !missingPath.empty()) {
+      bag.setFile("samplePath", missingPath);
+      bag.setInt("rootNote", missingRoot);
+      bag.setBool("sampleMissing", true); // for a page, which shows its name
+      return;
+    }
+    bag.setFile("samplePath", latest->path);
     bag.setInt("rootNote", latest->data.rootNote);
   }
   void loadState(const sonore::StateBag& bag) {
     const std::string path = bag.getString("samplePath", "");
     // An unknown recording is assumed to sound middle C.
-    if (!path.empty() && loadSample(path.c_str(), (int) bag.getInt("rootNote", kFileRootNote)))
-      return;
+    const int root = (int) bag.getInt("rootNote", kFileRootNote);
+    missingPath.clear();
+    // A host restores the whole state to undo one turn of a knob. The sample
+    // that is loaded stays loaded: read again it stopped every note that was
+    // sounding, and one deleted since then turned into the demo.
+    if (plays(path, root)) return;
+    // Where it was, or where it is now: the project may be another machine's.
+    const std::string found = sonore::findMovedFile(path, {sonore::homeDirectory()});
+    if (!found.empty() && (plays(found, root) || loadSample(found.c_str(), root))) return;
     // Back to the demo, but only if something else is loaded: a session that
     // saved the demo must come back as the demo, and one that saved a file
     // this machine no longer has is told so by the sound rather than by
-    // silence.
+    // silence -- and saves the file's name again, or a session opened once
+    // where the file is not would have lost it for good.
     if (!latest->path.empty()) publish(buildDemoBank());
+    missingPath = path;
+    missingRoot = root;
   }
+  /** [main thread] Whether that file, at that note, is what was last loaded. */
+  bool plays(const std::string& path, int rootNote) const {
+    return !path.empty() && latest->path == path && latest->data.rootNote == rootNote;
+  }
+  std::string missingPath; // [main thread] asked for by a session, not here
+  int missingRoot = kFileRootNote;
 
   void process(sonore::ProcessContext& ctx, const float* p) {
     takePending(); // a file loaded since the last block lands here, safely
@@ -414,6 +436,11 @@ struct SonoreDsp {
     for (size_t i = 0; i < n; ++i) {
       while (event != end && (size_t) event->samplePosition <= i) {
         const sonore::MidiMessage& m = event->getMessage();
+        // A pad choked by another: silent now, not a key coming up.
+        if (sonore::applyChoke(voices, *event, ctx.chokes)) {
+          ++event;
+          continue;
+        }
         // The pedals first: a damper held while the hands lift is the
         // difference between a playable instrument and one that stops dead.
         if (sonore::applyPedals(voices, m)) {
@@ -422,8 +449,11 @@ struct SonoreDsp {
         }
         // A reused voice forgets the previous note's bend in its own noteOn,
         // now that it holds the Tune control's half of its pitch itself.
+        // With the host's name for the note, where it has one, for the
+        // expression below.
         if (m.isNoteOn())
-          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1);
+          voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), m.getChannel() - 1,
+                        ctx.noteIds ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1);
         else if (m.isNoteOff()) voices.noteOff(m.getNoteNumber(), m.getChannel() - 1);
         ++event;
       }
@@ -433,10 +463,11 @@ struct SonoreDsp {
       // one) and the note-on then reset the tune, so the note started in the
       // wrong place. The synth example has always done it in this order.
       while (expr != exprEnd && (size_t) expr->samplePosition <= i) {
-        if (expr->expression == sonore::kExprTuning) {
-          const int v = voices.voiceForNote(expr->key, expr->channel);
-          if (v >= 0) voices.voice(v).setBend(expr->value);
-        }
+        // By that name: a host goes on bending a note in its release, and by
+        // its key alone that bend went to a newer note on the same key.
+        if (expr->expression == sonore::kExprTuning)
+          voices.forEachVoiceOf(expr->noteId, expr->key, expr->channel,
+                                [&](int v) { voices.voice(v).setBend(expr->value); });
         ++expr;
       }
 

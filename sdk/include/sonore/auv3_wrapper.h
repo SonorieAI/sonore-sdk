@@ -77,11 +77,13 @@
 #include <vector>
 
 #include "apple_block.h"
+#include "apple_channel_layout.h"
 #include "apple_platform.h"
 #include "audio.h"
 #include "gui.h"
 #include "plugin.h"
 #include "presets.h"
+#include "render_gate.h"
 #include "ump.h"
 
 #ifndef SONORE_NUM_PARAMS
@@ -279,9 +281,11 @@ inline void release(id o) {
   if (o) send<void>(o, "release");
 }
 
-/** An autoreleased NSString, through CF (toll-free bridged). */
+/** An autoreleased NSString, through CF (toll-free bridged). Text that is not
+ *  UTF-8 is read as Latin-1, as au_wrapper.h does it. */
 inline id string(const char* utf8) {
   CFStringRef s = CFStringCreateWithCString(nullptr, utf8 ? utf8 : "", kCFStringEncodingUTF8);
+  if (!s) s = CFStringCreateWithCString(nullptr, utf8, kCFStringEncodingISOLatin1);
   return s ? (id) CFAutorelease(s) : nil;
 }
 
@@ -383,6 +387,7 @@ struct Unit {
   double sampleRate = 44100.0;
   uint32_t maxFrames = 512;
   uint32_t chans = 2;
+  uint32_t scInChans = 2; ///< the sidechain bus's own width, 1 or 2
   bool prepared = false;
   std::atomic<bool> bypassed{false};
 
@@ -411,6 +416,35 @@ struct Unit {
   std::vector<float> scScratch[2];
   std::vector<float> auxScratch[clapwrap::kMaxAuxOutputs * clapwrap::kMaxAudioChannels];
   double auxRenderedAt = -1.0;
+  /** The main output of a block that another one was asked for first: in
+   *  outScratch, until the host comes for it. No frames: none is held. */
+  double mainHeldAt = -1.0;
+  uint32_t mainHeldFrames = 0;
+
+  /** [audio-thread] A parameter on its way somewhere, as the host's one ramp
+   *  event set it off. See applyEvent() and followRamps(). */
+  struct Ramp {
+    bool on = false;
+    double left = 0.0; ///< frames to go, from the start of the next piece
+    double wait = 0.0; ///< and how many of those pass before it sets off
+    float at = 0.0f, to = 0.0f;
+    float wrote = 0.0f; ///< what it last set, on a step if it has any: its own hand
+    /** Where it is `frames` from there. */
+    float after(double frames) const {
+      if (frames <= wait) return at;
+      if (frames >= left) return to;
+      return (float) (at + (to - at) * ((frames - wait) / (left - wait)));
+    }
+  };
+  Ramp ramps[SONORE_NUM_PARAMS > 0 ? SONORE_NUM_PARAMS : 1];
+
+  /** [audio-thread] A SysEx on its way in as packets, which may take it over
+   *  several events and blocks. */
+  ump::Sysex7Assembler sysexIn;
+
+  /** A block's turn with the DSP and its buffers, or that of whatever remakes
+   *  them. */
+  ::sonore::detail::RenderTurn turn;
 
   /** The main-thread clock: latency changes, the output guard's report,
    *  parameter edits an editor made. 10 Hz, on the main run loop. */
@@ -423,6 +457,10 @@ struct Unit {
    *  that owns it (unretained: the controller owns the editor, not this). */
   id editorView = nil;
   id viewController = nil;
+  /** What the view controller prefers while it is in a window: the size it
+   *  came with, then the one the user drags the native editor's corner to.
+   *  0 before a host has asked. */
+  uint32_t preferredWidth = 0, preferredHeight = 0;
 
   ~Unit() {
     using ::sonore::detail::releaseHeapBlock;
@@ -457,13 +495,9 @@ inline bool validIndex(uint32_t index) {
  *  (au_wrapper.h), restated because an iOS build has no AUv2 to borrow from. */
 inline AudioUnitParameterUnit unitFor(const ParamInfo& p) {
   if (isNamedChoice(p)) return kAudioUnitParameterUnit_Indexed;
-  if (!p.unit || !p.unit[0]) return kAudioUnitParameterUnit_Generic;
-  if (std::strcmp(p.unit, "dB") == 0) return kAudioUnitParameterUnit_Decibels;
-  if (std::strcmp(p.unit, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
-  if (std::strcmp(p.unit, "%") == 0) return kAudioUnitParameterUnit_Percent;
-  if (std::strcmp(p.unit, "s") == 0) return kAudioUnitParameterUnit_Seconds;
-  if (std::strcmp(p.unit, "ms") == 0) return kAudioUnitParameterUnit_Milliseconds;
-  return kAudioUnitParameterUnit_CustomUnit;
+  if ((!p.unit || !p.unit[0]) && p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f)
+    return kAudioUnitParameterUnit_Boolean;
+  return kAudioUnitParameterUnit_Generic;
 }
 
 /** AudioUnitParameterOptions, read as AUv2 reads ParamInfo (see au_wrapper.h
@@ -475,6 +509,8 @@ inline uint32_t flagsFor(const ParamInfo& p) {
   if (p.skew > 0.0f && p.skew < 1.0f) flags |= kAudioUnitParameterFlag_DisplayLogarithmic;
   // A parameter the host may ramp: everything continuous. A stepped one jumps.
   if (p.stepCount == 0 && !p.readOnly) flags |= kAudioUnitParameterFlag_CanRamp;
+  // What 128 steps cannot reach (see au_wrapper.h).
+  if (!p.readOnly && (p.stepCount == 0 || p.stepCount > 128)) flags |= kAudioUnitParameterFlag_IsHighResolution;
   return flags;
 }
 
@@ -503,7 +539,7 @@ inline Value provideValue(void* block, id parameter) {
   Unit* unit = ::sonore::detail::blockCapture<Unit*, ValueProviderInvoke>(block);
   const uint32_t i = parameterIndex(parameter);
   if (!unit || !validIndex(i)) return 0.0f;
-  return unit->shared.params[i];
+  return clapwrap::shownValue(unit->shared, (int) i);
 }
 
 /** [any thread] The text a host shows: the same text every format shows. */
@@ -511,7 +547,7 @@ inline id stringFromValue(void* block, id parameter, const Value* value) {
   Unit* unit = ::sonore::detail::blockCapture<Unit*, StringFromValueInvoke>(block);
   const uint32_t i = parameterIndex(parameter);
   if (!unit || !validIndex(i)) return nil;
-  const float v = value ? *value : (float) unit->shared.params[i];
+  const float v = value ? *value : clapwrap::shownValue(unit->shared, (int) i);
   char text[96];
   formatParamValue(kDesc.params[i], v, text, sizeof(text));
   return string(text);
@@ -544,8 +580,6 @@ inline void buildParameterTree(Unit* unit) {
       for (int k = 0; k < p.stepCount && k < 256; ++k) names.push_back(string(p.valueNames[k]));
       valueStrings = array(names.data(), (ObjcUInteger) names.size());
     }
-    const AudioUnitParameterUnit u = unitFor(p);
-    id unitName = u == kAudioUnitParameterUnit_CustomUnit ? string(p.unit) : nil;
     // The identifier is what a host saves automation against, so it is the
     // descriptor's stable id, never the label a designer may rename.
     char identifier[64];
@@ -554,7 +588,7 @@ inline void buildParameterTree(Unit* unit) {
                         "createParameterWithIdentifier:name:address:min:max:unit:unitName:flags:"
                         "valueStrings:dependentParameters:",
                         string(identifier), string(p.label), (ParameterAddress) i, (Value) p.minValue,
-                        (Value) p.maxValue, u, unitName, flagsFor(p), valueStrings, (id) nil);
+                        (Value) p.maxValue, unitFor(p), (id) nil, flagsFor(p), valueStrings, (id) nil);
     if (!param) continue;
     send<void>(param, "setValue:", (Value) p.defaultValue);
     unit->published[i].store(p.defaultValue, std::memory_order_relaxed);
@@ -608,7 +642,7 @@ inline void publishParameters(Unit* unit) {
   publishingHere() = true;
   for (int i = 0; i < kDesc.numParams && i < SONORE_NUM_PARAMS; ++i) {
     if (!unit->parameters[i]) continue;
-    const float v = unit->shared.params[i];
+    const float v = clapwrap::shownValue(unit->shared, i);
     if (unit->published[i].load(std::memory_order_relaxed) == v) continue;
     unit->published[i].store(v, std::memory_order_relaxed);
     send<void>(unit->parameters[i], "setValue:originator:", (Value) v, (void*) nullptr);
@@ -693,11 +727,17 @@ inline CFMutableDictionaryRef buildState(Unit* unit) {
     CFRelease(value);
   }
   std::vector<uint8_t> blob;
-  clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
+  // The host's bypass: the shared one follows it only as a block is rendered.
+  const bool bypassed = unit->bypassed.load(std::memory_order_relaxed);
+  const bool saved = clapwrap::saveStateBody(&unit->shared, [&blob](const void* d, size_t n) -> size_t {
     const auto* p = (const uint8_t*) d;
     blob.insert(blob.end(), p, p + n);
     return n;
-  });
+  }, clapwrap::StateScope::Session, nullptr, nullptr, &bypassed);
+  if (!saved) { // the DSP's saveState() threw
+    CFRelease(dict);
+    return nullptr;
+  }
   CFDataRef data = CFDataCreate(nullptr, blob.empty() ? nullptr : blob.data(), (CFIndex) blob.size());
   CFDictionarySetValue(dict, CFSTR("SonoreState"), data);
   CFRelease(data);
@@ -706,8 +746,9 @@ inline CFMutableDictionaryRef buildState(Unit* unit) {
 
 /** Apply a dictionary buildState() wrote -- or AUv2's ClassInfo, which is the
  *  same layout. Another plugin's dictionary is refused before a byte of it is
- *  read, as AUv2 refuses one. */
-inline bool applyState(Unit* unit, id state) {
+ *  read, as AUv2 refuses one. `bypassed` is given the bypass it was saved
+ *  with, if it says; what the plugin does with it is the caller's. */
+inline bool applyState(Unit* unit, id state, bool* bypassed) {
   if (!state || CFGetTypeID((CFTypeRef) state) != CFDictionaryGetTypeID()) return false;
   auto dict = (CFDictionaryRef) state;
   auto matches = [dict](const char* key, OSType mine) {
@@ -734,7 +775,7 @@ inline bool applyState(Unit* unit, id state) {
     if (n) std::memcpy(dst, bytes + offset, n);
     offset += n;
     return n;
-  });
+  }, clapwrap::StateScope::Session, nullptr, bypassed);
   if (!loaded) return false;
   auto name = (CFStringRef) CFDictionaryGetValue(dict, CFSTR(kAUPresetNameKey));
   if (name && CFGetTypeID(name) == CFStringGetTypeID()) {
@@ -757,14 +798,14 @@ inline void housekeepingTick(CFRunLoopTimerRef, void* info) {
   id self = unit ? objc_loadWeak(&unit->weakSelf) : nil;
   if (!self) return;
   if (clapwrap::HasLatency<SonoreDsp>::value) {
-    const uint32_t latency = clapwrap::dspLatency(unit->shared.dsp);
+    const uint32_t latency = clapwrap::askLatency(unit->shared.dsp);
     if (latency != unit->reportedLatency) {
       unit->reportedLatency = latency;
       unit->shared.reportedLatency = latency;
       announce(self, "latency");
     }
   }
-  const uint32_t tail = clapwrap::dspTail(unit->shared.dsp);
+  const uint32_t tail = clapwrap::askTail(unit->shared.dsp);
   if (tail != unit->reportedTail) {
     unit->reportedTail = tail;
     announce(self, "tailTime");
@@ -828,12 +869,9 @@ inline TransportInfo readTransport(const Unit* unit) {
       }
       info.positionBeats = beat;
       info.hasBeats = true;
-      if (numerator > 0.0 && denominator > 0) {
-        info.timeSigNumerator = (int) (numerator + 0.5);
-        info.timeSigDenominator = (int) denominator;
-      }
+      transportdetail::setSignature(info, (double) numerator, (double) denominator);
       info.barStartBeats = downbeat;
-      info.barNumber = (int32_t) std::floor(downbeat / info.beatsPerBar() + 0.5);
+      info.barNumber = transportdetail::barAt(downbeat, info.beatsPerBar());
     }
   }
   if (unit->transportState) {
@@ -854,25 +892,29 @@ inline TransportInfo readTransport(const Unit* unit) {
       }
     }
   }
+  transportdetail::keepFinite(info); // a number that is not finite is not sent
   return info;
 }
 
-/** `info` moved on by `frames`, for a piece that starts later in the block. */
+/** `info` moved on by `frames`, for a piece that starts later in the block: the
+ *  position, and the bar it is in by then. */
 inline void advanceTransport(TransportInfo& info, uint32_t frames, double sampleRate) {
   if (!info.isPlaying || frames == 0 || sampleRate <= 0.0) return;
-  const double seconds = (double) frames / sampleRate;
-  if (info.hasSeconds) info.positionSeconds += seconds;
-  if (info.hasBeats && info.hasTempo) info.positionBeats += seconds * info.tempo / 60.0;
+  transportdetail::advance(info, (double) frames / sampleRate);
+}
+
+/** How far into this block an event is. Before it, for a ramp that is under
+ *  way: negative. */
+inline EventSampleTime eventDistance(const EventHeader* e, const AudioTimeStamp* timestamp) {
+  const EventSampleTime t = e->eventSampleTime;
+  if (t >= kEventSampleTimeImmediate && t < kEventSampleTimeImmediate + 4096)
+    return t - kEventSampleTimeImmediate;
+  return t - (EventSampleTime) (timestamp ? timestamp->mSampleTime : 0.0);
 }
 
 /** Where in this block an event falls, 0..frames-1. */
 inline uint32_t eventOffset(const EventHeader* e, const AudioTimeStamp* timestamp, uint32_t frames) {
-  EventSampleTime t = e->eventSampleTime;
-  EventSampleTime offset;
-  if (t >= kEventSampleTimeImmediate && t < kEventSampleTimeImmediate + 4096)
-    offset = t - kEventSampleTimeImmediate;
-  else
-    offset = t - (EventSampleTime) (timestamp ? timestamp->mSampleTime : 0.0);
+  EventSampleTime offset = eventDistance(e, timestamp);
   if (offset < 0) offset = 0;
   if (frames > 0 && offset >= (EventSampleTime) frames) offset = (EventSampleTime) frames - 1;
   return (uint32_t) offset;
@@ -882,11 +924,30 @@ inline bool isParameterEvent(const EventHeader* e) {
   return e->eventType == kEventParameter || e->eventType == kEventParameterRamp;
 }
 
+/** Is a parameter on its way somewhere at `start`, or set off within the
+ *  `granularity` frames after it? `e` is the first event not yet applied: a
+ *  ramp comes once, and the blocks after it bring nothing. */
+inline bool rampAhead(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                      uint32_t frames, uint32_t start, uint32_t granularity) {
+  for (const Unit::Ramp& ramp : unit->ramps)
+    if (ramp.on) return true;
+  for (; e && eventOffset(e, ts, frames) < start + granularity; e = e->next)
+    if (e->eventType == kEventParameterRamp &&
+        reinterpret_cast<const ParameterEvent*>(e)->rampDurationSampleFrames > 0)
+      return true;
+  return false;
+}
+
 /** Where the piece starting at `start` ends: the next parameter change at
- *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. */
-inline uint32_t pieceEnd(const EventHeader* e, const AudioTimeStamp* ts, uint32_t frames,
-                         uint32_t start, uint32_t granularity) {
+ *  least `granularity` frames in, as clapwrap::pieceEnd cuts a CLAP block. A
+ *  ramp moves its parameter at every frame, so under one that is
+ *  `granularity` frames in: followRamps() takes a whole piece to where the
+ *  ramp is at its end, and an uncut block was one step of a fade. */
+inline uint32_t pieceEnd(const Unit* unit, const EventHeader* e, const AudioTimeStamp* ts,
+                         uint32_t frames, uint32_t start, uint32_t granularity) {
   if (granularity == 0) return frames;
+  if (rampAhead(unit, e, ts, frames, start, granularity))
+    return (frames - start) / 2 >= granularity ? start + granularity : frames;
   for (; e; e = e->next) {
     if (!isParameterEvent(e)) continue;
     const uint32_t t = eventOffset(e, ts, frames);
@@ -898,19 +959,72 @@ inline uint32_t pieceEnd(const EventHeader* e, const AudioTimeStamp* ts, uint32_
   return frames;
 }
 
+/** [audio-thread] One Universal MIDI Packet into the block, as the MIDI 1.0
+ *  messages it stands for: what the same message sent as bytes becomes. */
+inline void applyUmp(Unit* unit, const uint32_t* words, size_t size, int offset) {
+  MidiBuffer& midi = unit->shared.midi;
+  MidiMessage message;
+  if (unit->sysexIn.push(words, size)) {
+    midi.addSysex(unit->sysexIn.data(), unit->sysexIn.size(), offset);
+    return;
+  }
+  if (ump::messageType(words[0]) == ump::kMtMidi2ChannelVoice) {
+    // Two that are more than one MIDI 1.0 message, by the specification's own
+    // translation. ump.h narrows the rest to 7 bits, and says what that loses.
+    const int status = (int) ((words[0] >> 20) & 0x0F), channel = (int) ((words[0] >> 16) & 0x0F);
+    if (status == 0x2 || status == 0x3) { // a registered controller (RPN), or an assignable one
+      const int number = (int) (((words[0] >> 8) & 0x7F) << 7 | (words[0] & 0x7F));
+      sendRpn(midi, channel + 1, number, (int) (words[1] >> 18), status == 0x3, true, offset);
+      return;
+    }
+    if (status == 0xC && (words[0] & 1u) != 0) { // a program change that brings its bank
+      midi.addEvent(MidiMessage::controlChange(channel, 0, (int) ((words[1] >> 8) & 0x7F)), offset);
+      midi.addEvent(MidiMessage::controlChange(channel, 32, (int) (words[1] & 0x7F)), offset);
+    }
+  }
+  if (ump::toMidi1(words[0], &message) || ump::toSystem(words[0], &message) ||
+      ump::toMidi1Narrowing(words, size, &message))
+    midi.addEvent(message, offset);
+}
+
 /** [audio-thread] One render event into the block: a parameter written, a
- *  MIDI message queued at its offset within the piece. */
-inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece) {
+ *  MIDI message queued at its offset within the piece. `fromPiece` is where it
+ *  is counted from the piece's start, before it for one already under way. */
+inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece,
+                       double fromPiece = 0.0) {
   switch (e->eventType) {
     case kEventParameter:
     case kEventParameterRamp: {
-      // A ramp lands on its destination at its start: the DSP's own
-      // smoothing does the rest, as it does for every other format's steps.
+      // A ramp comes once, however many blocks it lasts, and followRamps()
+      // takes the parameter along it. It landed on its destination at its
+      // start: a fade over two bars was a jump at the first.
       const auto* p = reinterpret_cast<const ParameterEvent*>(e);
       if (p->parameterAddress < (ParameterAddress) kDesc.numParams &&
           p->parameterAddress < (ParameterAddress) SONORE_NUM_PARAMS) {
         const int i = (int) p->parameterAddress;
-        unit->shared.params[i] = clampToRange(kDesc.params[i], p->value);
+        const float to = clampToRange(kDesc.params[i], p->value);
+        const float now = unit->shared.params[i];
+        Unit::Ramp& ramp = unit->ramps[i];
+        // One that takes over from another begins where that one is by then,
+        // and not where the piece found it: a fade in shorter than the piece,
+        // with a fade out right behind it, was silence.
+        float from = now;
+        if (ramp.on && now == ramp.wrote && fromPiece > 0.0) from = ramp.after(fromPiece);
+        // One that sets off within the piece stays where it is until then. The
+        // frames before it were taken for part of its length: a 10 ms fade in
+        // from the end of a block was half over in that block.
+        ramp.wait = fromPiece > 0.0 ? fromPiece : 0.0;
+        ramp.left = e->eventType == kEventParameterRamp
+                        ? (double) p->rampDurationSampleFrames + fromPiece
+                        : 0.0;
+        ramp.on = ramp.left > ramp.wait;
+        ramp.to = to;
+        if (ramp.on) {
+          ramp.at = from;
+          ramp.wrote = now;
+        } else {
+          unit->shared.params[i] = to;
+        }
       }
       return;
     }
@@ -930,8 +1044,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece)
       return;
     }
     case kEventMIDIEventList: {
-      // Universal MIDI Packets: a MIDI 1.0 channel-voice word as it is, a
-      // MIDI 2.0 one narrowed to 7 bits (ump.h says what that gives up).
+      // Universal MIDI Packets, back to back.
       const auto* list = &reinterpret_cast<const MidiEventListEvent*>(e)->eventList;
       const UmpPacket* packet = &list->packet[0];
       for (uint32_t n = 0; n < list->numPackets; ++n) {
@@ -939,10 +1052,7 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece)
         for (uint32_t w = 0; w < count;) {
           const int size = ump::packetWords(packet->words[w]);
           if (size <= 0 || w + (uint32_t) size > count) break;
-          MidiMessage message;
-          if (ump::toMidi1(packet->words[w], &message) ||
-              ump::toMidi1Narrowing(&packet->words[w], (size_t) size, &message))
-            unit->shared.midi.addEvent(message, (int) offsetInPiece);
+          applyUmp(unit, &packet->words[w], (size_t) size, (int) offsetInPiece);
           w += (uint32_t) size;
         }
         packet = reinterpret_cast<const UmpPacket*>(
@@ -955,14 +1065,40 @@ inline void applyEvent(Unit* unit, const EventHeader* e, uint32_t offsetInPiece)
   }
 }
 
+/** [audio-thread] Every ramp under way, to where it is at the end of a piece
+ *  this long. One whose parameter somebody else has moved since -- the user, in
+ *  the editor or the host -- is over: it is theirs. */
+inline void followRamps(Unit* unit, uint32_t len) {
+  for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
+    Unit::Ramp& ramp = unit->ramps[i];
+    if (!ramp.on) continue;
+    if ((float) unit->shared.params[i] != ramp.wrote) {
+      ramp.on = false;
+      continue;
+    }
+    if (ramp.left <= (double) len) {
+      ramp.on = false;
+      unit->shared.params[i] = ramp.to;
+      continue;
+    }
+    ramp.at = ramp.after((double) len);
+    ramp.wait = ramp.wait > (double) len ? ramp.wait - (double) len : 0.0;
+    ramp.left -= (double) len;
+    ramp.wrote = clampToRange(kDesc.params[i], ramp.at);
+    unit->shared.params[i] = ramp.wrote;
+  }
+}
+
 /** [audio-thread] What the editors queued, applied before the block. */
 inline void drainUiEvents(Unit* unit) {
   UiEventQueue::Event e;
   while (unit->shared.uiEvents.pop(&e)) {
     switch (e.kind) {
       case UiEventQueue::Event::Kind::ParamSet:
-        if (e.index >= 0 && e.index < SONORE_NUM_PARAMS)
-          unit->shared.params[e.index] = clampToRange(kDesc.params[e.index], e.value);
+        // Written on the main thread already, before it was queued. Written
+        // again here it went over whatever the host had set since: a knob
+        // turned while stopped, undone in the host, came back at the next
+        // block.
         break;
       case UiEventQueue::Event::Kind::NoteOn: {
         const int velocity = (int) e.value;
@@ -971,6 +1107,9 @@ inline void drainUiEvents(Unit* unit) {
       }
       case UiEventQueue::Event::Kind::NoteOff:
         unit->shared.midi.addEvent(MidiMessage::noteOff(0, e.index), 0);
+        break;
+      case UiEventQueue::Event::Kind::Midi:
+        unit->shared.midi.addEvent(e.message(), 0);
         break;
       default:
         break; // gestures went to the host from the main thread
@@ -983,7 +1122,7 @@ inline void drainUiEvents(Unit* unit) {
 inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* const* sc,
                         float* const (*aux)[clapwrap::kMaxAudioChannels], uint32_t nAux,
                         const AudioTimeStamp* timestamp, uint32_t start, uint32_t len,
-                        const TransportInfo& transportAtBlock) {
+                        const TransportInfo& transportAtBlock, bool keyed) {
   float* pc[clapwrap::kMaxAudioChannels];
   for (uint32_t c = 0; c < nch; ++c) pc[c] = chans[c] + start;
   float* ps[2] = {sc[0] ? sc[0] + start : nullptr, sc[1] ? sc[1] + start : nullptr};
@@ -992,7 +1131,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
   clapwrap::bypassCapture(unit->shared.bypass, pc, nch, len);
   unit->shared.spectrumIn.push(pc, nch, len);
   AudioBlock<float> block(pc, nch, (size_t) len);
-  AudioBlock<float> scBlock(ps, 2, ps[0] ? (size_t) len : 0);
+  AudioBlock<float> scBlock(ps, ps[0] ? 2 : 0, ps[0] ? (size_t) len : 0);
 
   AudioBlock<float> auxBlocks[clapwrap::kMaxAuxOutputs] = {};
   float* auxPtrs[clapwrap::kMaxAuxOutputs][clapwrap::kMaxAudioChannels] = {};
@@ -1004,7 +1143,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
 
   unit->shared.midiOut.clear();
   uint8_t roles[clapwrap::kMaxAudioChannels];
-  const uint32_t numRoles = rolesFromMask(defaultChannelMask(unit->chans), roles, clapwrap::kMaxAudioChannels);
+  const uint32_t numRoles = unit->shared.mainRoles(roles, clapwrap::kMaxAudioChannels);
   unit->shared.expression.clear();
   unit->shared.midi.clampPositions((int) len);
   clapwrap::snapshotParams(&unit->shared);
@@ -1018,7 +1157,7 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
                      numRoles ? roles : nullptr,
                      &unit->shared.expression,
                      nullptr,
-                     true,
+                     keyed,
                      unit->shared.offline};
   trackNotes(unit->shared.notes, ctx.midi);
   if (clapwrap::WantsTransport<SonoreDsp>::value) {
@@ -1026,20 +1165,26 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
     advanceTransport(transport, start, unit->sampleRate);
     clapwrap::sendTransport(unit->shared.dsp, transport);
   }
-  clapwrap::runDspCtx(unit->shared.dsp, ctx, clapwrap::dspParams(&unit->shared));
+  clapwrap::runDspCtx(unit->shared.dsp, ctx, clapwrap::dspParams(&unit->shared),
+                      clapwrap::demoClockOf(unit->shared));
+  clapwrap::publishReadouts(&unit->shared); // read when the host draws it, and pushed by publishParameters()
 
   // Emitted MIDI, through the host's block, at its frame on the host's clock.
   if (kDesc.producesMidi && unit->midiOutput && !unit->shared.midiOut.isEmpty()) {
     const double base = timestamp ? timestamp->mSampleTime : 0.0;
-    for (const auto& e : unit->shared.midiOut) {
+    const auto give = [&](int position, const uint8_t* bytes, int length) {
+      const EventSampleTime when =
+          (EventSampleTime) base + (EventSampleTime) start + (EventSampleTime) (position < 0 ? 0 : position);
+      callBlock<OSStatus>(unit->midiOutput, when, (uint8_t) 0, (ObjcInteger) length, bytes);
+    };
+    forEachInOrder(unit->shared.midiOut, [&](const MidiBuffer::Entry& e) {
       const uint8_t bytes[3] = {(uint8_t) e.message.getRawStatus(), (uint8_t) e.message.getRawData1(),
                                 (uint8_t) e.message.getRawData2()};
       const int length = shortMessageLength(bytes[0]);
-      if (length <= 0) continue;
-      const EventSampleTime when =
-          (EventSampleTime) base + (EventSampleTime) start + (EventSampleTime) (e.samplePosition < 0 ? 0 : e.samplePosition);
-      callBlock<OSStatus>(unit->midiOutput, when, (uint8_t) 0, (ObjcInteger) length, (const uint8_t*) bytes);
-    }
+      if (length > 0) give(e.samplePosition, bytes, length);
+    }, [&](const MidiBuffer::SysexEntry& e) {
+      give(e.samplePosition, unit->shared.midiOut.sysexData(e), (int) e.length); // alone in its call, as Apple asks
+    });
   }
   if (clapwrap::dspConsumeStateDirty(unit->shared.dsp))
     unit->stateDirtyPending.store(true, std::memory_order_release);
@@ -1047,39 +1192,31 @@ inline void renderPiece(Unit* unit, float* const* chans, uint32_t nch, float* co
   unit->shared.midi.clear();
 }
 
-/** The render block's invoke function: AUInternalRenderBlock. */
-inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
-                      FrameCount frames, ObjcInteger outputBus, AudioBufferList* io,
-                      const EventHeader* events, void* pullInput) {
-  Unit* unit = ::sonore::detail::blockCapture<Unit*, RenderInvoke>(block);
+/** Is there room for that many samples in what the host brought? One without a
+ *  buffer is lent ours. */
+inline bool roomFor(const AudioBufferList* io, uint32_t frames) {
+  for (UInt32 c = 0; c < io->mNumberBuffers; ++c)
+    if (io->mBuffers[c].mData && io->mBuffers[c].mDataByteSize / sizeof(float) < frames) return false;
+  return true;
+}
+
+/** One output, copied out of storage of ours, or lent: a null buffer means "use
+ *  your own". */
+inline void handOver(AudioBufferList* io, const float* const* from, uint32_t channels,
+                     uint32_t frames) {
+  for (UInt32 c = 0; c < io->mNumberBuffers && c < channels; ++c) {
+    if (!io->mBuffers[c].mData) io->mBuffers[c].mData = (void*) from[c];
+    else std::memcpy(io->mBuffers[c].mData, from[c], sizeof(float) * frames);
+    io->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
+  }
+}
+
+/** [audio-thread] A block: every output of it, the main one into `io` and the
+ *  others into storage of ours. */
+inline int32_t renderMain(Unit* unit, const AudioTimeStamp* timestamp, uint32_t frames,
+                          AudioBufferList* io, const EventHeader* events, void* pullInput) {
   const auto blockStart = std::chrono::steady_clock::now();
   const uint32_t nAux = clapwrap::numAuxOutputs();
-  if (!unit || !unit->prepared) return kAudioUnitErr_Uninitialized;
-  if (outputBus < 0 || (uint32_t) outputBus > nAux || !io || io->mNumberBuffers < 1)
-    return kAudioUnitErr_InvalidParameter;
-  if (frames > unit->maxFrames) return kAudioUnitErr_TooManyFramesToProcess;
-
-  // An aux bus: what bus 0 computed for this timestamp, as AUv2 hands it out.
-  if (outputBus > 0) {
-    const uint32_t b = (uint32_t) outputBus - 1;
-    const uint32_t width = clapwrap::auxBusChannels(b);
-    const bool fresh = timestamp && unit->auxRenderedAt == timestamp->mSampleTime;
-    uint32_t flat = 0;
-    for (uint32_t i = 0; i < b; ++i) flat += clapwrap::auxBusChannels(i);
-    for (UInt32 c = 0; c < io->mNumberBuffers && c < width; ++c) {
-      if (!io->mBuffers[c].mData) {
-        io->mBuffers[c].mData = unit->auxScratch[flat + c].data();
-        io->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
-        continue; // the scratch already holds what bus 0 rendered
-      }
-      float* dst = (float*) io->mBuffers[c].mData;
-      const auto& src = unit->auxScratch[flat + c];
-      if (fresh && src.size() >= frames) std::memcpy(dst, src.data(), sizeof(float) * frames);
-      else std::memset(dst, 0, sizeof(float) * frames);
-    }
-    return noErr;
-  }
-
   uint32_t nch = unit->chans;
   if (io->mNumberBuffers < nch) nch = io->mNumberBuffers;
   if (nch > clapwrap::kMaxAudioChannels) nch = clapwrap::kMaxAudioChannels;
@@ -1119,6 +1256,7 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
 
   // The sidechain: input bus 1, pulled into our scratch, silent if unwired.
   float* sc[2] = {nullptr, nullptr};
+  bool keyed = false; // somebody answered for it
   if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
     if (!kDesc.isInstrument && unit->scScratch[0].size() >= frames && unit->scScratch[1].size() >= frames) {
       sc[0] = unit->scScratch[0].data();
@@ -1130,17 +1268,22 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
           AudioBufferList list;
           AudioBuffer extra;
         } key{};
-        key.list.mNumberBuffers = 2;
-        for (UInt32 c = 0; c < 2; ++c) {
+        // At the bus's width: a mono key asked for in stereo is an error to its
+        // source, and the DSP heard a sidechain that never moved.
+        const UInt32 width = unit->scInChans;
+        key.list.mNumberBuffers = width;
+        for (UInt32 c = 0; c < width; ++c) {
           key.list.mBuffers[c].mNumberChannels = 1;
           key.list.mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
           key.list.mBuffers[c].mData = sc[c];
         }
         AudioUnitRenderActionFlags pullFlags = 0;
         if (callBlock<int32_t>(pullInput, &pullFlags, timestamp, frames, (ObjcInteger) 1, &key.list) == noErr) {
-          for (UInt32 c = 0; c < 2; ++c)
+          keyed = true;
+          for (UInt32 c = 0; c < width; ++c)
             if (key.list.mBuffers[c].mData && key.list.mBuffers[c].mData != sc[c])
               std::memcpy(sc[c], key.list.mBuffers[c].mData, sizeof(float) * frames);
+          if (width == 1) std::memcpy(sc[1], sc[0], sizeof(float) * frames);
         } else {
           std::memset(sc[0], 0, sizeof(float) * frames);
           std::memset(sc[1], 0, sizeof(float) * frames);
@@ -1174,15 +1317,17 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
       kDesc.automationGranularity > 0 ? (uint32_t) kDesc.automationGranularity : 0u;
   const EventHeader* e = events;
   for (uint32_t start = 0; start < frames;) {
-    const uint32_t end = pieceEnd(e, timestamp, frames, start, granularity);
+    const uint32_t end = pieceEnd(unit, e, timestamp, frames, start, granularity);
     const bool last = end >= frames;
     while (e) {
       const uint32_t t = eventOffset(e, timestamp, frames);
       if (!last && t >= end) break;
-      applyEvent(unit, e, t > start ? t - start : 0);
+      applyEvent(unit, e, t > start ? t - start : 0,
+                 (double) eventDistance(e, timestamp) - (double) start);
       e = e->next;
     }
-    renderPiece(unit, chans, nch, sc, aux, nAux, timestamp, start, end - start, transport);
+    followRamps(unit, end - start);
+    renderPiece(unit, chans, nch, sc, aux, nAux, timestamp, start, end - start, transport, keyed);
     start = end;
   }
 
@@ -1193,16 +1338,116 @@ inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const Audi
   unit->shared.scope.push(chans, 1, (uint32_t) frames);
   unit->shared.load.record(
       std::chrono::duration<double>(std::chrono::steady_clock::now() - blockStart).count(), (uint32_t) frames);
-  if (flags) *flags &= ~kAudioUnitRenderAction_OutputIsSilence;
   return noErr;
+}
+
+/** [audio-thread] One output of a block, with nobody remaking what it works
+ *  on. The block is rendered once for all of them, when the first is asked
+ *  for, and nothing says that is the main one: a host that came for another
+ *  first got silence there, and the block's notes and automation, which come
+ *  with the first call, were lost. */
+inline int32_t renderBus(Unit* unit, const AudioTimeStamp* timestamp, uint32_t frames,
+                         ObjcInteger outputBus, AudioBufferList* io, const EventHeader* events,
+                         void* pullInput) {
+  if (!unit->prepared) return kAudioUnitErr_Uninitialized;
+  if (outputBus < 0 || (uint32_t) outputBus > clapwrap::numAuxOutputs() || !io || io->mNumberBuffers < 1)
+    return kAudioUnitErr_InvalidParameter;
+  if (frames > unit->maxFrames) return kAudioUnitErr_TooManyFramesToProcess;
+  if (!roomFor(io, frames)) return kAudio_ParamError;
+  if (frames == 0) {
+    // No block at all: what comes with it is for the next one.
+    for (const EventHeader* e = events; e; e = e->next) applyEvent(unit, e, 0);
+    return noErr;
+  }
+
+  if (outputBus == 0) {
+    if (timestamp && unit->mainHeldFrames == frames && unit->mainHeldAt == timestamp->mSampleTime) {
+      const float* from[clapwrap::kMaxAudioChannels] = {};
+      for (uint32_t c = 0; c < unit->chans; ++c)
+        from[c] = unit->outScratch.data() + (size_t) c * unit->maxFrames;
+      handOver(io, from, unit->chans, frames);
+      unit->mainHeldFrames = 0; // collected
+      return noErr;
+    }
+    unit->mainHeldFrames = 0;
+    return renderMain(unit, timestamp, frames, io, events, pullInput);
+  }
+
+  if (timestamp && unit->auxRenderedAt != timestamp->mSampleTime) {
+    struct {
+      AudioBufferList list;
+      AudioBuffer more[clapwrap::kMaxAudioChannels];
+    } own{};
+    own.list.mNumberBuffers = unit->chans;
+    const int32_t r = renderMain(unit, timestamp, frames, &own.list, events, pullInput);
+    if (r != noErr) return r;
+    unit->mainHeldAt = timestamp->mSampleTime;
+    unit->mainHeldFrames = frames;
+  }
+  const uint32_t bus = (uint32_t) outputBus - 1;
+  uint32_t first = 0;
+  for (uint32_t i = 0; i < bus; ++i) first += clapwrap::auxBusChannels(i);
+  const float* from[clapwrap::kMaxAudioChannels] = {};
+  const uint32_t width = clapwrap::auxBusChannels(bus);
+  for (uint32_t c = 0; c < width; ++c) {
+    auto& storage = unit->auxScratch[first + c];
+    if (!timestamp) std::memset(storage.data(), 0, sizeof(float) * frames); // which block, then?
+    from[c] = storage.data();
+  }
+  handOver(io, from, width, frames);
+  return noErr;
+}
+
+/** The render block's invoke function: AUInternalRenderBlock. */
+inline int32_t render(void* block, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
+                      FrameCount frames, ObjcInteger outputBus, AudioBufferList* io,
+                      const EventHeader* events, void* pullInput) {
+  Unit* unit = ::sonore::detail::blockCapture<Unit*, RenderInvoke>(block);
+  if (!unit) return kAudioUnitErr_Uninitialized;
+  if (!unit->turn.begin()) {
+    // It is being reset, and there is nothing to work with. That is a block of
+    // silence, for a host that brought somewhere to put it.
+    if (!io) return kAudioUnitErr_InvalidParameter;
+    if (!roomFor(io, frames)) return kAudio_ParamError;
+    for (UInt32 c = 0; c < io->mNumberBuffers; ++c) {
+      if (!io->mBuffers[c].mData) return kAudioUnitErr_CannotDoInCurrentContext;
+      std::memset(io->mBuffers[c].mData, 0, sizeof(float) * frames);
+      io->mBuffers[c].mDataByteSize = frames * (UInt32) sizeof(float);
+    }
+    if (flags) *flags |= kAudioUnitRenderAction_OutputIsSilence;
+    return noErr;
+  }
+  const int32_t result = renderBus(unit, timestamp, frames, outputBus, io, events, pullInput);
+  unit->turn.end();
+  if (result == noErr && flags) *flags &= ~kAudioUnitRenderAction_OutputIsSilence;
+  return result;
+}
+
+/** What the last block left: an output not yet collected, a ramp under way, a
+ *  SysEx without its end. A song that starts over has the same times again, and
+ *  is not that block. */
+inline void forgetBlock(Unit* unit) {
+  unit->auxRenderedAt = -1.0;
+  unit->mainHeldFrames = 0;
+  for (Unit::Ramp& ramp : unit->ramps) ramp.on = false;
+  unit->sysexIn.reset();
 }
 
 // ── Buses ────────────────────────────────────────────────────────────────────
 
 /** A bus at `channels` deinterleaved floats: AVAudioFormat's standard format. */
 inline id makeBus(double sampleRate, uint32_t channels, uint32_t maxChannels) {
-  id format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
-                       "initStandardFormatWithSampleRate:channels:", sampleRate, channels);
+  id format = nil;
+  if (channels > 2) {
+    // Which only makes one or two channels by their number alone.
+    id layout = send<id>(classNamed("AVAudioChannelLayout"), "layoutWithLayoutTag:", apple::usualLayoutTag(channels));
+    if (!layout) return nil;
+    format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
+                      "initStandardFormatWithSampleRate:channelLayout:", sampleRate, layout);
+  } else {
+    format = send<id>(send<id>(classNamed("AVAudioFormat"), "alloc"),
+                      "initStandardFormatWithSampleRate:channels:", sampleRate, channels);
+  }
   if (!format) return nil;
   id error = nil;
   id bus = send<id>(send<id>(classNamed("AUAudioUnitBus"), "alloc"), "initWithFormat:error:", format, &error);
@@ -1224,6 +1469,38 @@ inline id busAt(id busArray, ObjcUInteger index) {
   return send<id>(busArray, "objectAtIndexedSubscript:", index);
 }
 
+/** Which speaker each channel of a bus is: as its format says, or as a Mac
+ *  takes them to be. Empty when nobody knows. */
+inline std::vector<uint8_t> busRoles(id bus, uint32_t channels) {
+  id format = bus ? send<id>(bus, "format") : nil;
+  id held = format ? send<id>(format, "channelLayout") : nil;
+  const auto* layout = held ? send<const AudioChannelLayout*>(held, "layout") : nullptr;
+  if (layout) {
+    // Whole, since the object owns it: as long as its own count says.
+    const size_t size = apple::kLayoutHead + layout->mNumberChannelDescriptions * sizeof(AudioChannelDescription);
+    const std::vector<uint8_t> roles = apple::rolesOfLayout(layout, size);
+    if (roles.size() == channels) return roles;
+  }
+  return apple::usualRoles(channels);
+}
+
+/** Whether a format is what a block is rendered in: floats, a buffer for each
+ *  channel. AUAudioUnit hands over the bus's own format and converts nothing:
+ *  interleaved, the DSP was given the first half of the block as one channel
+ *  of left and right in turn, and any other sample was read as a float. */
+inline bool formatIsPlanarFloat(id format) {
+  constexpr ObjcUInteger kFloat32 = 1; // AVAudioPCMFormatFloat32
+  return format && send<ObjcUInteger>(format, "commonFormat") == kFloat32 &&
+         (send<uint32_t>(format, "channelCount") <= 1 || !send<BOOL>(format, "isInterleaved"));
+}
+
+inline bool busesArePlanarFloat(id busArray) {
+  const ObjcUInteger count = busArray ? send<ObjcUInteger>(busArray, "count") : 0;
+  for (ObjcUInteger i = 0; i < count; ++i)
+    if (!formatIsPlanarFloat(send<id>(busAt(busArray, i), "format"))) return false;
+  return true;
+}
+
 inline uint32_t busChannels(id bus) {
   id format = bus ? send<id>(bus, "format") : nil;
   return format ? send<uint32_t>(format, "channelCount") : 0;
@@ -1243,7 +1520,8 @@ inline Class audioUnitClass();
 inline id auInit(id self, SEL, AudioComponentDescription desc, uint32_t options, id* outError) {
   // The Unit first, so a getter the superclass calls while it initialises
   // finds one -- with no buses yet, which every getter here allows for.
-  auto* unit = new (std::nothrow) Unit();
+  // Null too when the DSP's constructor threw.
+  auto* unit = clapwrap::unlessThrown((Unit*) nullptr, [] { return new Unit(); });
   if (!unit) {
     setError(outError, kAudioUnitErr_FailedInitialization);
     release(self);
@@ -1375,17 +1653,28 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   id out = busAt(unit->outputBusArray, 0);
   const uint32_t channels = busChannels(out);
   const double rate = busRate(out);
-  bool ok = rate > 0.0 && channels >= clapwrap::minMainChannels() && channels <= clapwrap::maxMainChannels();
+  const FrameCount frames = send<FrameCount>(self, "maximumFramesToRender");
+  // A rate or a slice nothing can be prepared for (clapwrap::canPrepareFor)
+  // is refused here, as a format is, and not thrown out of prepare().
+  bool ok = clapwrap::canPrepareFor(rate, (uint32_t) frames) &&
+            channels >= clapwrap::minMainChannels() && channels <= clapwrap::maxMainChannels();
   // In = out for an effect: the only configuration channelCapabilities offers.
   if (ok && !kDesc.isInstrument) ok = busChannels(busAt(unit->inputBusArray, 0)) == channels;
+  ok = ok && busesArePlanarFloat(unit->inputBusArray) && busesArePlanarFloat(unit->outputBusArray);
   if (!ok) {
     sendSuper<void>(self, audioUnitBaseClass(), "deallocateRenderResources");
     setError(outError, kAudioUnitErr_FormatNotSupported);
     return NO;
   }
+  const ::sonore::detail::NoBlock quiet(unit->turn);
+  if (!quiet) {
+    setError(outError, kAudioUnitErr_CannotDoInCurrentContext);
+    return NO;
+  }
   unit->chans = channels;
+  unit->scInChans = busChannels(busAt(unit->inputBusArray, 1)) == 1 ? 1 : 2;
   unit->sampleRate = rate;
-  unit->maxFrames = send<FrameCount>(self, "maximumFramesToRender");
+  unit->maxFrames = frames;
   if (unit->maxFrames < 1) unit->maxFrames = 512;
 
   // The host's blocks, copied now: render may not ask the object for them.
@@ -1399,26 +1688,38 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
   unit->shared.sampleRate = rate;
   unit->shared.maxFrames = unit->maxFrames;
   unit->shared.mainChannels = channels;
-  unit->shared.setMainLayout(channels, nullptr);
-  clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
-  unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
-  unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
-  unit->shared.bypass.prepare(
-      rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), rate)
-          : 0);
-  unit->outScratch.assign((size_t) channels * unit->maxFrames, 0.0f);
-  if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value)
-    if (!kDesc.isInstrument)
-      for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
-  {
-    uint32_t flat = 0;
-    for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
-      for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
-        unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
+  const std::vector<uint8_t> roles = busRoles(out, channels);
+  unit->shared.setMainLayout(channels, roles.size() == channels ? roles.data() : nullptr);
+  unit->shared.offline = send<BOOL>(self, "isRenderingOffline") != NO;
+  const bool ready = clapwrap::makeReady(&unit->shared, [&] {
+    clapwrap::prepareDsp(&unit->shared); // the one place allocation is allowed
+    unit->reportedLatency = unit->shared.reportedLatency = clapwrap::dspLatency(unit->shared.dsp);
+    unit->reportedTail = clapwrap::dspTail(unit->shared.dsp);
+    // Where the host has it now: the shared one follows only as a block is
+    // rendered, and one that a document set began with a fade.
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed);
+    unit->shared.bypass.prepare(
+        rate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), channels,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), rate)
+            : 0);
+    unit->outScratch.assign((size_t) channels * unit->maxFrames, 0.0f);
+    if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value)
+      if (!kDesc.isInstrument)
+        for (auto& v : unit->scScratch) v.assign(unit->maxFrames, 0.0f);
+    {
+      uint32_t flat = 0;
+      for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
+        for (uint32_t c = 0; c < clapwrap::auxBusChannels(b); ++c, ++flat)
+          unit->auxScratch[flat].assign(unit->maxFrames, 0.0f);
+    }
+  });
+  if (!ready) {
+    sendSuper<void>(self, audioUnitBaseClass(), "deallocateRenderResources");
+    setError(outError, kAudioUnitErr_FailedInitialization);
+    return NO;
   }
-  unit->auxRenderedAt = -1.0;
+  forgetBlock(unit);
   unit->shared.activated = true;
   unit->prepared = true;
   return YES;
@@ -1426,6 +1727,7 @@ inline BOOL auAllocate(id self, SEL, id* outError) {
 
 inline void auDeallocate(id self, SEL) {
   if (Unit* unit = unitOf(self)) {
+    const ::sonore::detail::NoBlock quiet(unit->turn);
     unit->prepared = false;
     unit->shared.activated = false;
     releaseBlock(unit->musicalContext);
@@ -1441,12 +1743,19 @@ inline void auReset(id self, SEL) {
   sendSuper<void>(self, audioUnitBaseClass(), "reset");
   Unit* unit = unitOf(self);
   if (!unit || !unit->prepared) return;
-  clapwrap::resetDsp(&unit->shared);
-  unit->shared.bypass.prepare(
-      unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
-      clapwrap::HasLatency<SonoreDsp>::value
-          ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
-          : 0);
+  const ::sonore::detail::NoBlock quiet(unit->turn);
+  if (!quiet) return;
+  unit->shared.midi.clear();
+  forgetBlock(unit);
+  // Not ready when the DSP threw, and render says so until it is prepared again.
+  unit->prepared = clapwrap::resetDsp(&unit->shared) && clapwrap::makeReady(&unit->shared, [unit] {
+    unit->shared.bypass.engaged = unit->bypassed.load(std::memory_order_relaxed); // as auAllocate() does
+    unit->shared.bypass.prepare(
+        unit->sampleRate, unit->maxFrames, clapwrap::dspLatency(unit->shared.dsp), unit->chans,
+        clapwrap::HasLatency<SonoreDsp>::value
+            ? clapwrap::BypassState::roomFor(clapwrap::dspLatency(unit->shared.dsp), unit->sampleRate)
+            : 0);
+  });
 }
 
 inline id auParameterTree(id self, SEL) {
@@ -1461,11 +1770,28 @@ inline id auFullState(id self, SEL) {
   return dict ? (id) CFAutorelease(dict) : nil;
 }
 
+/** A user preset: its sound, and the track keeps its bypass. */
 inline void auSetFullState(id self, SEL, id state) {
   Unit* unit = unitOf(self);
-  if (!unit || !applyState(unit, state)) return;
+  bool bypassed = false;
+  if (!unit || !applyState(unit, state, &bypassed)) return;
   announceAllParameters(unit);
   announce(self, "currentPreset");
+}
+
+/** A document reopened, which is that and the bypass it was saved with. It is
+ *  the dictionary fullState makes: AUAudioUnit asks for that one. */
+inline void auSetFullStateForDocument(id self, SEL, id state) {
+  Unit* unit = unitOf(self);
+  if (!unit) return;
+  const bool was = unit->bypassed.load(std::memory_order_relaxed);
+  bool bypassed = was;
+  if (!applyState(unit, state, &bypassed)) return;
+  announceAllParameters(unit);
+  announce(self, "currentPreset");
+  if (kDesc.isInstrument || bypassed == was) return;
+  unit->bypassed.store(bypassed, std::memory_order_relaxed);
+  announce(self, "shouldBypassEffect");
 }
 
 inline id auFactoryPresets(id self, SEL) {
@@ -1492,13 +1818,13 @@ inline void auSetCurrentPreset(id self, SEL, id preset) {
 inline double auLatency(id self, SEL) {
   Unit* unit = unitOf(self);
   if (!unit || unit->sampleRate <= 0.0) return 0.0;
-  return (double) clapwrap::dspLatency(unit->shared.dsp) / unit->sampleRate;
+  return (double) clapwrap::askLatency(unit->shared.dsp) / unit->sampleRate;
 }
 
 inline double auTailTime(id self, SEL) {
   Unit* unit = unitOf(self);
   if (!unit || unit->sampleRate <= 0.0) return 0.0;
-  return (double) clapwrap::dspTail(unit->shared.dsp) / unit->sampleRate;
+  return (double) clapwrap::askTail(unit->shared.dsp) / unit->sampleRate;
 }
 
 /** Pairs of input/output channel counts: N in, N out for every N the DSP
@@ -1524,6 +1850,14 @@ inline BOOL auShouldBypass(id self, SEL) {
  *  dry path delayed by the latency, as every other format bypasses. */
 inline void auSetShouldBypass(id self, SEL, BOOL bypass) {
   if (Unit* unit = unitOf(self)) unit->bypassed.store(bypass != NO, std::memory_order_relaxed);
+}
+
+/** A bounce: recorded, as AUv2's OfflineRender is. The DSP hears of it from
+ *  prepare() when the host sets it first, as it should, and else in the next
+ *  block's ctx.offline. */
+inline void auSetRenderingOffline(id self, SEL, BOOL offline) {
+  sendSuper<void>(self, audioUnitBaseClass(), "setRenderingOffline:", offline);
+  if (Unit* unit = unitOf(self)) unit->shared.offline = offline != NO;
 }
 
 inline id auMidiOutputNames(id, SEL) {
@@ -1556,11 +1890,12 @@ inline BOOL auShouldChangeToFormat(id self, SEL, id format, id bus) {
   if (!unit || !format) return NO;
   const uint32_t channels = send<uint32_t>(format, "channelCount");
   const double rate = send<double>(format, "sampleRate");
-  if (rate <= 0.0) return NO;
+  if (!clapwrap::canPrepareFor(rate, 1) || !formatIsPlanarFloat(format)) return NO;
   for (uint32_t b = 0; b < clapwrap::numAuxOutputs(); ++b)
     if (bus == busAt(unit->outputBusArray, b + 1)) return channels == clapwrap::auxBusChannels(b) ? YES : NO;
-  if (clapwrap::TakesSidechain<SonoreDsp>::value && bus == busAt(unit->inputBusArray, 1))
-    return channels == 1 || channels == 2 ? YES : NO;
+  if constexpr (clapwrap::TakesSidechain<SonoreDsp>::value) {
+    if (bus == busAt(unit->inputBusArray, 1)) return channels == 1 || channels == 2 ? YES : NO;
+  }
   if (!clapwrap::channelCountAllowed(channels)) return NO;
   return sendSuper<BOOL>(self, audioUnitBaseClass(), "shouldChangeToFormat:forBus:", format, bus);
 }
@@ -1588,6 +1923,7 @@ inline Class audioUnitClass() {
     char name[96];
     cocoa::uniqueClassName("SonoreAUv3Unit", (void*) &auInit, name, sizeof(name));
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &auInit); // its methods are our code
     Class c = objc_allocateClassPair(base, name, 0);
     if (!c) return (Class) nullptr;
     class_addIvar(c, kUnitIvar, sizeof(void*), (uint8_t) (sizeof(void*) == 8 ? 3 : 2), "^v");
@@ -1603,6 +1939,7 @@ inline Class audioUnitClass() {
     addOverride(c, base, "parameterTree", (IMP) auParameterTree, "@@:");
     addOverride(c, base, "fullState", (IMP) auFullState, "@@:");
     addOverride(c, base, "setFullState:", (IMP) auSetFullState, "v@:@");
+    addOverride(c, base, "setFullStateForDocument:", (IMP) auSetFullStateForDocument, "v@:@");
     addOverride(c, base, "factoryPresets", (IMP) auFactoryPresets, "@@:");
     addOverride(c, base, "currentPreset", (IMP) auCurrentPreset, "@@:");
     addOverride(c, base, "setCurrentPreset:", (IMP) auSetCurrentPreset, "v@:@");
@@ -1612,6 +1949,7 @@ inline Class audioUnitClass() {
     addOverride(c, base, "canProcessInPlace", (IMP) auCanProcessInPlace, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "shouldBypassEffect", (IMP) auShouldBypass, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "setShouldBypassEffect:", (IMP) auSetShouldBypass, "v@:" SONORE_AUV3_BOOL);
+    addOverride(c, base, "setRenderingOffline:", (IMP) auSetRenderingOffline, "v@:" SONORE_AUV3_BOOL);
     addOverride(c, base, "MIDIOutputNames", (IMP) auMidiOutputNames, "@@:");
     addOverride(c, base, "providesUserInterface", (IMP) auProvidesUserInterface, SONORE_AUV3_BOOL "@:");
     addOverride(c, base, "supportsMPE", (IMP) auSupportsMpe, SONORE_AUV3_BOOL "@:");
@@ -1652,6 +1990,20 @@ inline void editorMessage(Unit* unit, const BridgeMessage& message) {
     case BridgeMessage::Kind::Ready:
       clapwrap::pageReady(&unit->shared);
       return;
+    case BridgeMessage::Kind::Activate:
+      clapwrap::activateFromPage(&unit->shared, message.text);
+      return;
+    case BridgeMessage::Kind::Spectrum:
+      clapwrap::pageWantsSpectrum(&unit->shared, message);
+      return;
+    case BridgeMessage::Kind::UserPreset:
+      clapwrap::userPresetFromPage(&unit->shared, message);
+      return;
+    case BridgeMessage::Kind::CaptureKeys:
+      // Whose the keyboard is: with it, Command-C and -V are the text field's
+      // (performPageShortcut) and not the host's menu's.
+      unit->shared.webview.captureKeys = message.value >= 0.5;
+      return;
     case BridgeMessage::Kind::Set: {
       if (message.index < 0 || message.index >= SONORE_NUM_PARAMS) return;
       const float plain = clampToRange(kDesc.params[message.index], (float) message.value);
@@ -1683,6 +2035,9 @@ inline void editorMessage(Unit* unit, const BridgeMessage& message) {
       if (message.note < 0 || message.note > 127) return;
       e.kind = UiEventQueue::Event::Kind::NoteOff;
       e.index = message.note;
+      break;
+    case BridgeMessage::Kind::Midi:
+      if (!midiEvent(message, &e)) return;
       break;
     default:
       // ChooseFile and ContextMenu: an AUv3 has no way to ask its host for a
@@ -1726,6 +2081,21 @@ inline void editorTick(Unit* unit) {
 #endif
 }
 
+/** [main-thread] The user dragged the native editor's corner. The host sizes
+ *  the view; what a view controller can do is prefer another size, which the
+ *  host watches and answers by laying the view out again (vcViewDidLayout). */
+inline void requestEditorSize(Unit* unit, int width, int height) {
+  if (!unit->viewController) return;
+  uint32_t w = width > 0 ? (uint32_t) width : 1u;
+  uint32_t h = height > 0 ? (uint32_t) height : 1u;
+  clapwrap::clampEditorSize(&w, &h);
+  unit->preferredWidth = unit->shared.guiWidth = w;
+  unit->preferredHeight = unit->shared.guiHeight = h;
+  // The controller's own setter: it is what tells whoever observes the
+  // property, and on iOS the parent controller.
+  send<void>(unit->viewController, "setPreferredContentSize:", cocoa::CGSizeStruct{(double) w, (double) h});
+}
+
 /** [main-thread] The editor, into `container`: native or web, by the same
  *  choice every format makes. */
 inline bool openEditor(Unit* unit, id container, uint32_t width, uint32_t height) {
@@ -1734,11 +2104,14 @@ inline bool openEditor(Unit* unit, id container, uint32_t width, uint32_t height
 #if defined(SONORE_HAS_WEBVIEW_BACKEND)
   unit->shared.webview.destroy();
 #endif
+  clapwrap::editorOpening();
   unit->shared.uiEchoValid = false;
   unit->editorView = container;
   const EditorChoice choice = clapwrap::editorChoice();
   unit->shared.guiIsNative = choice.backend == EditorBackend::Native;
   if (unit->shared.guiIsNative) {
+    unit->shared.nativeEditor.setResizeLimits(kDesc.editorLimits);
+    unit->shared.nativeEditor.onRequestResize = [unit](int w, int h) { requestEditorSize(unit, w, h); };
     unit->shared.nativeEditor.setContentFactory(clapwrap::customEditorFactory(unit->shared.dsp));
     if (unit->shared.nativeEditor.open((void*) container, kDesc.params, (int) kDesc.numParams,
                                        makeEditorHost(unit), (int) width, (int) height))
@@ -1780,9 +2153,10 @@ inline id controllerContainer(id controller) {
   return (id) view;
 }
 
-inline void editorSize(uint32_t* width, uint32_t* height) {
-  *width = SONORE_UI_WIDTH;
-  *height = SONORE_UI_HEIGHT;
+/** The size an editor opens at: as the user left it, or as designed. */
+inline void editorSize(const Unit* unit, uint32_t* width, uint32_t* height) {
+  *width = unit ? unit->shared.guiWidth : (uint32_t) SONORE_UI_WIDTH;
+  *height = unit ? unit->shared.guiHeight : (uint32_t) SONORE_UI_HEIGHT;
   clapwrap::clampEditorSize(width, height);
 }
 
@@ -1794,7 +2168,7 @@ inline void attachIfReady(id controller) {
   Unit* unit = unitOf(audioUnit);
   if (!unit || !container || unit->editorView == container) return;
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
+  editorSize(unit, &width, &height);
   unit->viewController = controller;
   openEditor(unit, container, width, height);
 }
@@ -1820,7 +2194,7 @@ inline id vcCreateAudioUnit(id self, SEL, AudioComponentDescription desc, id* ou
 /** -loadView: the container the editor is drawn into. */
 inline void vcLoadView(id self, SEL) {
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
+  editorSize(unitOf(controllerUnit(self)), &width, &height);
 #if defined(SONORE_IOS)
   const char* viewClass = "UIView";
 #else
@@ -1840,9 +2214,22 @@ inline void vcLoadView(id self, SEL) {
   attachIfReady(self);
 }
 
-inline cocoa::CGSizeStruct vcPreferredContentSize(id, SEL) {
+inline cocoa::CGSizeStruct vcPreferredContentSize(id self, SEL) {
+  Unit* unit = unitOf(controllerUnit(self));
   uint32_t width = 0, height = 0;
-  editorSize(&width, &height);
+  editorSize(unit, &width, &height);
+  if (unit) {
+    // In a window it stays what it was, however the host lays the view out:
+    // an answer that followed the layout would have the host follow itself.
+    id container = controllerContainer(self);
+    if (container && send<id>(container, "window") && unit->preferredWidth > 0) {
+      width = unit->preferredWidth;
+      height = unit->preferredHeight;
+    } else {
+      unit->preferredWidth = width;
+      unit->preferredHeight = height;
+    }
+  }
   return cocoa::CGSizeStruct{(double) width, (double) height};
 }
 
@@ -1853,7 +2240,7 @@ inline void vcViewDidLayout(id self, SEL selector) {
   sendSuper<void>(self, objc_getClass("AUViewController"), sel_getName(selector));
   id container = controllerContainer(self);
   Unit* unit = unitOf(controllerUnit(self));
-  if (!unit || !container || unit->editorView != container || !unit->shared.guiIsNative) return;
+  if (!unit || !container || unit->editorView != container) return;
   using Bounds = cocoa::CGRectStruct (*)(id, SEL);
 #if defined(__x86_64__)
   const cocoa::CGRectStruct b =
@@ -1861,7 +2248,17 @@ inline void vcViewDidLayout(id self, SEL selector) {
 #else
   const cocoa::CGRectStruct b = reinterpret_cast<Bounds>(objc_msgSend)(container, sel("bounds"));
 #endif
-  if (b.size.width >= 1.0 && b.size.height >= 1.0)
+  if (!(b.size.width >= 1.0) || !(b.size.height >= 1.0)) return;
+#if !defined(SONORE_IOS)
+  // Kept for the session, as every format keeps it. Not on iOS, where the size
+  // is the host's screen and nobody's choice.
+  if (send<id>(container, "window")) {
+    if (unit->preferredWidth == 0) editorSize(unit, &unit->preferredWidth, &unit->preferredHeight);
+    unit->shared.guiWidth = (uint32_t) (b.size.width + 0.5);
+    unit->shared.guiHeight = (uint32_t) (b.size.height + 0.5);
+  }
+#endif
+  if (unit->shared.guiIsNative)
     unit->shared.nativeEditor.setSize((int) b.size.width, (int) b.size.height);
 }
 

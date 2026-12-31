@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Android page</title></head>
+<body style="background:#101317;color:#cfe;font:20px sans-serif">
+<!-- What tests/android_app.cmake types in, holds a finger on, and presses. -->
+<p><input value="wonderful" style="font-size:20px;width:200px">
+<p style="margin-top:150px"><button style="font-size:20px" onclick="this.textContent = confirm('Delete the preset?') ? 'It is deleted' : 'It is kept'">Delete</button>
+<p><button style="font-size:20px" onclick="window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = 'x' }); location.reload()">Load again</button>
+</body>
+</html>

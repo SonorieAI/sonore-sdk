@@ -192,7 +192,7 @@ public:
    *  the linear part for re-factorisation; call reset() after it to settle
    *  the circuit at the new rate. */
   void setSampleRate(double sr) {
-    sr_ = sr > 1.0 ? sr : 48000.0;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     valid_ = false;
   }
   /** Solve the operating point and settle every reactive element there. */
@@ -320,6 +320,10 @@ private:
 
   int addReactive(int a, int b, double value, bool inductor) {
     if (reactive_ >= MaxReactive || !isNode(a) || !isNode(b)) return -1;
+    // As a resistor of none is a very small one. A coil of none conducted without
+    // limit, which is not a number, and no capacitor in the circuit ever charged.
+    if (inductor) value = value > 1e-12 ? value : 1e-12;
+    else value = value > 0.0 ? value : 0.0;
     rx_[reactive_] = {a, b, value, 0.0, 0.0, 0.0, 0.0, inductor};
     valid_ = false;
     return reactive_++;
@@ -474,7 +478,7 @@ private:
     if (!cached) portColumns(ainv, localCol, localK);
     const double (*col)[kDim] = cached ? colCache_ : localCol;
     const double (*k)[MaxPorts] = cached ? kCache_ : localK;
-    double p0[MaxPorts];
+    double p0[MaxPorts] = {}; // set below as far as it is read, which gcc does not see
     double ab[kDim];
     for (int i = 0; i < kDim; ++i) {
       double s = 0.0;

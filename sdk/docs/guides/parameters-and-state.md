@@ -28,6 +28,71 @@ value again through `sonore::parseParamValue`. The wrappers and the native
 editor both use them, and a web page's `sonore.format` follows the same rule,
 so the host's readout, the knob and the page never disagree.
 
+**Do not add a bypass of your own.** An effect has one in every format already:
+it is the host's own bypass button, it fades instead of clicking, it keeps the
+plugin's latency, and it is saved with the session. A parameter called "Bypass"
+beside it is a second one in the host's list. Add a control like it only when it
+means something else, such as leaving one stage out, and name it after that. An
+instrument has none; hosts switch a track off themselves.
+
+## A latency or a tail that follows a control
+
+A host opens a session, prepares the plugin and asks how late it is and how long
+it rings on, all before the first `process()`. A look-ahead or a decay that
+follows a parameter is therefore worked out in `prepare()` as well. It is handed
+the settings in `spec.params`: plain values in the table's order, as `process()`
+gets them, valid only during the call, and null when whoever calls it has none to
+give.
+
+```cpp
+// test-run
+#define SONORE_NUM_PARAMS 1
+#include <sonore/dsp.h>
+
+struct SonoreDsp {
+  sonore::DelayLine<2048> delay[2]; // 10 ms at up to 192 kHz
+  double sampleRate = 48000.0;
+  int lookahead = 0;
+
+  void setLookahead(float ms) { lookahead = (int) (0.001 * ms * sampleRate + 0.5); }
+
+  void prepare(const sonore::ProcessSpec& spec) {
+    sampleRate = spec.sampleRate;
+    for (auto& d : delay) d.reset();
+    if (spec.params) setLookahead(spec.params[0]);
+  }
+  void process(sonore::AudioBlock<float>& io, const float* p) {
+    setLookahead(p[0]); // it may move while the plugin runs
+    for (size_t c = 0; c < io.getNumChannels() && c < 2; ++c)
+      for (size_t i = 0; i < io.getNumSamples(); ++i) {
+        float& x = io.getChannelPointer(c)[i];
+        delay[c].write(x);
+        x = delay[c].read((float) (lookahead + 1));
+      }
+  }
+  int latencySamples() const { return lookahead; }
+};
+
+#include <sonore/plugin.h>
+
+static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
+    {"lookahead", "Look-ahead", "ms", 0.0f, 10.0f, 2.0f},
+};
+static const sonore::PluginDescriptor kDesc = {
+    "com.mycompany.lookahead", "Look-ahead", "My Company", "1.0.0", "", "",
+    false, kParamTable, SONORE_NUM_PARAMS,
+};
+
+#include <sonore/formats.h>
+```
+
+A DSP that works them out in `process()` alone opens a saved session with the
+latency of the defaults: the track is out of line until the host has restarted
+the plugin, and a bounce made at once stays so. In LV2 and AAX `prepare()` may
+still see the defaults: an LV2 host hands a plugin its parameters with the first
+block and reads the latency after it, and Pro Tools restores a session after the
+plugin was prepared and is told the latency once a block has run.
+
 ## Automation inside a block
 
 By default a host's parameter changes take effect once per block, each at the
@@ -36,15 +101,15 @@ make the step inaudible. A plugin whose controls must land on their frame, such
 as a filter sweep or a gate drawn against the grid, sets the descriptor's
 `automationGranularity` to a number of frames, 16 to 64:
 
-- where a host's automation moves a parameter inside a block, the CLAP and
-  VST3 wrappers split the block there and run `process()` once per piece;
+- where a host's automation moves a parameter inside a block, the CLAP, VST3
+  and AUv3 wrappers split the block there and run `process()` once per piece;
 - each piece runs with the values set in its first N frames, so a change lands
   up to N frames early and never late, at any buffer size;
 - splits are at least N frames apart, so automation written every sample costs
   at most one call per N frames.
 
 The DSP needs nothing for it: it is handed shorter blocks, which a host may do
-at any time anyway. AU, LV2 and AAX deliver parameters per block and ignore
+at any time anyway. AUv2, LV2 and AAX deliver parameters per block and ignore
 the setting. The example synth sets 16.
 
 ## State beyond the parameters
@@ -62,7 +127,9 @@ A host only knows a session changed when the host changed something itself. A
 plugin that changes its own state where the wrapper cannot see it (a file
 opened from its native editor, a choice the DSP makes by itself) must say so,
 or the DAW closes without offering to save. It does that by declaring
-`consumeStateDirty()`, which returns true once per change. A file a web page
+`consumeStateDirty()`, which returns true once per change. It is asked on the
+audio thread, after each block, so a change made on another thread goes through
+an atomic, as below. A file a web page
 picks with `sonore.chooseFile` already marks the session in CLAP and VST3; the
 example declares the hook anyway, which costs nothing.
 
@@ -129,7 +196,7 @@ struct SonoreDsp {
   // CHANGED meaning is read by the version that wrote it.
   void saveState(sonore::StateBag& bag) const {
     bag.setInt("stateVersion", 2);
-    bag.setString("curvePath", curvePath);
+    bag.setFile("curvePath", curvePath);
   }
   void loadState(const sonore::StateBag& bag) {
     const int64_t version = bag.getInt("stateVersion", 1);
@@ -174,6 +241,29 @@ What a later version of the plugin can rely on when it opens an older session:
 - **The SDK's own blob** is versioned too, and a blob written by a NEWER build
   is refused rather than half-read.
 
+A path goes in with `setFile()` and comes out with `getString()`. The bag then
+knows it for a file, and an LV2 host keeps the file itself with a session or a
+preset: `loadState` gets the path it has there, on another machine too. A
+session saved with `setString()` still opens.
+
+The other formats keep the path alone, and the file may have moved or the
+project come from another computer. `sonore::findMovedFile(path, folders)` in
+`files.h` answers where it is now: at the path, or under one of the folders you
+give it, such as `sonore::homeDirectory()`. When it finds nothing, keep the
+saved path and save it again, so the session still opens where the file is, and
+tell the user which file is missing. The sampler example does both.
+
+`loadState()` is not only for opening a session. Many hosts restore the whole
+state to undo one turn of a knob, with notes sounding. Return early when the
+file it names is the one you already have loaded; reading it again takes time
+and stops what is playing.
+
+A session can be damaged, so check a number out of the bag before sizing
+anything by it. If `saveState()` or `loadState()` throws, the host is told that
+the session was not saved or not loaded, and after a failed load the parameters
+are what they were. The DSP's own members are its business: build the new table
+first and swap it in at the end, and a load that fails half way changes nothing.
+
 `sonore::StateBag::has()` tells a key that was saved empty from one that was
 never saved.
 
@@ -187,6 +277,15 @@ same `ParamInfo` table. `parameterInfos()` is what the descriptor points at, in
 layout order, so the DSP's `p[i]` is layout entry `i`. The showcase example
 (`sdk/examples/showcase/plugin.cpp`) is built this way, and its editor binds
 widgets with the APVTS attachments.
+
+A listener may set other parameters, as a mode that resets a gain does. A
+session or a preset still keeps every value it was saved with, whatever the
+listeners answer: an editor connected with `gfx::hostLinkFrom(host)` is told
+that a state was loaded, and `replaceState()` in your `loadState()`, with what
+`copyState()` saved, does the same. If you call `dispatchPendingChanges()` with
+no host connected, or fill in a `HostLink` of your own without `stateLoads`, use
+`replaceState()`. An LV2 editor sees only the control ports and cannot be told:
+there a listener may still reset a value that the load left where it was.
 
 ```cpp
 // test-run
@@ -207,7 +306,7 @@ sonore::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                                             RangedAudioParameter::Attributes().withLabel("Hz")),
       std::make_unique<AudioParameterChoice>(
           "mode", "Mode", std::vector<std::string>{"Lowpass", "Bandpass", "Highpass"}, 0),
-      std::make_unique<AudioParameterBool>("bypass", "Bypass", false));
+      std::make_unique<AudioParameterBool>("invert", "Invert", false));
 }
 
 int main() {

@@ -64,65 +64,8 @@ inline float dbToGainFloor(float db, float floorDb = -100.0f) {
  *  value outside 0..1 extrapolates. */
 inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
-/** Flush denormals. Subnormal floats cost hundreds of cycles on x86 and are the
- *  classic cause of a reverb tail that makes a DAW stutter as it fades out.
- *
- *  And NaN, written so the comparison that fails for NaN is the one that
- *  keeps a value: one NaN or Inf sample used to latch into every feedback
- *  state that passes through here -- an envelope follower stuck at NaN read
- *  as -180 dB, so an expander sat at its full range, an upward compressor at
- *  +20 dB and a compressor switched itself off, with FINITE output that no
- *  NaN guard downstream would ever catch. Zero is where state recovers from.
- *
- *  And Inf, for the same reason. It used to pass, and a Biquad's state kept
- *  it: a lowpass or bandpass re-read it as Inf - Inf, so one infinite sample
- *  left every DeEsser in split mode, every MultibandDynamics, every
- *  Linkwitz-Riley crossover and the spring reverb putting out NaN until
- *  reset() -- and a wideband DeEsser finite, but no longer de-essing. */
-inline float flushDenormal(float x) {
-  const float a = std::fabs(x);
-  return (a >= 1e-18f && a <= 3.402823466e38f) ? x : 0.0f;
-}
-
-// ── Either precision ─────────────────────────────────────────────────────────
-//
-// The core processors below are templates over their sample type: `BiquadT<T>`,
-// `OnePoleT<T>`, `DelayLine<N, T>` and so on, with `Biquad`, `OnePole`, ...
-// naming the float forms every existing plugin uses -- unchanged, to the bit.
-// A plugin that wants 64-bit processing end to end writes its DSP as a
-// template too and instantiates the double forms; the wrappers already hand a
-// DSP double buffers when it can take them (ProcessContextT<double>).
-//
-// What changes between the two is only what the type implies: the float
-// forms call exactly the helpers they always did (flushDenormal, clampf, the
-// fastmath approximations), and the double forms the double-precision
-// equivalents -- std::tanh rather than an approximation good to 1e-7, a
-// denormal floor at 1e-30 rather than 1e-18 -- because a double processor
-// that quietly rounded through float helpers would be a float processor with
-// wider storage.
-
-/** pi and 2 pi in the precision asked for. The float values are exactly
- *  kPi and kTwoPi. */
-template <typename T>
-constexpr T piT = T(3.14159265358979323846);
-/** 2 pi; see piT. */
-template <typename T>
-constexpr T twoPiT = T(6.28318530717958647692);
-
-/** clampf() in either precision: x held to [lo, hi], and a NaN to lo. */
-template <typename T>
-inline T clampT(T x, T lo, T hi) {
-  return x >= lo ? (x > hi ? hi : x) : lo;
-}
-
-/** flushDenormal() for a float; the same rule in double, with the floor at
- *  1e-30 (the double sections' own) and the ceiling at double's largest. */
-inline float flushDenormalT(float x) { return flushDenormal(x); }
-/** flushDenormal() in double; see the float overload. */
-inline double flushDenormalT(double x) {
-  const double a = std::fabs(x);
-  return (a >= 1e-30 && a <= 1.7976931348623157e308) ? x : 0.0;
-}
+// flushDenormal, piT, twoPiT, clampT and flushDenormalT are in audio.h: the
+// headers that stand without this one use them too.
 
 /** The ladder's and the saturators' tanh: fastmath::tanhApprox for a float
  *  (good to the float's own noise floor, and cheap), std::tanh for a double
@@ -193,31 +136,48 @@ public:
    *  after `ms`, 99% after 4.6 times it. Before setup() there is no lag at
    *  all: next() returns its target. */
   void setup(T sampleRate, T ms = T(8.0)) {
-    const T sr = sampleRate > T(1.0) ? sampleRate : T(48000.0);
-    a_ = std::exp(-T(1.0) / (T(0.001) * (ms > T(0.01) ? ms : T(0.01)) * sr));
+    const double sr = (double) ::sonore::detail::usableSampleRate(sampleRate);
+    a_ = std::exp(-1.0 / (0.001 * (ms > T(0.01) ? (double) ms : 0.01) * sr));
   }
   /** Jump to `v` with no glide. The value starts at 0, so a control that is
    *  not snapped in prepare() or reset() sweeps up from silence. */
-  void snap(T v) { z_ = v; }
+  void snap(T v) { z_ = (double) v; }
   /** One sample's step toward `target`; returns the smoothed value. Call
    *  once per sample, with the control's current value. */
   inline T next(T target) {
     // The STORED value is flushed, not only the one returned: settling on
     // zero, the raw state decayed through the subnormal range for thousands
     // of samples, each one slow arithmetic on a thread without flush-to-zero.
-    z_ = flushDenormalT(target + a_ * (z_ - target));
-    return z_;
+    z_ = flushDenormalT((double) target + a_ * (z_ - (double) target));
+    return (T) z_;
   }
   /** The value next() last returned, or snap() set, without stepping. */
-  T value() const { return z_; }
+  T value() const { return (T) z_; }
 
 private:
-  T a_ = T(0.0), z_ = T(0.0);
+  // Double whatever T is: a float stops short of its target for good once a
+  // step is under half its last place, 3 Hz off 440 after 1 s at 192 kHz.
+  double a_ = 0.0, z_ = 0.0;
 };
 
 /** Smooth in float, the form every plugin written before the templates
  *  uses; SmoothT<double> is the same processor in double. */
 using Smooth = SmoothT<float>;
+
+namespace dspdetail {
+/** `n` samples rounded down and held to lowest .. most, NaN the lowest.
+ *  Casting a float no int holds is undefined, and a time in ms that was not
+ *  a number came out of it as anything. */
+template <typename T>
+inline int heldSamples(T n, int lowest, int most) {
+  return n > (T) lowest ? (n < (T) most ? (int) n : most) : lowest;
+}
+/** A sample rate as a processor that counts or sizes in samples takes it:
+ *  1 or less, or not a number, is 48 kHz, and past 10 MHz -- infinity too --
+ *  is 10 MHz. Infinity cast to an int indexed a table at INT_MIN, and sized
+ *  a buffer that never finished allocating. */
+inline float heldRate(float sr) { return sr > 1.0f ? (sr < 1e7f ? sr : 1e7f) : 48000.0f; }
+} // namespace dspdetail
 
 /**
  * A control that GLIDES to a new value once audio is running, and lands at
@@ -234,12 +194,16 @@ template <typename T>
 struct GlideT {
   /** The glide's length against the rate it runs at; 10 ms by default. */
   void setSampleRate(T sr, T ms = T(10.0)) {
-    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * (sr > T(1.0) ? sr : T(48000.0));
+    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * ::sonore::detail::usableSampleRate(sr);
     k = T(1.0) - std::exp(-T(1.0) / n);
   }
   /** A new target. Before the first next(), or after snap(), the value
-   *  lands on it at once; after that next() glides to it. */
+   *  lands on it at once; after that next() glides to it. One that is not a
+   *  finite number is no setting, and the last one stands: a makeup gain
+   *  that was NaN or infinite for one block never came back out of the
+   *  glide, and the compressor was silent until it was reset. */
   void set(T v) {
+    if (!std::isfinite(v)) return;
     target = v;
     if (!running) now = v;
   }
@@ -250,12 +214,18 @@ struct GlideT {
     running = false;
   }
   /** One sample's step toward the target; returns the value. Within a
-   *  millionth of the target (relative) it lands exactly, so a finished
-   *  glide costs one comparison. Call once per sample. */
+   *  millionth of the target (relative) it lands exactly, so a finished glide
+   *  costs one comparison. Call once per sample. */
   inline T next() {
     running = true;
     if (now != target) {
+      // A float stops moving well before a millionth: 5e-4 short of -30 dB at
+      // 48 kHz, for good, and a compressor paid for the glide until its reset.
+      // From there it goes on by the smallest step there is. Not the rest at
+      // once: that is half a sample on a vibrato's 3600, a click.
+      const T was = now;
       now += (target - now) * k;
+      if (now == was) now = std::nextafter(now, target);
       if (std::fabs(target - now) <= T(1e-6) * (T(1.0) + std::fabs(target))) now = target;
     }
     return now;
@@ -301,7 +271,8 @@ using Glide = GlideT<float>;
  * and it is also what makes zero impossible: no number of multiplications
  * reaches it. A target at or below the floor is treated as the floor and then
  * snapped to exactly at the end, so a fade-out really does end in silence
- * rather than in something inaudible but not zero.
+ * rather than in something inaudible but not zero. A fade-in starts from the
+ * floor for the same reason: it used to jump, a click at the start of every one.
  */
 template <typename T>
 class LogRampT {
@@ -315,54 +286,53 @@ public:
    *  keeps the length it started with. Before setup(), setTarget() jumps. */
   void setup(T sampleRate, T milliseconds) {
     const T ms = milliseconds > T(0.01) ? milliseconds : T(0.01);
-    steps_ = (int) (T(0.001) * ms * (sampleRate > T(0.0) ? sampleRate : T(48000.0)));
-    if (steps_ < 1) steps_ = 1;
+    steps_ = dspdetail::heldSamples(T(0.001) * ms * (sampleRate > T(0.0) ? sampleRate : T(48000.0)), 1, 1 << 30);
   }
 
   /** Jump. For a state restore, where nothing is mid-flight to smooth. */
   void snap(T value) {
-    current_ = value;
+    current_ = (double) value;
     target_ = value;
     remaining_ = 0;
-    factor_ = T(1.0);
+    factor_ = 1.0;
   }
 
   /** Ramp from the current value to `target`, straight in dB, arriving in
    *  exactly the setup() length. The same target again while a ramp to it
-   *  runs changes nothing. From silence (at or below kFloor) it jumps; to a
+   *  runs, or the value it is at already, changes nothing. From silence it
+   *  starts at the floor, since nothing multiplied is nothing for ever; to a
    *  target at or below kFloor it ramps to the floor and lands on the target
    *  on the last sample. For gains: the ramp works on magnitudes and keeps
    *  the current value's sign until it lands. One pow() per call. */
   void setTarget(T target) {
-    if (target == target_ && remaining_ > 0) return;
+    if (target == target_ && (remaining_ > 0 || (T) current_ == target)) return;
     target_ = target;
     snapTo_ = target;
 
-    const T from = magnitude(current_);
-    const T to = magnitude(target);
-    if (steps_ <= 0 || from <= kFloor) {
-      // Nothing to ramp FROM: a multiplicative ramp out of silence stays
-      // silent for ever, so this is the one case that has to jump.
-      current_ = target;
+    if (std::fabs(current_) < (double) kFloor) current_ = (double) (target < T(0.0) ? -kFloor : kFloor);
+    const double from = magnitude(current_);
+    const double to = magnitude((double) target);
+    if (steps_ <= 0) { // nobody has said how long
+      current_ = (double) target;
       remaining_ = 0;
-      factor_ = T(1.0);
+      factor_ = 1.0;
       return;
     }
     remaining_ = steps_;
-    factor_ = (T) std::pow((double) to / (double) from, 1.0 / (double) steps_);
+    factor_ = std::pow(to / from, 1.0 / (double) steps_);
   }
 
   /** One sample of the ramp; returns the new value. Once it has landed it
    *  returns the target, exactly, until the next setTarget(). */
   inline T next() {
-    if (remaining_ <= 0) return current_;
+    if (remaining_ <= 0) return (T) current_;
     current_ *= factor_;
-    if (--remaining_ == 0) current_ = snapTo_; // land exactly, not nearly
-    return current_;
+    if (--remaining_ == 0) current_ = (double) snapTo_; // land exactly, not nearly
+    return (T) current_;
   }
 
   /** The current value, without stepping. */
-  T value() const { return current_; }
+  T value() const { return (T) current_; }
   /** Where the ramp is going, or has arrived. */
   T target() const { return target_; }
   /** True while steps remain; false once landed, after snap(), or after a
@@ -370,12 +340,16 @@ public:
   bool isRamping() const { return remaining_ > 0; }
 
 private:
-  static T magnitude(T v) {
-    const T a = v < T(0.0) ? -v : v;
-    return a < kFloor ? kFloor : a;
+  static double magnitude(double v) {
+    const double a = v < 0.0 ? -v : v;
+    return a < (double) kFloor ? (double) kFloor : a;
   }
 
-  T current_ = T(0.0), target_ = T(0.0), snapTo_ = T(0.0), factor_ = T(1.0);
+  // In double whatever T is: a 30 s fade's factor is 1 + 1e-5 and a float
+  // holds a hundredth of that, so the ramp missed by up to 0.8 dB and landed
+  // on its target in one step, or never moved at all.
+  double current_ = 0.0, factor_ = 1.0;
+  T target_ = T(0.0), snapTo_ = T(0.0);
   int steps_ = 0, remaining_ = 0;
 };
 
@@ -406,13 +380,25 @@ class OnePoleT {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Call setCutoff() after it:
    *  the coefficient is worked out there, not here. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** The corner in Hz, held to 1 Hz .. 0.49 of the sample rate: -3 dB there,
    *  exactly. One tan() per call; the state is kept, so it may move while
    *  audio runs. */
   inline void setCutoff(T hz) {
     const T g = std::tan(piT<T> * clampT<T>(hz, T(1.0), sr_ * T(0.49)) / sr_);
     G_ = g / (T(1.0) + g);
+  }
+  /** For a lowpass in a loop, where what it takes off is taken off every time
+   *  round: the cutoff that at `sr` loses what `hz` does at 48 kHz, up to 8 kHz,
+   *  where it is heard. One set to 20 kHz is a gentler thing at 48 than at 192
+   *  -- the end of the band squeezes it -- by a decibel, and a string goes round
+   *  two hundred times a second. */
+  static T asAt48k(T hz, T sr) {
+    if (!(sr > T(1.0)) || sr == T(48000.0)) return hz;
+    const T heard = clampT<T>(hz, T(1.0), clampT<T>(sr * T(0.25), T(1.0), T(8000.0)));
+    const T g = std::tan(piT<T> * clampT<T>(hz, T(1.0), T(23500.0)) / T(48000.0)) *
+                std::tan(piT<T> * heard / sr) / std::tan(piT<T> * heard / T(48000.0));
+    return std::atan(g) * sr / piT<T>;
   }
   /** One sample through the lowpass; returns it. lp() and hp() share one
    *  state, so call one of them per sample, not both. */
@@ -467,7 +453,103 @@ private:
  *  uses; OnePoleT<double> is the same processor in double. */
 using OnePole = OnePoleT<float>;
 
-/** Transposed-Direct-Form-II biquad with RBJ cookbook coefficients. */
+namespace filterdetail {
+/**
+ * What a filter was holding, for the filter it is turned into.
+ *
+ * The two numbers a direct form keeps mean something only beside the
+ * coefficients they were made with. Beside others they are a different sound: a
+ * lowpass turned from 8 kHz to 40 Hz took the last few samples for the start of
+ * a slow swing, 26 times full scale. The pair a state-variable filter keeps, the
+ * charge in its two integrators, are levels whatever it is tuned to. So: from
+ * the one to the other under the old coefficients, and back under the new.
+ */
+class BiquadCarry {
+public:
+  /** The five numbers of a section, normalised so a0 is 1. */
+  struct Coefficients { double b0, b1, b2, a1, a2; };
+
+  /**
+   * Whether the one is far enough from the other to be worth it.
+   *
+   * A filter swept a sample at a time, a phaser's or a modulated cutoff's,
+   * moves a ten-thousandth of itself a step, which was never heard, and
+   * carrying that over cost as much again as the design. What a step puts in
+   * the output is its size over how near the filter is to ringing for ever, at
+   * the bottom or the top of the band: over sin(w0), about, whose square is
+   * what is left of (1 + a2)^2 - a1^2. A hundredth of the signal is the limit.
+   */
+  template <typename Number>
+  static bool worthIt(Number b0, Number b1, Number b2, Number a1, Number a2, Number nb0, Number nb1,
+                      Number nb2, Number na1, Number na2) {
+    const Number moved = std::fabs(nb0 - b0) + std::fabs(nb1 - b1) + std::fabs(nb2 - b2) +
+                         std::fabs(na1 - a1) + std::fabs(na2 - a2);
+    const Number sum = Number(1.0) + a2;
+    return moved * moved > Number(0.25e-4) * std::fabs((sum + a1) * (sum - a1));
+  }
+
+  /** Work out the way from the one filter to the other. False, and then nothing
+   *  is changed, if either of the two is not a filter that dies away. */
+  bool plan(const Coefficients& from, const Coefficients& to) {
+    double was[4], is[4];
+    if (!heldBy(from, was) || !heldBy(to, is)) return false;
+    // The inverse of `was`. A filter that has less than two things to remember
+    // -- a first-order one, a bell at 0 dB -- has none, and the smallest charge
+    // that explains what it holds is taken.
+    double back[4] = {0.0, 0.0, 0.0, 0.0};
+    const double size = was[0] * was[0] + was[1] * was[1] + was[2] * was[2] + was[3] * was[3];
+    const double det = was[0] * was[3] - was[1] * was[2];
+    if (std::fabs(det) > 1e-9 * size) {
+      back[0] = was[3] / det; back[1] = -was[1] / det;
+      back[2] = -was[2] / det; back[3] = was[0] / det;
+    } else if (size > 0.0) {
+      back[0] = was[0] / size; back[1] = was[2] / size;
+      back[2] = was[1] / size; back[3] = was[3] / size;
+    }
+    m_[0] = is[0] * back[0] + is[1] * back[2];
+    m_[1] = is[0] * back[1] + is[1] * back[3];
+    m_[2] = is[2] * back[0] + is[3] * back[2];
+    m_[3] = is[2] * back[1] + is[3] * back[3];
+    return true;
+  }
+  /** Carry one section's two state values over, after a plan() that said yes. */
+  template <typename Number>
+  void apply(Number& z1, Number& z2) const {
+    const double a = (double) z1, b = (double) z2;
+    z1 = (Number) (m_[0] * a + m_[1] * b);
+    z2 = (Number) (m_[2] * a + m_[3] * b);
+  }
+
+private:
+  /** z1 and z2 as so much of each integrator. With nothing coming in, z1 is the
+   *  next output and z2 the one after it plus a1 times the first. */
+  static bool heldBy(const Coefficients& c, double* p) {
+    const double low = 1.0 + c.a1 + c.a2, high = 1.0 - c.a1 + c.a2;
+    if (!(low > 0.0) || !(high > 0.0) || !(c.a2 < 1.0)) return false;
+    const double g = std::sqrt(low / high), a0 = 4.0 / high;
+    // How much of the input, the bandpass and the lowpass make the output.
+    const double m0 = (c.b0 - c.b1 + c.b2) / high;
+    const double m1 = (c.b0 - c.b2 - m0 * (1.0 - c.a2)) * a0 / (2.0 * g);
+    const double m2 = (c.b0 + c.b1 + c.b2) / low - m0;
+    const double s1 = 1.0 / a0, s2 = g / a0, s3 = g * g / a0;
+    p[0] = m1 * s1 + m2 * s2;
+    p[1] = m2 * (1.0 - s3) - m1 * s2;
+    p[2] = p[0] * (2.0 * s1 - 1.0) + p[1] * 2.0 * s2 + c.a1 * p[0];
+    p[3] = p[1] * (1.0 - 2.0 * s3) - p[0] * 2.0 * s2 + c.a1 * p[1];
+    return true;
+  }
+  double m_[4] = {1.0, 0.0, 0.0, 1.0};
+};
+} // namespace filterdetail
+
+/** Transposed-Direct-Form-II biquad with RBJ cookbook coefficients.
+ *
+ *  Samples in and out are T; inside, coefficients and state are double.
+ *  What this form does at a low corner is in the difference between a1 + a2
+ *  and -1, which is the square of the frequency over the rate: at 20 Hz and
+ *  192 kHz, four parts in ten million, where a float has room for one. Kept
+ *  in float, a 20 Hz lowpass let 5 Hz through 3.6 dB down at 384 kHz and
+ *  1.4 dB up at 192, and a 60 Hz shelf missed its gain by most of a decibel. */
 template <typename T>
 class BiquadT {
 public:
@@ -475,22 +557,24 @@ public:
    *  divides by it, and a rate of 0 made every coefficient NaN). Set it
    *  before a design call, which reads it; changing it does not redesign
    *  the section. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the two state values, as after silence; the coefficients stay. */
   void reset() { z1_ = z2_ = T(0.0); }
   /** One sample through the section; returns it. The state is passed
    *  through flushDenormal(), so a NaN or Inf sample does not stay in it.
    *  Until a design call the section passes its input unchanged. */
   inline T process(T x) {
-    const T y = b0_ * x + z1_;
-    z1_ = flushDenormalT(b1_ * x - a1_ * y + z2_);
-    z2_ = flushDenormalT(b2_ * x - a2_ * y);
-    return y;
+    const double in = (double) x;
+    const double y = b0_ * in + z1_;
+    z1_ = held(b1_ * in - a1_ * y + z2_);
+    z2_ = held(b2_ * in - a2_ * y);
+    return (T) y;
   }
   /** 12 dB/oct lowpass at `freq` Hz, held to 10 Hz .. 0.49 of the sample
    *  rate, with resonance `q`, floored at 0.05 (0.7071 is Butterworth, the
    *  flattest with no peak). Every design call recomputes the coefficients
-   *  and keeps the state; for a corner that moves every few samples, SVF or
+   *  and carries over what the section was playing, so one
+   *  turned while it plays does not pop; for a corner that moves every few samples, SVF or
    *  SvfSection is the structure that stays clean. */
   void lowpass(T freq, T q) { rbj(freq, q, 0); }
   /** 12 dB/oct highpass; `freq` and `q` as lowpass(). */
@@ -520,20 +604,29 @@ public:
    *  higher-order design is not one of those shapes -- its Q comes from where
    *  its pole pair sits on the Butterworth circle -- so the design lives in
    *  filter_design.h and hands the numbers here rather than the shapes being
-   *  reinvented as named methods. */
+   *  reinvented as named methods. What the section was playing is carried
+   *  over, as a design call carries it. */
   void setCoefficients(T b0, T b1, T b2, T a1, T a2) {
-    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+    take((double) b0, (double) b1, (double) b2, (double) a1, (double) a2);
   }
 
-  /** Another section's coefficients, leaving this one's state alone: two
+  /** setCoefficients() with the numbers in double, whatever T is. A design
+   *  worked out in double keeps its digits: rounded to float on the way in,
+   *  a 20 Hz lowpass at 384 kHz was 4.3 dB out at 5 Hz, however the section
+   *  ran it afterwards. */
+  void setCoefficientsDouble(double b0, double b1, double b2, double a1, double a2) {
+    take(b0, b1, b2, a1, a2);
+  }
+
+  /** Another section's coefficients, for what this one is playing: two
    *  channels through the same filter need one design, not two. */
   void copyCoefficientsFrom(const BiquadT& other) {
-    b0_ = other.b0_; b1_ = other.b1_; b2_ = other.b2_; a1_ = other.a1_; a2_ = other.a2_;
+    take(other.b0_, other.b1_, other.b2_, other.a1_, other.a2_);
   }
 
   /** The five numbers, normalised so a0 is 1 -- what setCoefficients takes. */
   void getCoefficients(T& b0, T& b1, T& b2, T& a1, T& a2) const {
-    b0 = b0_; b1 = b1_; b2 = b2_; a1 = a1_; a2 = a2_;
+    b0 = (T) b0_; b1 = (T) b1_; b2 = (T) b2_; a1 = (T) a1_; a2 = (T) a2_;
   }
 
   /** The section's gain at a frequency, in dB, from its own coefficients.
@@ -546,10 +639,10 @@ public:
     const double w = twoPiT<T> * (double) freq / (double) sr_;
     const double cw = std::cos(w), sw = std::sin(w);
     const double c2 = std::cos(2.0 * w), s2 = std::sin(2.0 * w);
-    const double nr = (double) b0_ + (double) b1_ * cw + (double) b2_ * c2;
-    const double ni = -((double) b1_ * sw + (double) b2_ * s2);
-    const double dr = 1.0 + (double) a1_ * cw + (double) a2_ * c2;
-    const double di = -((double) a1_ * sw + (double) a2_ * s2);
+    const double nr = b0_ + b1_ * cw + b2_ * c2;
+    const double ni = -(b1_ * sw + b2_ * s2);
+    const double dr = 1.0 + a1_ * cw + a2_ * c2;
+    const double di = -(a1_ * sw + a2_ * s2);
     const double num = std::sqrt(nr * nr + ni * ni);
     const double den = std::sqrt(dr * dr + di * di);
     if (den < 1e-30) return -T(300.0);
@@ -558,33 +651,70 @@ public:
   }
 
 private:
-  void norm(T a0, T a1, T a2, T b0, T b1, T b2) {
-    b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0; a1_ = a1 / a0; a2_ = a2 / a0;
+  /** A phaser's stage is turned a hair every sample and never jumps, so it is
+   *  designed as it stands: half its time would go on asking whether it had. */
+  template <typename> friend class PhaserT;
+  void sweepAllpass(T freq, T q, BiquadT& other) {
+    rbj<false>(freq, q, 4);
+    other.b0_ = b0_; other.b1_ = b1_; other.b2_ = b2_; other.a1_ = a1_; other.a2_ = a2_;
   }
+  /** The state, flushed as flushDenormalT() flushes a T: what is below its
+   *  floor or a NaN to zero, and so is anything past its ceiling, 1e18.
+   *  Held to double's range alone, a float section that had run away grew
+   *  to 1e308 before it was cleared, every sample of the way out infinity. */
+  static double held(double v) {
+    constexpr bool narrow = sizeof(T) < sizeof(double);
+    constexpr double bottom = narrow ? 1e-18 : 1e-30;
+    const double a = std::fabs(v);
+    return (a >= bottom && a <= 1e18) ? v : 0.0;
+  }
+  /** New coefficients, carrying over what the section was playing. */
+  void take(double b0, double b1, double b2, double a1, double a2) {
+    if ((z1_ != 0.0 || z2_ != 0.0) && filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({b0_, b1_, b2_, a1_, a2_}, {b0, b1, b2, a1, a2})) carry.apply(z1_, z2_);
+    }
+    b0_ = b0; b1_ = b1; b2_ = b2; a1_ = a1; a2_ = a2;
+  }
+  /** The angle a design begins from, in double: the corner held between 10 Hz
+   *  and 0.49 of the rate. */
+  double angle(T freq) const {
+    const double sr = (double) sr_;
+    return 6.283185307179586 * (double) clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr;
+  }
+  template <bool Carry = true>
+  void norm(double a0, double a1, double a2, double b0, double b1, double b2) {
+    if constexpr (Carry) {
+      take(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0);
+    } else {
+      b0_ = b0 / a0; b1_ = b1 / a0; b2_ = b2 / a0; a1_ = a1 / a0; a2_ = a2 / a0;
+    }
+  }
+  template <bool Carry = true>
   void rbj(T freq, T q, int type) {
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
-    const T a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
-    if (type == 0)      norm(a0, a1, a2, (1 - cw) * T(0.5), 1 - cw, (1 - cw) * T(0.5));
-    else if (type == 1) norm(a0, a1, a2, (1 + cw) * T(0.5), -(1 + cw), (1 + cw) * T(0.5));
-    else if (type == 2) norm(a0, a1, a2, alpha, 0, -alpha);
-    else if (type == 3) norm(a0, a1, a2, 1, -2 * cw, 1);
-    else                norm(a0, a1, a2, 1 - alpha, -2 * cw, 1 + alpha);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
+    const double a0 = 1 + alpha, a1 = -2 * cw, a2 = 1 - alpha;
+    if (type == 0)      norm<Carry>(a0, a1, a2, (1 - cw) * 0.5, 1 - cw, (1 - cw) * 0.5);
+    else if (type == 1) norm<Carry>(a0, a1, a2, (1 + cw) * 0.5, -(1 + cw), (1 + cw) * 0.5);
+    else if (type == 2) norm<Carry>(a0, a1, a2, alpha, 0, -alpha);
+    else if (type == 3) norm<Carry>(a0, a1, a2, 1, -2 * cw, 1);
+    else                norm<Carry>(a0, a1, a2, 1 - alpha, -2 * cw, 1 + alpha);
   }
   void rbjPeak(T freq, T q, T gainDb) {
-    const T A = std::pow(T(10.0), gainDb / T(40.0));
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
+    const double A = std::pow(10.0, (double) gainDb / 40.0);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
     norm(1 + alpha / A, -2 * cw, 1 - alpha / A, 1 + alpha * A, -2 * cw, 1 - alpha * A);
   }
   void rbjShelf(T freq, T q, T gainDb, bool high) {
-    const T A = std::pow(T(10.0), gainDb / T(40.0));
-    const T w0 = twoPiT<T> * clampT<T>(freq, T(10.0), sr_ * T(0.49)) / sr_;
-    const T cw = std::cos(w0), sw = std::sin(w0);
-    const T alpha = sw / (T(2.0) * (q < T(0.05) ? T(0.05) : q));
-    const T tsa = T(2.0) * std::sqrt(A) * alpha, Ap1 = A + T(1.0), Am1 = A - T(1.0);
+    const double A = std::pow(10.0, (double) gainDb / 40.0);
+    const double w0 = angle(freq);
+    const double cw = std::cos(w0), sw = std::sin(w0);
+    const double alpha = sw / (2.0 * (double) (q < T(0.05) ? T(0.05) : q));
+    const double tsa = 2.0 * std::sqrt(A) * alpha, Ap1 = A + 1.0, Am1 = A - 1.0;
     if (!high)
       norm(Ap1 + Am1 * cw + tsa, -2 * (Am1 + Ap1 * cw), Ap1 + Am1 * cw - tsa,
            A * (Ap1 - Am1 * cw + tsa), 2 * A * (Am1 - Ap1 * cw), A * (Ap1 - Am1 * cw - tsa));
@@ -593,19 +723,20 @@ private:
            A * (Ap1 + Am1 * cw + tsa), -2 * A * (Am1 + Ap1 * cw), A * (Ap1 + Am1 * cw - tsa));
   }
   T sr_ = T(48000.0);
-  T b0_ = 1, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
+  double b0_ = 1, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0, z1_ = 0, z2_ = 0;
 };
 
-/** Biquad in float, the form every plugin written before the templates
- *  uses; BiquadT<double> is the same processor in double. */
+/** Biquad on float samples, the form every plugin written before the
+ *  templates uses (its arithmetic is in double either way); BiquadT<double>
+ *  takes double samples. */
 using Biquad = BiquadT<float>;
 
 /**
  * One second-order section in DOUBLE precision -- coefficients, state and
  * response all.
  *
- * A float biquad is fine for a corner a few hundred hertz up and falls apart
- * as the corner nears DC. At 2 Hz in a 48 kHz session the poles sit 2.6e-4
+ * A float biquad was fine for a corner a few hundred hertz up and fell apart
+ * as the corner neared DC (Biquad works in double inside now, as these do). At 2 Hz in a 48 kHz session the poles sit 2.6e-4
  * inside the unit circle, which float coefficients barely resolve, and the
  * TDF-II state loses what is left: an order-6 Butterworth lowpass there
  * measured -19 dB at its own corner instead of -3, and a Chebyshev order 8 at
@@ -618,13 +749,19 @@ public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1, as Biquad
    *  takes it). Set it before a design call, which reads it; changing it
    *  does not redesign the section. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the state, as after silence; the coefficients stay. */
   void reset() { z1_ = z2_ = 0.0; }
   /** Coefficients from elsewhere, normalised so a0 is 1, as
    *  Biquad::setCoefficients() takes them but in double: what the EQ and
-   *  filter designs hand each section. The state is kept. */
+   *  filter designs hand each section. What it was playing is carried over,
+   *  so a band turned while it plays does not pop. */
   void setCoefficients(double b0, double b1, double b2, double a1, double a2) {
+    if ((z1_ != 0.0 || z2_ != 0.0) &&
+        filterdetail::BiquadCarry::worthIt(b0_, b1_, b2_, a1_, a2_, b0, b1, b2, a1, a2)) {
+      filterdetail::BiquadCarry carry;
+      if (carry.plan({b0_, b1_, b2_, a1_, a2_}, {b0, b1, b2, a1, a2})) carry.apply(z1_, z2_);
+    }
     b0_ = b0;
     b1_ = b1;
     b2_ = b2;
@@ -632,8 +769,8 @@ public:
     a2_ = a2;
   }
   /** The cookbook lowpass, highpass and allpass, designed in double: the
-   *  crossovers need them, and Biquad's float cosine of a 40 Hz corner at
-   *  192 kHz has too few digits left to put the corner where it was asked.
+   *  crossovers need them, and a float cosine of a 40 Hz corner at 192 kHz
+   *  has too few digits left to put the corner where it was asked.
    *  The corner is held to 10 Hz .. 0.49 fs, as Biquad holds it. */
   void lowpass(double hz, double q) { design(hz, q, 0); }
   /** The cookbook highpass in double; `hz` and `q` as lowpass(). */
@@ -766,7 +903,7 @@ class SvfSection {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Set it before a design call,
    *  which reads it; changing it does not redesign the section. */
-  void setSampleRate(float sr) { sr_ = sr > 1.0f ? sr : 48000.0f; }
+  void setSampleRate(float sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the two integrator states, as after silence; the response stays. */
   void reset() { ic1_ = ic2_ = 0.0; }
   /** 12 dB/oct lowpass at `hz`, resonance `q` (floored at 0.05; 0.7071 is
@@ -812,9 +949,12 @@ private:
    *  in units of k. */
   void design(double hz, double q, double low, double bandPerK, double input) {
     const double fs = (double) sr_;
-    const double f = hz < 10.0 ? 10.0 : (hz > 0.49 * fs ? 0.49 * fs : hz);
+    // A frequency or Q that is not a number to the bottom, as clampf sends
+    // one: compared the other way round it passed, and every coefficient
+    // was NaN.
+    const double f = hz >= 10.0 ? (hz > 0.49 * fs ? 0.49 * fs : hz) : 10.0;
     const double g = std::tan(kPi * f / fs);
-    const double k = 1.0 / (q < 0.05 ? 0.05 : q);
+    const double k = 1.0 / (q >= 0.05 ? q : 0.05);
     a1_ = 1.0 / (1.0 + g * (g + k));
     a2_ = g * a1_;
     a3_ = g * a2_;
@@ -836,7 +976,7 @@ class SVFT {
 public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1, as Biquad
    *  takes it). Call set() after it, which reads it. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Corner (or centre) in Hz, held to 10 Hz .. 0.49 of the sample rate,
    *  and resonance `q`, floored at 0.05 (0.7071 is Butterworth). One tan()
    *  per call, and safe to call every sample: that is what the structure is
@@ -928,7 +1068,7 @@ class LadderFilterT {
 public:
   /** Sample rate in Hz (48 kHz if not above 1). Call set() after it, which
    *  reads it; until set() has run the filter puts out silence. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Clear the four stage states and the loop's last output, as after
    *  silence; the settings stay. */
   void reset() {
@@ -1032,7 +1172,7 @@ public:
   /** Sample rate in Hz (48 kHz if not above 1: at 0 the pole was minus
    *  infinity): puts the corner at kCornerHz. Until it is called the pole is
    *  0.999, about 7.6 Hz at 48 kHz. */
-  void setSampleRate(T sr) { r_ = T(1.0) - (twoPiT<T> * kCornerHz / (sr > T(1.0) ? sr : T(48000.0))); }
+  void setSampleRate(T sr) { r_ = T(1.0) - (twoPiT<T> * kCornerHz / ::sonore::detail::usableSampleRate(sr)); }
 
   /** How many samples a full-scale transient takes to decay below `floorDb`.
    *
@@ -1060,6 +1200,13 @@ public:
   }
   /** Clear the state, as after silence. */
   void reset() { x1_ = y1_ = T(0.0); }
+  /** Settle on an input that has always been `x`: until it changes, the output
+   *  is 0. For a curve that rests on a DC of its own, which would otherwise
+   *  come out as a thump on the first sample after reset(). */
+  void prime(T x) {
+    x1_ = x;
+    y1_ = T(0.0);
+  }
 
 private:
   T r_ = T(0.999), x1_ = T(0.0), y1_ = T(0.0);
@@ -1073,22 +1220,31 @@ using DcBlocker = DcBlockerT<float>;
 
 /** polyBLEP band-limited oscillator. The naive shapes alias badly at high notes
  *  (the aliasing gate measures exactly that), so saw/square subtract a
- *  polynomial approximation of a band-limited step at each discontinuity. */
+ *  polynomial approximation of a band-limited step at each discontinuity.
+ *
+ *  For notes. The phase is in T, and under a tenth of a hertz a float's is
+ *  some per cent off the frequency asked for: modulate with Lfo
+ *  (modulation.h), whose phase is in double. */
 template <typename T>
 class OscillatorT {
 public:
   /** Sample rate in Hz (48 kHz until set, and if not above 1: at 0 the
    *  phase increment was 0 / 0 and every shape NaN for good). Call setFreq()
    *  after it: the phase increment is worked out there. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Frequency in Hz, held to 0 .. half the sample rate; 0 (the default)
    *  holds the phase still. Takes effect on the next sample with no phase
    *  jump, so it may be called every sample for vibrato or FM. */
   inline void setFreq(T hz) { inc_ = clampT<T>(hz, T(0.0), sr_ * T(0.5)) / sr_; }
   /** Restart at `phase`, in turns, 0 up to (not including) 1: 0 is the
    *  start of a cycle, the sine rising through zero and the saw at its
-   *  jump. Also clears the triangle's integrator, for a retriggered voice. */
-  void reset(T phase = T(0.0)) { phase_ = phase; tri_ = T(0.0); }
+   *  jump. The triangle starts as each of its cycles does, near -1 for
+   *  phase 0; for a start near zero, reset to 0.25. */
+  void reset(T phase = T(0.0)) {
+    phase_ = phase;
+    tri_ = T(0.0);
+    triPhase_ = -T(1.0);
+  }
 
   /** One sample of a sine, -1..1, then the phase advances. EVERY shape call
    *  advances the phase, so call one per sample: two calls run the
@@ -1130,12 +1286,22 @@ public:
    * starting at 0 it swings 0..+2, a permanent +1 offset and never a centred
    * triangle -- which puts near-unity DC into whatever filter or amp follows
    * and trips this SDK's own audio sanity gate (|DC| > 0.25). The tiny leak
-   * bleeds that constant away so the wave settles symmetrically on 0, at the
-   * cost of a droop far below the fundamental that no ear reaches. tri_ is
-   * cleared in reset() so a retriggered voice does not inherit stale state.
+   * holds the wave symmetrically on 0, at the cost of a droop far below the
+   * fundamental that no ear reaches.
+   *
+   * It takes two cycles to bleed an offset down to a third, so the integrator
+   * has to START where the wave would be. From 0 at phase 0, where a triangle
+   * is at its lowest, every note went up to 1.77 around a mean of 0.78, and
+   * was centred only some ten cycles later. So after reset(), and when a
+   * voice comes to this shape from another, it is set to the settled wave.
    */
   inline T triangle() {
+    // At 0 Hz the phase stands still, and so does this: silent until there is
+    // a frequency to start at.
+    if (inc_ <= T(0.0)) return tri_;
+    if (phase_ != triPhase_) tri_ = settledTriangle();
     const T sq = square();
+    triPhase_ = phase_;
     // Leak scaled by the increment: a fixed leak would flatten a low note and
     // barely touch a high one. This keeps the corner a constant fraction of
     // the fundamental across the range.
@@ -1164,7 +1330,19 @@ private:
     }
     return T(0.0);
   }
+  /** What the settled triangle's integrator holds before the sample at this
+   *  phase: half a sample behind it, on the curve the leak bends each side
+   *  into, which rises from -8 tanh(1/8) to its opposite in half a cycle. */
+  inline T settledTriangle() const {
+    T t = phase_ - T(0.5) * inc_;
+    t -= std::floor(t);
+    const bool falling = t >= T(0.5);
+    if (falling) t -= T(0.5);
+    const T y = T(8.0) - T(8.994824) * std::exp(-T(0.5) * t);
+    return falling ? -y : y;
+  }
   T sr_ = T(48000.0), inc_ = T(0.0), phase_ = T(0.0), tri_ = T(0.0);
+  T triPhase_ = -T(1.0); // where the last triangle() left the phase, or none
 };
 
 /** Oscillator in float, the form every plugin written before the templates
@@ -1181,7 +1359,7 @@ public:
    *  rate made both coefficients above 1, and the envelope grew without
    *  bound). Call setTimes() after it: the coefficients are worked out
    *  there, from this rate. */
-  void setSampleRate(T sr) { sr_ = sr > T(1.0) ? sr : T(48000.0); }
+  void setSampleRate(T sr) { sr_ = ::sonore::detail::usableSampleRate(sr); }
   /** Attack and release time constants in ms, each floored at 0.01. Until
    *  this is called both are instant and process() returns |x|. Two exp()
    *  per call. */
@@ -1211,6 +1389,22 @@ private:
  *  uses; EnvFollowerT<double> is the same processor in double. */
 using EnvFollower = EnvFollowerT<float>;
 
+/** The fraction of the way still left after one sample of towardsSustain(), at
+ *  `sampleRate` Hz: a 5 ms time constant. */
+inline float sustainGlide(float sampleRate) { return std::exp(-1.0f / (0.005f * sampleRate)); }
+
+/**
+ * A held envelope's next level, on its way to a sustain somebody is turning.
+ *
+ * It was wherever the knob was from one sample to the next, and the knob is
+ * heard once a block: a click a block for as long as it moved. `keep` is
+ * sustainGlide(); it lands exactly, and stays.
+ */
+inline float towardsSustain(float level, float sustain, float keep) {
+  const float left = level - sustain;
+  return std::fabs(left) < 1e-4f ? sustain : sustain + left * keep;
+}
+
 /** ADSR in seconds, exponential-ish segments. Drives one voice's amplitude. */
 class ADSR {
 public:
@@ -1232,11 +1426,12 @@ public:
   /** Sample rate in Hz (48 kHz if not above 1). The segments are worked out
    *  again, so this may come before or after setParameters(). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     updateCoefficients();
   }
   /** New settings, from the next sample, mid-note too: a segment already
-   *  running carries on at its new rate, toward the new sustain. Two exp()
+   *  running carries on at its new rate, toward the new sustain, and a note
+   *  already held at the old one glides there in a few milliseconds. Three exp()
    *  per call, so once per block rather than per sample. */
   void setParameters(const Parameters& p) {
     p_ = p;
@@ -1277,7 +1472,7 @@ public:
         break;
       }
       case Sustain:
-        level_ = p_.sustain;
+        level_ = towardsSustain(level_, p_.sustain, sustainK_);
         break;
       case Release: {
         level_ *= releaseK_;
@@ -1309,12 +1504,13 @@ private:
     attackStep_ = 1.0f / (p_.attack > 1e-4f ? p_.attack * sr_ : 1.0f);
     decayK_ = std::exp(-kDecay60 / (p_.decay > 1e-4f ? p_.decay * sr_ : 1.0f));
     releaseK_ = std::exp(-kDecay60 / (p_.release > 1e-4f ? p_.release * sr_ : 1.0f));
+    sustainK_ = sustainGlide(sr_);
   }
 
   Stage stage_ = Idle;
   float sr_ = 48000.0f, level_ = 0.0f;
   Parameters p_{};
-  float attackStep_ = 0.0f, decayK_ = 0.0f, releaseK_ = 0.0f;
+  float attackStep_ = 0.0f, decayK_ = 0.0f, releaseK_ = 0.0f, sustainK_ = 0.0f;
 };
 
 /** Feed-forward compressor with a peak detector, soft knee and makeup.
@@ -1337,24 +1533,28 @@ public:
    *  works the detector's attack and release out again for it (10 ms and
    *  100 ms unless set). */
   void setSampleRate(T sr) {
-    sr_ = sr > T(1.0) ? sr : T(48000.0);
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     env_.setSampleRate(sr_);
     env_.setTimes(attackMs_, releaseMs_);
+    threshold_.setSampleRate(sr_);
+    slope_.setSampleRate(sr_);
+    makeup_.setSampleRate(sr_);
   }
-  /** Threshold in dBFS: where the knee is centred. */
-  void setThreshold(T db) {
-    thresholdDb_ = db;
-    refreshQuiet();
-  }
+  /** Threshold in dBFS: where the knee is centred. Threshold, ratio and
+   *  makeup glide once audio runs (see Glide), as in the other compressors:
+   *  moved in one sample, each stepped the gain, a click. */
+  void setThreshold(T db) { move(threshold_, db); }
   /** Ratio, n:1 above the threshold; under 1 is taken as 1, no compression,
    *  and so is a NaN, which the old `ratio < 1` test let through: every gain
    *  above the knee came out NaN, and so did the output. There is no
-   *  infinite setting: a very large ratio is a limiter's curve. */
-  void setRatio(T ratio) { ratio_ = ratio >= T(1.0) ? ratio : T(1.0); }
+   *  infinite setting: a very large ratio is a limiter's curve. Glides as
+   *  its slope, 1/n - 1. */
+  void setRatio(T ratio) { move(slope_, ratio >= T(1.0) ? T(1.0) / ratio - T(1.0) : T(0.0)); }
   /** Knee width in dB, centred on the threshold (half below, half above);
-   *  0 is a hard knee, a negative width is taken as 0. */
+   *  0 is a hard knee, a negative width is taken as 0, and so is one that is
+   *  not a finite number: an infinite knee put NaN on every sample. */
   void setKnee(T db) {
-    kneeDb_ = db < T(0.0) ? T(0.0) : db;
+    kneeDb_ = db > T(0.0) && std::isfinite(db) ? db : T(0.0);
     refreshQuiet();
   }
   /** The detector's attack time constant in ms (floored at 0.01). Two exp()
@@ -1363,16 +1563,24 @@ public:
   /** The detector's release time constant in ms (floored at 0.01). Two
    *  exp() per call. */
   void setRelease(T ms) { releaseMs_ = ms; env_.setTimes(attackMs_, releaseMs_); }
-  /** Gain after the compression, in dB, applied to every sample. */
-  void setMakeup(T db) {
-    makeupDb_ = db;
+  /** Gain after the compression, in dB, applied to every sample. Glides once
+   *  audio runs. */
+  void setMakeup(T db) { move(makeup_, db); }
+  /** Clear the detector and the reported gain reduction, and land the glides;
+   *  the settings stay. */
+  void reset() {
+    env_.reset();
+    grDb_ = T(0.0);
+    threshold_.snap();
+    slope_.snap();
+    makeup_.snap();
+    moving_ = true;
     refreshQuiet();
   }
-  /** Clear the detector and the reported gain reduction; the settings stay. */
-  void reset() { env_.reset(); grDb_ = T(0.0); }
 
   /** Compute the gain for this sample from a (possibly external) detector input. */
   inline T computeGain(T detector) {
+    if (moving_) glide();
     const T level = env_.process(detector);
     // Below where the knee starts the reduction is exactly zero and the gain
     // is the makeup, a constant: a log and a pow every sample, for nothing,
@@ -1382,17 +1590,17 @@ public:
       return quietGain_;
     }
     const T levelDb = gainToDbT(level);
-    const T over = levelDb - thresholdDb_;
+    const T over = levelDb - threshold_.now;
     T grDb = T(0.0);
     if (kneeDb_ > T(0.0) && over > -kneeDb_ * T(0.5) && over < kneeDb_ * T(0.5)) {
       // Quadratic soft knee across the transition band.
       const T t = over + kneeDb_ * T(0.5);
-      grDb = (T(1.0) / ratio_ - T(1.0)) * (t * t) / (T(2.0) * kneeDb_);
+      grDb = slope_.now * (t * t) / (T(2.0) * kneeDb_);
     } else if (over > T(0.0)) {
-      grDb = (T(1.0) / ratio_ - T(1.0)) * over;
+      grDb = slope_.now * over;
     }
     grDb_ = grDb;
-    return dbToGainT(grDb + makeupDb_);
+    return dbToGainT(grDb + makeup_.now);
   }
   /** One sample, compressed by its own level: x times computeGain(x). For a
    *  sidechain, or one gain for linked channels, call computeGain() with the
@@ -1405,15 +1613,33 @@ public:
 
 private:
   T sr_ = T(48000.0);
-  T thresholdDb_ = -T(18.0), ratio_ = T(4.0), kneeDb_ = T(6.0);
-  T attackMs_ = T(10.0), releaseMs_ = T(100.0), makeupDb_ = T(0.0), grDb_ = T(0.0);
+  GlideT<T> threshold_{-T(18.0), -T(18.0)}, makeup_{T(0.0), T(0.0)}; // dB
+  GlideT<T> slope_{-T(0.75), -T(0.75)}; // 1/ratio - 1, at the default 4:1
+  T kneeDb_ = T(6.0);
+  T attackMs_ = T(10.0), releaseMs_ = T(100.0), grDb_ = T(0.0);
   /** The level under which the knee has not begun, a hair inside it so the
    *  shortcut never claims a sample the curve would have touched, and the
    *  gain there. */
   T quietBelow_ = T(0.0), quietGain_ = T(1.0);
   void refreshQuiet() {
-    quietBelow_ = dbToGainT(thresholdDb_ - kneeDb_ * T(0.5)) * T(0.9999);
-    quietGain_ = dbToGainT(T(0.0) + makeupDb_);
+    quietBelow_ = dbToGainT(threshold_.now - kneeDb_ * T(0.5)) * T(0.9999);
+    quietGain_ = dbToGainT(T(0.0) + makeup_.now);
+  }
+  /** A glide has somewhere to go, or has not begun. Once they have all landed
+   *  a sample costs this one test. */
+  bool moving_ = true;
+  void move(GlideT<T>& control, T to) {
+    control.set(to);
+    if (control.now != control.target) moving_ = true;
+    if (!control.running) refreshQuiet();
+  }
+  void glide() {
+    threshold_.next();
+    slope_.next();
+    makeup_.next();
+    refreshQuiet();
+    moving_ = threshold_.now != threshold_.target || slope_.now != slope_.target ||
+              makeup_.now != makeup_.target;
   }
   EnvFollowerT<T> env_;
 };
@@ -1665,7 +1891,9 @@ public:
   void reset() { line_.reset(); }
   /** Delay in samples, which the line holds to 1 .. MaxSamples - 2, and
    *  gain `g`, held to -0.95 .. 0.95: the nearer to +-1, the longer its
-   *  echoes ring. 100 samples and 0.5 until set. */
+   *  echoes ring. Pass a WHOLE number of samples: the read is linear, a
+   *  lowpass at a fraction, and here it is applied on every trip round the
+   *  loop. 100 samples and 0.5 until set. */
   void set(T delaySamples, T g) { d_ = delaySamples; g_ = clampT<T>(g, -T(0.95), T(0.95)); }
   /** One sample through the allpass; returns it. Flat in magnitude once
    *  settled, smeared in time. */
@@ -1690,7 +1918,8 @@ public:
   /** The loop's length in samples (the line holds it to 1 .. MaxSamples - 2),
    *  `feedback` held to 0 .. 0.98 (higher rings longer), and the corner of
    *  the lowpass in the loop, `dampingHz` at sample rate `sr`: the lower it
-   *  is, the faster the highs die. One tan() per call. */
+   *  is, the faster the highs die. Pass a WHOLE number of samples, for the
+   *  reason Allpass gives. One tan() per call. */
   void set(T delaySamples, T feedback, T dampingHz, T sr) {
     d_ = delaySamples;
     fb_ = clampT<T>(feedback, T(0.0), T(0.98));
@@ -1820,7 +2049,7 @@ public:
   /** The glide's length against the rate it runs at. Left alone it is 960
    *  calls: 20 ms at 48 kHz, 5 at 192 -- smoothing either way. */
   void setSampleRate(T sr, T ms = T(20.0)) {
-    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * (sr > T(1.0) ? sr : T(48000.0));
+    const T n = T(0.001) * (ms > T(0.1) ? ms : T(0.1)) * ::sonore::detail::usableSampleRate(sr);
     k_ = T(1.0) - std::exp(-T(1.0) / n);
   }
   /** A new mix GLIDES in once audio is running. It used to land in one
@@ -2036,6 +2265,13 @@ struct VoiceHasParamModWide : std::false_type {};
 template <typename V>
 struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamModWide(0, 0.0f))>>
     : std::true_type {};
+/** Whether a voice manager handed to applyMidi() takes poly aftertouch. A
+ *  plugin's own, not a VoiceManager, may have been written without it. */
+template <typename M, typename = void>
+struct ManagerHasKeyPressure : std::false_type {};
+template <typename M>
+struct ManagerHasKeyPressure<M, std::void_t<decltype(std::declval<M&>().keyPressure(0, 0.0f, 0))>>
+    : std::true_type {};
 } // namespace detail
 
 /**
@@ -2064,11 +2300,13 @@ struct VoiceHasParamModWide<V, std::void_t<decltype(std::declval<V&>().setParamM
  *                                            calls, and where a glide starts.
  *   void setPitchBend(float semitones)       the channel's pitch wheel.
  *   void setTuning(float semitones)          this note's own bend (MPE).
- *   void setPressure(float 0..1)             this note's pressure, or the
- *                                            channel's aftertouch.
+ *   void setPressure(float 0..1)             this note's pressure: its own, or
+ *                                            its channel's aftertouch.
  *   void setBrightness(float 0..1)           this note's timbre (MPE CC 74).
  *   void setModWheel(float 0..1)             CC 1.
- *   void kill()                              silent now: All Sound Off.
+ *   void kill()                              silent now: All Sound Off, a
+ *                                            host's choke of this note, or
+ *                                            reset().
  *   void setParamMod(int param, float amount)
  *                                            a host's offset to parameter
  *                                            `param` for this note alone
@@ -2230,7 +2468,9 @@ public:
    *
    *  `noteId` is the host's name for this note, where it has one (CLAP): kept
    *  with the voice so voiceForNoteId() finds it and drainEndedNotes() can
-   *  say when it is gone. */
+   *  say when it is gone.
+   *
+   *  `velocity` is 0..1 and `channel` 0-based. */
   void noteOn(int note, float velocity, int channel = 0, int32_t noteId = -1) {
     if (mode_ != Mode::Poly) {
       monoNoteOn(note, velocity, channel, noteId);
@@ -2261,22 +2501,29 @@ public:
     }
     start(slot, note, velocity, channel, noteId);
   }
+  /** Not callable with a whole-number velocity. MidiMessage::noteOn() takes
+   *  (channel, note, velocity), and that order here compiled and started the
+   *  channel number as a note, middle C at 60 times full velocity. */
+  template <typename Velocity, typename std::enable_if<std::is_integral<Velocity>::value, int>::type = 0>
+  void noteOn(int, Velocity, int = 0, int32_t = -1) = delete;
 
   /** The voice sounding this key on this channel, or -1.
    *
-   *  Per-note expression is addressed by key AND channel, because that pair is
-   *  what identifies a finger under MPE. Passing kAnyChannel gives the old
-   *  behaviour -- the first voice on that key -- which is right for a keyboard
-   *  that puts everything on one channel and wrong for a controller that does
-   *  not.
+   *  Key AND channel, because that pair is what identifies a finger under
+   *  MPE. kAnyChannel is right for a keyboard that puts everything on one
+   *  channel and wrong for a controller that does not.
+   *
+   *  Not for an event that carries the host's note id, as an expression can:
+   *  that may be about an older note on the same key, still in its release.
+   *  forEachVoiceOf() finds the voices such an event is for.
    *
    *  The NEWEST such voice. A key struck again while its last note is still
    *  in its release tail sounds on two voices, and the first one found was
    *  usually the old tail: the new note's bend and pressure -- and the
    *  sampler's reset of its tuning at the note-on -- went to the voice that
    *  was dying, so the note being played kept whatever bend its voice last
-   *  had and ignored the wheel. Whatever arrives for a key and channel is
-   *  about the note most recently started there. */
+   *  had and ignored the wheel. What arrives for a key and channel, with no
+   *  id, is about the note most recently started there. */
   int voiceForNote(int note, int channel = kAnyChannel) const {
     int found = -1;
     for (int i = 0; i < MaxVoices; ++i)
@@ -2449,6 +2696,13 @@ public:
    * rather than an unimplemented feature.
    */
   void sostenutoPedal(bool down) {
+    // One press can be many messages: a continuous pedal sends its position
+    // all the way down, and wobbles while it is held. Only the first is the
+    // moment it fell.
+    if (down && sostenutoDown_) return;
+    sostenutoDown_ = down;
+    // Mono and Legato pin the key, for the voice to take up while it plays it.
+    for (int h = 0; h < stackSize_; ++h) stack_[h].pinned = down;
     if (down) {
       for (int i = 0; i < MaxVoices; ++i)
         if (held_[i] && voices_[i].isActive()) sostenuto_[i] = true;
@@ -2466,7 +2720,9 @@ public:
 
   /** Release everything, pedals included. This is what CC 123 and a panic
    *  button mean: a voice still sounding afterwards because a pedal was down
-   *  is the exact failure the user pressed the button to stop. */
+   *  is the exact failure the user pressed the button to stop. The pedals
+   *  themselves stay where the feet have them, for the notes played next;
+   *  reset() lets them up. */
   void allNotesOff() {
     // A held key the line was not playing will never sound now. The one it
     // was playing ends with its release, as any note does.
@@ -2481,9 +2737,34 @@ public:
     }
   }
 
-  /** Silence now, CC 120 and a host's choke: what allNotesOff() does, and a
-   *  voice with kill() is stopped outright rather than left to its release.
-   *  Through the steal fade either way, so silence arrives without a click. */
+  /**
+   * Start over: what a DSP calls from its prepare() and its reset().
+   *
+   * Every voice with kill() is silent at once, any other is released, no key
+   * is down, both pedals are up and no steal is still fading out.
+   * allNotesOff() is not enough here: it leaves the pedals down, and a host
+   * that resets a plugin may never send their release. Every note played
+   * afterwards was then held for good.
+   *
+   * What a host does not send again is kept: the wheels and the aftertouch.
+   * So are the settings: mode, polyphony, bend range.
+   */
+  void reset() {
+    if constexpr (detail::VoiceHasKill<VoiceType>::value) {
+      for (int i = 0; i < MaxVoices; ++i) {
+        voices_[i].kill();
+        released_[i] = true; // there is no release left to start
+      }
+    }
+    allNotesOff();
+    sustainDown_ = false;
+    sostenutoDown_ = false;
+    for (int i = 0; i < MaxVoices; ++i) tailPos_[i] = tailLen_[i] = 0;
+  }
+
+  /** Silence now, CC 120 and a host's choke of every note: what allNotesOff()
+   *  does, and a voice with kill() is stopped outright rather than left to its
+   *  release, through the steal fade, so silence arrives without a click. */
   void allSoundOff() {
     if constexpr (detail::VoiceHasKill<VoiceType>::value) {
       for (int i = 0; i < MaxVoices; ++i)
@@ -2495,9 +2776,38 @@ public:
     allNotesOff();
   }
 
+  /** Silence one note now, a host's choke: a closed hi-hat cutting the open
+   *  one. Every voice on the key and channel, in its release or held by a
+   *  pedal too, and with a `noteId` only the one of that name (or of none).
+   *  Stopped as allSoundOff() stops all: a voice with kill() outright, any
+   *  other through its release. In Mono and Legato the line goes back to a
+   *  key still down, as when a key comes up. */
+  void choke(int note, int channel = kAnyChannel, int32_t noteId = -1) {
+    auto chosen = [&](int n, int c, int32_t id) {
+      return n == note && (channel == kAnyChannel || c == channel) && (noteId < 0 || id < 0 || id == noteId);
+    };
+    bool down = false; // in the Mono and Legato stack, empty in Poly
+    for (int h = 0; h < stackSize_; ++h)
+      if (chosen(stack_[h].note, stack_[h].channel, stack_[h].noteId)) down = true;
+    if (down) monoNoteOff(note, channel);
+    for (int i = 0; i < MaxVoices; ++i) {
+      if (!voices_[i].isActive() || !chosen(notes_[i], channels_[i], noteIds_[i])) continue;
+      held_[i] = false;
+      sostenuto_[i] = false;
+      if constexpr (detail::VoiceHasKill<VoiceType>::value) {
+        fadeOut(i);
+        voices_[i].kill();
+        pedalHeld_[i] = false;
+        released_[i] = true;
+      } else {
+        releaseSlot(i);
+      }
+    }
+  }
+
   /** The pitch wheel, in semitones, for one channel or for all of them. Voices
    *  with setPitchBend() hear it now, and a note started later on that channel
-   *  starts bent. */
+   *  (or a Legato line come to it) starts bent. */
   void pitchBend(float semitones, int channel = kAnyChannel) {
     for (int c = 0; c < 16; ++c)
       if (channel == kAnyChannel || channel == c) bend_[c] = semitones;
@@ -2516,15 +2826,79 @@ public:
   float pitchBendRange() const { return bendRange_; }
 
   /** Channel aftertouch, 0 .. 1, to the voices on that channel that have
-   *  setPressure(). */
+   *  setPressure(), and to a note started later on it: under a key pressed
+   *  and held, or an automation lane that has come to rest, no other message
+   *  comes. */
   void channelPressure(float pressure, int channel = kAnyChannel) {
     if constexpr (detail::VoiceHasPressure<VoiceType>::value) {
+      // The first press says there is aftertouch at all, none so far on the
+      // other channels. Before it a new note is told of no pressure: the
+      // voice may start at one of its own, or the DSP drive setPressure()
+      // itself. A 0 is not one: a DAW's stop sends that (CC 121).
+      for (int c = 0; c < 16; ++c) {
+        if (pressure_[c] < 0.0f && pressure > 0.0f) pressure_[c] = 0.0f;
+        if ((channel == kAnyChannel || channel == c) && pressure_[c] >= 0.0f) pressure_[c] = pressure;
+      }
+      // It replaces what poly aftertouch gave the keys held on the channel.
+      for (int h = 0; h < stackSize_; ++h)
+        if (stack_[h].hasExpr[kHeldPressure] && (channel == kAnyChannel || stack_[h].channel == channel))
+          stack_[h].expr[kHeldPressure] = pressure;
       for (int i = 0; i < MaxVoices; ++i)
         if (voices_[i].isActive() && (channel == kAnyChannel || channels_[i] == channel))
           voices_[i].setPressure(pressure);
     } else {
       (void) pressure;
       (void) channel;
+    }
+  }
+
+  /** Poly aftertouch, 0 .. 1: how hard one key is pressed, to the note most
+   *  recently started on it and that channel, through the voice's
+   *  setPressure(). Kept with a held key in Mono and Legato, as
+   *  noteExpression() has it. Returns false, with nothing done, for a voice
+   *  without setPressure(). */
+  bool keyPressure(int note, float pressure, int channel) {
+    if constexpr (detail::VoiceHasPressure<VoiceType>::value) {
+      // As channelPressure(): the first press says there is aftertouch, so
+      // a note started later on this one's voice is not left with it.
+      if (pressure > 0.0f) {
+        keysPressed_ = true;
+        for (float& p : pressure_)
+          if (p < 0.0f) p = 0.0f;
+      }
+      NoteExpressionBuffer::Entry e;
+      e.key = (int16_t) note;
+      e.channel = (int16_t) channel;
+      e.expression = kExprPressure;
+      e.value = pressure;
+      noteExpression(e);
+      return true;
+    } else {
+      (void) note;
+      (void) pressure;
+      (void) channel;
+      return false;
+    }
+  }
+
+  /**
+   * One note's expression, to the voices it addresses (forEachVoiceOf())
+   * through applyExpressionTo(): what applyExpression() calls.
+   *
+   * In Mono and Legato a held key's tuning, pressure and brightness are kept
+   * with it too, sounding or not, and the line plays with them whenever it
+   * comes to that key: going back to one is not an event the controller sends
+   * anything for.
+   */
+  void noteExpression(const NoteExpressionBuffer::Entry& e) {
+    forEachVoiceOf(e.noteId, e.key, e.channel, [&](int i) { applyExpressionTo(voices_[i], e); });
+    for (int h = 0; h < stackSize_; ++h) {
+      if (!heldAddressed(stack_[h], e.noteId, e.key, e.channel)) continue;
+      for (int k = 0; k < kHeldExprs; ++k)
+        if (e.expression == kHeldExpr[k]) {
+          stack_[h].hasExpr[k] = true;
+          stack_[h].expr[k] = e.value;
+        }
     }
   }
 
@@ -2669,11 +3043,30 @@ public:
   /** Hand every note that has finished since the last call to `f(EndedNote)`
    *  and forget them: voices whose release ran out, and notes a steal or All
    *  Sound Off cut short. A CLAP host needs to hear this (note end) to stop
-   *  modulating a voice that is gone. The last 64 are kept. */
+   *  modulating a voice that is gone.
+   *
+   *  A note with no id is known by its key, so one whose key plays again is
+   *  left out: its end would read as the end of the new note, whose own is
+   *  reported when it comes. So is one whose key plays again under the same
+   *  id, which a host may use again once it has let the note go.
+   *
+   *  At most `most` of them; the rest stay for the next call. Between calls
+   *  there is room for every voice to end twice, and never less than 64;
+   *  past that the newest are lost. */
   template <typename F>
-  void drainEndedNotes(F&& f) {
-    for (int i = 0; i < endedCount_; ++i) f(ended_[i]);
-    endedCount_ = 0;
+  void drainEndedNotes(F&& f, int most = kMaxEnded) {
+    int kept = 0;
+    for (int i = 0; i < endedCount_; ++i) {
+      EndedNote e = ended_[i];
+      if (playsAgain(e)) continue;
+      if (most > 0) {
+        --most;
+        f(e);
+      } else {
+        ended_[kept++] = e;
+      }
+    }
+    endedCount_ = kept;
   }
   /** Notes have ended since drainEndedNotes() last ran: a check cheap enough
    *  for every sample. */
@@ -2681,6 +3074,10 @@ public:
 
 private:
   void start(int slot, int note, float velocity, int channel, int32_t noteId) {
+    // The voice's last note fell silent since the last render, which is where
+    // that is noticed: a gate-style note-off, or a kill(), and this note on
+    // the same frame. Said now, before its name is gone.
+    if (sounding_[slot]) noteEnded(slot, false);
     notes_[slot] = note;
     channels_[slot] = channel;
     noteIds_[slot] = noteId;
@@ -2693,9 +3090,20 @@ private:
     sostenuto_[slot] = false;
     sounding_[slot] = true;
     voices_[slot].noteOn(note, velocity);
-    if constexpr (detail::VoiceHasPitchBend<VoiceType>::value)
-      voices_[slot].setPitchBend(channel >= 0 && channel < 16 ? bend_[channel] : 0.0f);
+    takeChannel(slot);
     if constexpr (detail::VoiceHasModWheel<VoiceType>::value) voices_[slot].setModWheel(modWheel_);
+  }
+
+  /** The wheel and the aftertouch of the voice's channel, on a note that has
+   *  just come to it. Under MPE the aftertouch is the note's expression. */
+  void takeChannel(int slot) {
+    const int channel = channels_[slot];
+    const bool known = channel >= 0 && channel < 16;
+    if constexpr (detail::VoiceHasPitchBend<VoiceType>::value)
+      voices_[slot].setPitchBend(known ? bend_[channel] : 0.0f);
+    if constexpr (detail::VoiceHasPressure<VoiceType>::value)
+      if (!mpe_ && known && pressure_[channel] >= 0.0f) voices_[slot].setPressure(pressure_[channel]);
+    (void) known;
   }
 
   struct Held; // a key held in Mono or Legato; below
@@ -2707,6 +3115,24 @@ private:
     } else {
       (void) slot;
       (void) h;
+    }
+  }
+
+  /** A held key's own bend, pressure and brightness back on the voice. After
+   *  legatoTo() (`slid`), which leaves those of the finger the line came
+   *  from, a bend or a pressure this one never sent goes to nothing under MPE.
+   *  Not a brightness, which has no neutral value; and not without MPE, where
+   *  the DSP may be driving them -- but for a pressure once poly aftertouch
+   *  has come: the last key's own, which gives way to this one's channel's. */
+  void replayHeldExpression(int slot, const Held& h, bool slid) {
+    for (int k = 0; k < kHeldExprs; ++k) {
+      const bool keysPress = !mpe_ && keysPressed_ && k == kHeldPressure;
+      if (!h.hasExpr[k] && !(slid && ((mpe_ && kHeldExpr[k] != kExprBrightness) || keysPress))) continue;
+      NoteExpressionBuffer::Entry e;
+      e.expression = kHeldExpr[k];
+      e.value = h.hasExpr[k] ? h.expr[k] : 0.0f;
+      if (!h.hasExpr[k] && keysPress && h.channel >= 0 && h.channel < 16) e.value = pressure_[h.channel];
+      applyExpressionTo(voices_[slot], e);
     }
   }
 
@@ -2724,7 +3150,7 @@ private:
     if (!voices_[slot].isActive()) return;
     fadeOut(slot);
     sounding_[slot] = false;
-    noteEnded(slot);
+    noteEnded(slot, false);
   }
 
   /** Render the voice's next fadeLength_ samples into its tail, faded to
@@ -2778,11 +3204,14 @@ private:
                   detail::VoiceRendersBlock<VoiceType>::value;
   }
 
-  void noteEnded(int i) {
+  /** `silent`: the voice ran out, rather than being taken for another note. */
+  void noteEnded(int i, bool silent = true) {
     // In Mono and Legato a voice can fall silent under a key still down (a
     // one-shot, an envelope run out). Its note is reported now, and the key
-    // remembers that, so its coming up does not report it again.
-    if (mode_ != Mode::Poly && i == 0)
+    // remembers that, so its coming up does not report it again. A note the
+    // voice is taken from has no key down: one that matches it is the same
+    // key struck again, whose own end is still to come.
+    if (silent && mode_ != Mode::Poly && i == 0)
       for (int r = 0; r < stackSize_; ++r)
         if (stack_[r].note == notes_[0] && stack_[r].channel == channels_[0] && stack_[r].noteId == noteIds_[0])
           stack_[r].ended = true;
@@ -2792,6 +3221,22 @@ private:
     ended_[endedCount_].channel = channels_[i];
     ended_[endedCount_].noteId = noteIds_[i];
     ++endedCount_;
+  }
+
+  /** Whether the key of an ended note has a note on it again that its end
+   *  would be taken for -- any, where it had no id, else one with the same
+   *  id: one sounding, or in Mono and Legato a key down that the line is not
+   *  playing. */
+  bool playsAgain(const EndedNote& e) const {
+    for (int i = 0; i < MaxVoices; ++i)
+      if (voices_[i].isActive() && notes_[i] == e.note && channels_[i] == e.channel &&
+          noteIds_[i] != kNameReported && (e.noteId < 0 || noteIds_[i] == e.noteId))
+        return true;
+    for (int h = 0; h < stackSize_; ++h)
+      if (!stack_[h].ended && stack_[h].note == e.note && stack_[h].channel == e.channel &&
+          (e.noteId < 0 || stack_[h].noteId == e.noteId))
+        return true;
+    return false;
   }
 
   /**
@@ -2842,15 +3287,22 @@ private:
   /** How many per-note offsets a held key keeps: none for a voice that takes
    *  no modulation. */
   static constexpr int kHeldMods = detail::VoiceHasParamMod<VoiceType>::value ? 8 : 1;
+  /** The expression a held key keeps: what applyExpressionTo() hands on. */
+  static constexpr int kHeldExprs = 3;
+  static constexpr uint8_t kHeldExpr[kHeldExprs] = {kExprTuning, kExprPressure, kExprBrightness};
+  static constexpr int kHeldPressure = 1; ///< kExprPressure's place in it
 
-  /** One key held in Mono or Legato, as it was struck, and the host's latest
-   *  offsets for it. */
+  /** One key held in Mono or Legato, as it was struck, and the latest offsets
+   *  and expression it was given. */
   struct Held {
     int note;                   ///< the key
     float velocity;             ///< as it was struck, 0 .. 1
     int channel;                ///< 0-based
     int32_t noteId;             ///< the host's name for the note, or -1
     bool ended;                 ///< its note already ended, the key still down
+    bool pinned;                ///< it was down when the sostenuto pedal fell
+    bool hasExpr[kHeldExprs];   ///< whether each of these was ever sent
+    float expr[kHeldExprs];     ///< and its value: kHeldExpr's, in that order
     int numMods;                ///< how many offsets are kept below
     int modParam[kHeldMods];    ///< each kept offset's parameter
     float modAmount[kHeldMods]; ///< and its amount
@@ -2944,6 +3396,12 @@ private:
   }
 
   void monoNoteOn(int note, float velocity, int channel, int32_t noteId) {
+    // A voice that fell silent under its key since the last render, noticed
+    // while the stack still has that key and not the new strike of it.
+    if (sounding_[0] && !voices_[0].isActive()) {
+      sounding_[0] = false;
+      noteEnded(0);
+    }
     // Overlapping: another key was still down when this one came. That, and
     // not the timing, is what legato means.
     const bool overlapping = stackSize_ > 0;
@@ -2995,7 +3453,8 @@ private:
     bool slid = false;
     if constexpr (detail::VoiceHasLegato<VoiceType>::value) {
       if (mode_ == Mode::Legato && overlapping && voices_[0].isActive() && !released_[0]) {
-        if (!leavingHeld) noteEnded(0); // the host's note is over, though the sound carries on
+        if (!leavingHeld) noteEnded(0, false); // the host's note is over, though the sound carries on
+        const bool sameChannel = channels_[0] == target.channel;
         notes_[0] = target.note;
         channels_[0] = target.channel;
         noteIds_[0] = name;
@@ -3003,6 +3462,7 @@ private:
         pedalHeld_[0] = false;
         sounding_[0] = true;
         voices_[0].legatoTo(target.note, target.velocity);
+        if (!sameChannel) takeChannel(0);
         slid = true;
       }
     }
@@ -3015,10 +3475,14 @@ private:
       }
       start(0, target.note, target.velocity, target.channel, name);
     }
+    // Pinned by its key, not by the voice: a key struck after the pedal fell
+    // is not, though the voice it slides was; one gone back to still is.
+    sostenuto_[0] = target.pinned;
+    replayHeldExpression(0, target, slid);
     if (!target.ended) replayHeldMods(0, target);
   }
 
-  static constexpr int kMaxEnded = 64;
+  static constexpr int kMaxEnded = 2 * MaxVoices + kMaxHeldNotes > 64 ? 2 * MaxVoices + kMaxHeldNotes : 64;
   /** The name a voice plays under when its note was reported ended while its
    *  key stayed down: not the host's any more, and never reported again. */
   static constexpr int32_t kNameReported = -2;
@@ -3043,6 +3507,7 @@ private:
   /** Was active at the last render: how a note ending is noticed. */
   bool sounding_[MaxVoices] = {false};
   bool sustainDown_ = false;
+  bool sostenutoDown_ = false;
 
   Mode mode_ = Mode::Poly;
   NotePriority priority_ = NotePriority::Last;
@@ -3054,6 +3519,10 @@ private:
   float bend_[16] = {};
   float bendRange_ = 2.0f;
   float modWheel_ = 0.0f;
+  /** Each channel's aftertouch; -1 until one arrives on any of them. */
+  float pressure_[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  /** Poly aftertouch has come: a voice's pressure can be its key's own. */
+  bool keysPressed_ = false;
 
   // The steal fades: each slot's last notes, faded, playing out. Room for
   // them only where the manager can render a voice: one it cannot (the
@@ -3079,7 +3548,11 @@ private:
  *
  * The pedals are MIDI's, not any one synth's, and the numbers are easy to get
  * subtly wrong: CC 64 is down at 64 and above rather than at 127, and CC 123
- * is All Notes Off while CC 120 is All Sound Off. Written twice -- once in a
+ * is All Notes Off while CC 120 is All Sound Off. CC 121, Reset All
+ * Controllers, lets both pedals up (applyMidi() also centres the wheels), and
+ * the mode messages, CC 124 to 127, end every note as MIDI 1.0 says they do.
+ * A DAW sends 121 when it stops or loops; ignored, a pedal down at the stop
+ * held every note of the next pass. Written twice -- once in a
  * synth and once in a sampler -- those details drift apart, and the way that
  * shows up is one instrument in a project holding notes the other does not.
  *
@@ -3098,7 +3571,15 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
       voices.allSoundOff();
       return true;
     case 123: // All Notes Off: released, tails and all
+    case 124: // ...and so are omni off, omni on, mono and poly (MIDI 1.0)
+    case 125:
+    case 126:
+    case 127:
       voices.allNotesOff();
+      return true;
+    case 121: // Reset All Controllers: the pedals up (RP-015)
+      voices.sustainPedal(false);
+      voices.sostenutoPedal(false);
       return true;
     default: return false;
   }
@@ -3107,8 +3588,10 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
 /**
  * Everything a voice manager takes from MIDI, in one call: notes (with their
  * channel), the pedals and the panic messages, the pitch wheel at the
- * manager's bend range, channel pressure and the mod wheel. Returns true if
- * the message was one of them.
+ * manager's bend range, channel and poly aftertouch and the mod wheel.
+ * Returns true if the message was one of them. Poly aftertouch is left for the
+ * DSP, and false returned, where the voice has no setPressure() or a voice
+ * manager of the plugin's own has no keyPressure().
  *
  * Written once here because each synth used to write it again, and each one
  * got a different part of it wrong: a note-on at velocity 0 that is really a
@@ -3118,8 +3601,18 @@ inline bool applyPedals(VoiceManagerType& voices, const MidiMessage& m) {
  */
 template <typename VoiceManagerType>
 inline bool applyMidi(VoiceManagerType& voices, const MidiMessage& m, int32_t noteId = -1) {
-  if (applyPedals(voices, m)) return true;
   const int channel = m.getChannel() - 1;
+  if (m.isController() && m.getControllerNumber() == 121) {
+    // Reset All Controllers, as RP-015 has it: the mod wheel down, and the
+    // channel's wheel centred and pressure let go, then the pedals up
+    // (applyPedals). A wheel left bent at a DAW's stop stayed bent.
+    voices.modWheel(0.0f);
+    if (!voices.isMpe()) {
+      voices.pitchBend(0.0f, channel);
+      voices.channelPressure(0.0f, channel);
+    }
+  }
+  if (applyPedals(voices, m)) return true;
   if (m.isNoteOn()) { // velocity 0 is a note-off, and isNoteOn() says so
     voices.noteOn(m.getNoteNumber(), m.getFloatVelocity(), channel, noteId);
     return true;
@@ -3145,6 +3638,9 @@ inline bool applyMidi(VoiceManagerType& voices, const MidiMessage& m, int32_t no
     voices.channelPressure((float) m.getChannelPressureValue() / 127.0f, channel);
     return true;
   }
+  if constexpr (detail::ManagerHasKeyPressure<VoiceManagerType>::value)
+    if (m.isPolyPressure())
+      return voices.keyPressure(m.getNoteNumber(), (float) m.getPolyPressureValue() / 127.0f, channel);
   return false;
 }
 
@@ -3178,7 +3674,7 @@ inline void applyExpressionTo(VoiceType& voice, const NoteExpressionBuffer::Entr
  *  key every note on the channel. */
 template <typename VoiceManagerType>
 inline void applyExpression(VoiceManagerType& voices, const NoteExpressionBuffer::Entry& e) {
-  voices.forEachVoiceOf(e.noteId, e.key, e.channel, [&](int i) { applyExpressionTo(voices.voice(i), e); });
+  voices.noteExpression(e);
 }
 
 /**
@@ -3202,13 +3698,33 @@ inline void applyParamMod(VoiceManagerType& voices, const ParamModBuffer::Entry&
  * `samplePosition`: what a wrapper tells a host that wants to know (CLAP's
  * NOTE_END). renderVoices() does this itself; a DSP that renders its voices
  * by hand calls it once per block with `*ctx.endedNotes`, when that is not
- * null.
+ * null. What `out` has no room for waits in the manager for the next block.
  */
 template <typename VoiceManagerType>
 inline void reportEndedNotes(VoiceManagerType& voices, NoteIdBuffer& out, int samplePosition) {
-  voices.drainEndedNotes([&](const typename VoiceManagerType::EndedNote& e) {
-    out.add(samplePosition, e.note, e.channel, e.noteId);
-  });
+  voices.drainEndedNotes(
+      [&](const typename VoiceManagerType::EndedNote& e) {
+        out.add(samplePosition, e.note, e.channel, e.noteId);
+      },
+      NoteIdBuffer::kMaxEntries - out.getNumEntries());
+}
+
+/**
+ * A host's choke of one note. `event` is taken, and true returned, if it is a
+ * note-off that `chokes` (ProcessContext::chokes, null where the format has
+ * none) says is one: VoiceManager::choke(), and the note is silent now.
+ * renderVoices() does this itself; a DSP that hands its MIDI to the manager
+ * by hand calls it for each event ahead of its own note-off.
+ */
+template <typename VoiceManagerType>
+inline bool applyChoke(VoiceManagerType& voices, const MidiBuffer::Entry& event, NoteIdBuffer* chokes) {
+  const MidiMessage& m = event.getMessage();
+  int32_t noteId = -1;
+  if (!chokes || !m.isNoteOff() ||
+      !chokes->takeAt(event.samplePosition, m.getNoteNumber(), m.getChannel() - 1, &noteId))
+    return false;
+  voices.choke(m.getNoteNumber(), m.getChannel() - 1, noteId);
+  return true;
 }
 
 /**
@@ -3226,7 +3742,8 @@ inline void reportEndedNotes(VoiceManagerType& voices, NoteIdBuffer& out, int sa
  * The host's ids for the block's notes go to the voice manager with their
  * notes (ctx.noteIds), and the notes that end are reported (ctx.endedNotes):
  * a note a steal cut short at the frame of the steal, one whose release ran
- * out at the end of the stretch it ran out in.
+ * out at the end of the stretch it ran out in. A choke of one note
+ * (ctx.chokes) silences it at its frame.
  */
 template <typename VoiceManagerType>
 inline void renderVoices(VoiceManagerType& voices, ProcessContext& ctx) {
@@ -3254,7 +3771,11 @@ inline void renderVoices(VoiceManagerType& voices, ProcessContext& ctx) {
       // modulation and its end can all be addressed by that name.
       const int32_t id =
           ctx.noteIds && m.isNoteOn() ? ctx.noteIds->take(m.getNoteNumber(), m.getChannel() - 1) : -1;
-      applyMidi(voices, m, id);
+      // The end of a note earlier in the block, not yet with the host, would
+      // end the one that starts here on its key, with no id or the same one.
+      if (ctx.endedNotes && m.isNoteOn())
+        ctx.endedNotes->dropReplaced(m.getNoteNumber(), m.getChannel() - 1, id);
+      if (!applyChoke(voices, *event, ctx.chokes)) applyMidi(voices, m, id);
       ++event;
     }
     while (expr != exprEnd && (size_t) expr->samplePosition <= i) {

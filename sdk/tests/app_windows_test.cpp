@@ -24,9 +24,11 @@
 #include "sonore/gfx/splash_screen.h"
 #include "sonore/gfx/system_tray.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -258,6 +260,59 @@ static void testDocumentWindow() {
               content.keys[1].is(KeyPress::Left),
           "a character and a key sent to the frame reach the focused component");
 
+    // ── what the content has no use for, Windows sends back up to the frame ──
+    {
+      static HWND watched = nullptr;
+      static WNDPROC frameProc = nullptr, childProc = nullptr;
+      static int menusAsked = 0, sideways = 0;
+      const WNDPROC watch = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (m == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU) { // not opened: it would wait for somebody
+          ++menusAsked;
+          return 0;
+        }
+        if (m == WM_MOUSEHWHEEL && h == watched) ++sideways;
+        return CallWindowProcW(h == watched ? frameProc : childProc, h, m, wp, lp);
+      };
+      watched = frame;
+      const HWND inside = (HWND) w.getContentHandle();
+      frameProc = (WNDPROC) GetWindowLongPtrW(frame, GWLP_WNDPROC);
+      childProc = (WNDPROC) GetWindowLongPtrW(inside, GWLP_WNDPROC);
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) watch);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) watch);
+      // It went down again and up again until the stack ended.
+      SendMessageW(inside, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+      check(sideways == 1, "a sideways wheel over the content passes the frame once");
+
+      MouseRouter* router = w.getPeer().router();
+      router->setFocus(nullptr);
+      int taken = 0;
+      router->onUnhandledKey = [&](const KeyPress& k) {
+        if (!k.altDown || k.character != 'f') return false;
+        ++taken;
+        return true;
+      };
+      BYTE keys[256], saved[256];
+      GetKeyboardState(keys);
+      std::memcpy(saved, keys, sizeof(keys));
+      keys[VK_MENU] = keys[VK_LMENU] = 0x80;
+      SetKeyboardState(keys);
+      const LPARAM alt = (LPARAM) 1 << 29;
+      const auto altWith = [&](char key, char types) {
+        SendMessageW(frame, WM_SYSKEYDOWN, (WPARAM) key, alt);
+        SendMessageW(frame, WM_SYSCHAR, (WPARAM) types, alt);
+      };
+      altWith('F', 'f');
+      check(taken == 1 && menusAsked == 0, "Alt+F, a shortcut of the program's, asks Windows for no menu");
+      altWith('G', 'g');
+      check(menusAsked == 1, "Alt+G, which is nobody's, does");
+      altWith(VK_SPACE, ' ');
+      check(menusAsked == 2, "and Alt+Space asks for the window's, once");
+      SetKeyboardState(saved);
+      router->onUnhandledKey = nullptr;
+      SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR) frameProc);
+      SetWindowLongPtrW(inside, GWLP_WNDPROC, (LONG_PTR) childProc);
+    }
+
     // ── title, always on top, alpha ──
     w.setName("Renamed window");
     wchar_t text[64] = {0};
@@ -346,6 +401,36 @@ static void testDocumentWindow() {
       check(lf && (GetWindowLongPtrW(lf, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 && later.isAlwaysOnTop(),
             "asked for while hidden, the window is on top once it shows");
       later.setVisible(false);
+    }
+    {
+      // A new frame, which another title bar or other buttons need, for a
+      // window that is not at a size of its own just now.
+      DocumentWindow again("Remade", Colour(20, 20, 24), DocumentWindow::allButtons);
+      again.setResizable(true, false);
+      again.setWindowBounds(Rect(100, 100, 400, 300));
+      again.setVisible(true);
+      const auto home = [&again](const char* what) {
+        const Rect b = again.getWindowBounds();
+        const bool there = approx(b.x, 100) && approx(b.y, 100) && approx(b.w, 400) && approx(b.h, 300);
+        if (!there) std::printf("  at %g,%g %gx%g\n", b.x, b.y, b.w, b.h);
+        check(there, what);
+      };
+      home("where it was put");
+      again.setFullScreen(true);
+      again.setUsingNativeTitleBar(false);
+      check(again.isFullScreen() && again.getWindowBounds().w > 600.0f, "maximised, and still so with another title bar");
+      again.setFullScreen(false);
+      home("it goes back to the size it had");
+      again.setMinimised(true);
+      again.setUsingNativeTitleBar(true);
+      check(again.isMinimised() && again.isWindowVisible(), "minimised, and still so");
+      again.setMinimised(false);
+      home("and not to where Windows keeps minimised ones");
+      again.setKioskMode(true);
+      again.setUsingNativeTitleBar(false);
+      check(again.isKioskMode(), "the whole screen, and still so");
+      again.setKioskMode(false);
+      home("and back from that");
     }
     w.setKioskMode(true);
     {
@@ -670,7 +755,10 @@ struct Job : ThreadWithProgressWindow {
   bool runEndedAtComplete = false;
   std::vector<int>* scratch = new std::vector<int>(64, 0); // what run() uses, freed with the job
 
-  ~Job() override { delete scratch; }
+  ~Job() override {
+    stopThread(); // run() uses scratch
+    delete scratch;
+  }
 
   void run() override {
     work();
@@ -806,6 +894,43 @@ static void testProgressWindow() {
     check(deleted && ended, "a job given up on and deleting itself in threadComplete had finished run()");
   }
   {
+    // Deleted while runThread() waits for it, as closing the program's window
+    // does. It waited on for an answer nobody was left to give.
+    Job* job = new Job(100, true, 1000);
+    job->holdAtHalf = true;
+    MessageManager::callAsync([job]() { delete job; });
+    bool stuck = false;
+    std::atomic<bool> back{false};
+    std::thread rescue([&]() {
+      const auto from = Clock::now();
+      while (!back.load() && msSince(from) < 5000) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      if (back.load()) return;
+      stuck = true;
+      MessageManager::getInstance()->stopDispatchLoop();
+    });
+    const bool finished = job->runThread();
+    back = true;
+    rescue.join();
+    check(!finished && !stuck, "runThread returns, with false, when the object is deleted while it waits");
+  }
+  {
+    // stopThread() from the subclass's destructor, a job in the middle: run()
+    // has returned before the members it uses go.
+    Job job(100, true, 1000);
+    job.holdAtHalf = true;
+    job.deafMs = 200;
+    job.launchThread();
+    pumpUntil([&]() { return job.reached.load() >= 50; }, 5000);
+    job.stopThread();
+    check(job.runEnded.load() && !job.isThreadRunning() && job.getProgressWindow() == nullptr,
+          "stopThread waits for run() to return and closes the window");
+    pumpFor(100);
+    check(job.completions == 0, "and the stopped run gets no threadComplete");
+    job.holdAtHalf = false;
+    job.steps_ = 5;
+    check(job.runThread() && job.completions == 1, "after which the job can be run again");
+  }
+  {
     bool deleted = false;
     Job* job = new Job(10, true, 1000);
     job->deleteSelf = true;
@@ -903,6 +1028,19 @@ static void testSplash() {
     check(dismissed, "and it goes");
   }
   {
+    // Its owner lets go of it on being told, which is the natural thing to do.
+    std::unique_ptr<SplashScreen> splash(new SplashScreen("Sonore splash owned", image, false));
+    int told = 0;
+    splash->onDismissed = [&]() {
+      ++told;
+      splash.reset();
+    };
+    splash->deleteAfterDelay(0.0, false);
+    splash->advance(400.0);
+    pumpUntil([&]() { return told > 0; }, 2000);
+    check(told == 1 && !splash, "one its owner deletes on being told is deleted once");
+  }
+  {
     bool dismissed = false;
     auto* splash = new SplashScreen("Sonore splash clock", image, false);
     splash->onDismissed = [&]() { dismissed = true; };
@@ -941,6 +1079,95 @@ struct RemovingListener : PushNotifications::Listener {
   }
 };
 
+/**
+ * The taskbar's side of Shell_NotifyIcon, for a desktop that has no taskbar
+ * -- the hidden one these tests run on. The call is a WM_COPYDATA to the
+ * window of class Shell_TrayWnd: two DWORDs, then a NOTIFYICONDATAW with
+ * 32-bit handles. A test on such a desktop sees what the shell is sent, which
+ * the real taskbar never shows.
+ */
+struct FakeTaskbar {
+  struct Data { // NOTIFYICONDATAW as it travels
+    DWORD cbSize, hWnd, uID, uFlags, uCallbackMessage, hIcon;
+    WCHAR szTip[128];
+    DWORD dwState, dwStateMask;
+    WCHAR szInfo[256];
+    DWORD uVersion;
+    WCHAR szInfoTitle[64];
+    DWORD dwInfoFlags;
+  };
+  static FakeTaskbar*& live() {
+    static FakeTaskbar* t = nullptr;
+    return t;
+  }
+  HWND window = nullptr;
+  bool ready = true; // false: a session still starting, every call refused
+  std::vector<std::pair<DWORD, DWORD>> icons;
+  Data last{};
+
+  FakeTaskbar() {
+    live() = this;
+    WNDCLASSW wc{};
+    wc.lpszClassName = L"Shell_TrayWnd";
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+      if (m == WM_COPYDATA && live()) return live()->hear(*reinterpret_cast<COPYDATASTRUCT*>(l));
+      return DefWindowProcW(h, m, w, l);
+    };
+    RegisterClassW(&wc);
+    window = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+  }
+  ~FakeTaskbar() {
+    DestroyWindow(window);
+    live() = nullptr;
+  }
+  LRESULT hear(const COPYDATASTRUCT& c) {
+    if (c.dwData != 1 || c.cbData < 8 + offsetof(Data, dwInfoFlags) || !ready) return FALSE;
+    const DWORD message = reinterpret_cast<const DWORD*>(c.lpData)[1];
+    std::memcpy(&last, (const char*) c.lpData + 8, (std::min)(sizeof(last), (size_t) c.cbData - 8));
+    const std::pair<DWORD, DWORD> id(last.hWnd, last.uID);
+    const auto at = std::find(icons.begin(), icons.end(), id);
+    if (message == NIM_ADD) {
+      if (at != icons.end()) return FALSE;
+      icons.push_back(id);
+      return TRUE;
+    }
+    if (at == icons.end()) return FALSE;
+    if (message == NIM_DELETE) icons.erase(at);
+    return TRUE;
+  }
+};
+
+/** What only the taskbar's side can see. */
+static void testTrayAsTheTaskbarSeesIt(FakeTaskbar& bar) {
+  Bitmap icon(32, 32);
+  icon.clear(Colour(250, 160, 20));
+  bar.ready = false;
+  TrayProbe tray;
+  tray.setIconImage(icon, Bitmap());
+  check(!tray.isInTray(), "a taskbar that is not ready yet refuses the icon");
+  bar.ready = true;
+  SendMessageW((HWND) tray.getNativeHandle(), RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
+  check(tray.isInTray() && bar.icons.size() == 1, "and has it as soon as it is there");
+
+  tray.showInfoBubble("Render finished", "");
+  check(std::wcscmp(bar.last.szInfo, L"Render finished") == 0,
+        "a balloon with a title alone has a text: without one the shell shows nothing");
+  tray.showInfoBubble("Title", "Text");
+  check(std::wcscmp(bar.last.szInfo, L"Text") == 0 && std::wcscmp(bar.last.szInfoTitle, L"Title") == 0,
+        "with both, each is in its place");
+  tray.hideInfoBubble();
+  check(bar.last.szInfo[0] == 0 && (bar.last.uFlags & NIF_INFO), "and hiding it sends neither");
+
+  std::string piano; // U+1F3B9, two UTF-16 units each, after one letter
+  for (int i = 0; i < 100; ++i) piano += "\xF0\x9F\x8E\xB9";
+  tray.setIconTooltip("a" + piano);
+  const size_t n = std::wcslen(bar.last.szTip);
+  check(n == 127, "a long tooltip is cut at the shell's 127 units");
+  tray.setIconTooltip(piano);
+  check(std::wcslen(bar.last.szTip) == 126, "and never through the middle of a character");
+}
+
 static void testTray() {
   std::printf("\n-- SystemTrayIconComponent / PushNotifications --\n");
   {
@@ -959,9 +1186,11 @@ static void testTray() {
           "a listener removed while the permission answer is reported is not called with it");
     push->removeListener(&remover);
   }
+  std::unique_ptr<FakeTaskbar> bar;
   if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
-    std::printf("  ..   no taskbar on this desktop (a service session?): tray skipped\n");
-    return;
+    std::printf("  ..   no taskbar on this desktop: the test plays its part\n");
+    bar.reset(new FakeTaskbar());
+    testTrayAsTheTaskbarSeesIt(*bar);
   }
   auto& stats = trayd::stats();
   Bitmap icon(32, 32);
@@ -985,10 +1214,10 @@ static void testTray() {
     check(stats.modifies == mods + 4 && stats.failures == fails, "the balloon shown and hidden: two more");
     HWND hwnd = (HWND) tray.getNativeHandle();
     // The shell's side of a click, version 4: the event in LOWORD(lParam).
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONUP, SystemTrayIconComponent::kIconId));
-    SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
-                 MAKELPARAM(WM_LBUTTONDBLCLK, SystemTrayIconComponent::kIconId));
+    // A double click is all four of these, the last of them no click of its own.
+    for (const UINT event : {WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
                  MAKELPARAM(WM_RBUTTONUP, SystemTrayIconComponent::kIconId));
     SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
@@ -996,6 +1225,11 @@ static void testTray() {
     check(clicks == 1 && doubles == 1 && rights == 1 && balloons == 1,
           "a click, a double click, a right click and a balloon click each arrive once");
     check(tray.downs == 2 && tray.menus == 1, "and as the Component's mouseDown and contextMenu");
+    // A double click whose button comes up off the icon, then a click.
+    for (const UINT event : {WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP})
+      SendMessageW(hwnd, SystemTrayIconComponent::kCallbackMessage, 0,
+                   MAKELPARAM(event, SystemTrayIconComponent::kIconId));
+    check(clicks == 2 && doubles == 2, "a click after a double click let go elsewhere is a click");
     // Explorer restarting.
     SendMessageW(hwnd, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
     check(tray.isInTray() && stats.adds == adds + 2, "TaskbarCreated adds the icon again");
@@ -1126,7 +1360,74 @@ static void testEmbedding() {
   }
   check(GetParent(foreign) == nullptr && IsWindow(foreign),
         "a destroyed HWNDComponent releases the window and does not destroy it");
+  SetWindowPos(foreign, nullptr, 0, 0, 80, 45, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+  {
+    HWNDComponent hc;
+    panel.addChild(&hc);
+    hc.setHWND(foreign); // before the component has any size
+    hc.resizeToFit();
+    check(std::fabs(hc.bounds().w * s - 80.0f) < 0.01f && std::fabs(hc.bounds().h * s - 45.0f) < 0.01f,
+          "resizeToFit() straight after setHWND() takes the window's own size");
+    check((GetWindowLongPtrW(foreign, GWL_STYLE) & WS_VISIBLE) != 0, "and it shows");
+  }
   DestroyWindow(foreign);
+
+  {
+    // A plugin's editor, in a window of the host's that is never shown.
+    static const CLSID webBrowser = {0x8856F961, 0x340A, 0x11D0, {0xA9, 0x6B, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2}};
+    HWND hosts = CreateWindowExW(0, L"STATIC", L"plugin host", WS_POPUP, 0, 0, 900, 700, nullptr, nullptr,
+                                 GetModuleHandleW(nullptr), nullptr);
+    HWND mine = CreateWindowExW(0, L"STATIC", L"foreign 3", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+    Widget page;
+    NativeWindow editor;
+    editor.open(hosts, page, 400, 300);
+    HWNDComponent hc;
+    page.addChild(&hc);
+    hc.setBounds(Rect(100.0f, 50.0f, 200.0f, 100.0f));
+    hc.setParentWindow(editor.handle());
+    hc.setHWND(mine);
+    ActiveXControlComponent ax;
+    page.addChild(&ax);
+    ax.setBounds(Rect(10.0f, 160.0f, 80.0f, 60.0f));
+    ax.setParentWindow(editor.handle());
+    const bool made = ax.createControl(&webBrowser);
+    HWND site = (HWND) ax.getSiteWindow();
+    const float e = 1.5f * editor.scale(); // a host's word, which is not the monitor's
+    editor.setScale(e);
+    hc.updateBounds();
+    ax.updateBounds();
+    RECT r = childRect(mine), a = site ? childRect(site) : RECT{};
+    std::snprintf(msg, sizeof(msg), "in an editor the host scaled to %.2f it is at %ld,%ld, %ld wide", e, r.left,
+                  r.top, r.right - r.left);
+    check(GetParent(mine) == (HWND) editor.handle() && r.left == std::lround(100 * e) &&
+              r.top == std::lround(50 * e) && r.right - r.left == std::lround(200 * e) &&
+              r.bottom - r.top == std::lround(100 * e),
+          msg);
+    check(made && a.top == std::lround(160 * e) && a.right - a.left == std::lround(80 * e), "and so is a control");
+    hc.resizeToFit();
+    check(std::fabs(hc.bounds().w - 200.0f) < 0.5f, "resizeToFit() goes by the same scale");
+    editor.close();
+    check(IsWindow(mine) && GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "an editor that closes hands the foreign HWND back, hidden");
+    check(made && IsWindow(site) && ax.isControlOpen(), "and leaves the control alive");
+    hc.updateBounds();
+    check(GetParent(mine) == nullptr && !(GetWindowLongPtrW(mine, GWL_STYLE) & WS_VISIBLE),
+          "which stays hidden while there is no editor");
+    editor.open(hosts, page, 400, 300);
+    hc.setParentWindow(editor.handle());
+    ax.setParentWindow(editor.handle());
+    ax.updateBounds();
+    check(GetParent(mine) == (HWND) editor.handle() && GetParent(site) == (HWND) editor.handle(),
+          "and both go into the next one");
+    ax.deleteControl();
+    hc.setHWND(nullptr);
+    page.removeChild(&ax);
+    page.removeChild(&hc);
+    editor.close();
+    DestroyWindow(mine);
+    DestroyWindow(hosts);
+  }
 
   {
     // The WebBrowser control, which every Windows still carries.
@@ -1183,6 +1484,24 @@ static void testEmbedding() {
     pumpUntil([&]() { return GetParent(mine) == fresh && GetParent(site) == fresh; }, 2000);
     check(GetParent(mine) == fresh && GetParent(site) == fresh,
           "both are put in the new peer's window");
+    {
+      // A panel dragged out into a window of its own, both windows open.
+      DocumentWindow other("Embedding other", Colour(0, 0, 0), DocumentWindow::allButtons);
+      Widget inner;
+      other.setContentNonOwned(&inner, false);
+      other.centreWithSize(300.0f, 240.0f);
+      other.setVisible(true);
+      panel.removeChild(&ax);
+      inner.addChild(&ax);
+      ax.updateBounds();
+      check(GetParent(site) == (HWND) other.getContentHandle() && (GetWindowLongPtrW(site, GWL_STYLE) & WS_VISIBLE),
+            "a control moved to another window goes with its component, and shows");
+      inner.removeChild(&ax);
+      panel.addChild(&ax);
+      ax.updateBounds();
+      check(GetParent(site) == fresh, "and back");
+      other.clearContentComponent();
+    }
     panel.removeChild(&ax);
     panel.removeChild(&hc);
     hc.setHWND(nullptr);
@@ -1237,7 +1556,11 @@ struct ChildApp : Application {
     if (commandLine.find("report-console") != std::string::npos)
       markLine("console:" + std::to_string((unsigned long long) (uintptr_t) GetConsoleWindow()));
   }
-  void shutdown() override { markLine("shutdown"); }
+  void shutdown() override {
+    if (busyAtTheEnd()) std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    markLine("shutdown");
+  }
+  static bool busyAtTheEnd() { return getCommandLineParameters().find("busy-end") != std::string::npos; }
   void anotherInstanceStarted(const std::string& commandLine) override {
     markLine("another:" + commandLine);
     if (commandLine.find("throw-please") != std::string::npos)
@@ -1245,6 +1568,9 @@ struct ChildApp : Application {
   }
   void systemRequestedQuit() override {
     markLine("sysquit");
+    // Work already queued, and a shutdown() that has something to save.
+    if (busyAtTheEnd())
+      MessageManager::callAsync([]() { std::this_thread::sleep_for(std::chrono::milliseconds(400)); });
     quit();
   }
   void unhandledException(const std::exception* e, const std::string&, int) override {
@@ -1359,6 +1685,12 @@ static void testApplication() {
     a.release();
     check(b.acquire(), "and can once it is released (the mutex went with the last handle)");
     b.release();
+    // Two names of two Japanese characters, and two that differ in what a
+    // lock's name does not keep.
+    appd::InstanceLock c(lockName + "\xE9\x9F\xB3\xE6\xBA\x90"), d(lockName + "\xE5\x8A\xB9\xE6\x9E\x9C"),
+        e(lockName + " 1"), f(lockName + "_1");
+    check(c.acquire() && d.acquire() && e.acquire() && f.acquire(),
+          "two applications with names that are only alike have a lock each");
   }
 
   const std::string name = "SonoreAppTest-" + std::to_string((unsigned long) GetCurrentProcessId());
@@ -1414,7 +1746,7 @@ static void testApplication() {
   check(firstCode == 7 && all.find("sysquit\nshutdown") != std::string::npos, msg);
 
   // The lock went with the process: the next one initialises.
-  PROCESS_INFORMATION again = launchChild(L"--app-child \"" + m + L"\" " + n + L" again");
+  PROCESS_INFORMATION again = launchChild(L"--app-child \"" + m + L"\" " + n + L" again busy-end");
   check(waitForText(marker.string(), " again"), "after it exits a new instance takes the lock");
   HWND session2 = nullptr;
   const auto start2 = Clock::now();
@@ -1422,8 +1754,23 @@ static void testApplication() {
     session2 = FindWindowW(nullptr, sessionTitle.c_str());
     if (!session2) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  if (session2) SendMessageTimeoutW(session2, WM_QUERYENDSESSION, 0, 0, SMTO_ABORTIFHUNG, 5000, &agreed);
-  check(finish(again, 15000) == 7, "and quits the same way");
+  // This time as the system does it, both messages: the process may be ended
+  // once the second is answered, so what matters is what the log holds
+  // then.
+  if (session2) {
+    const std::string before = readFile(marker.string());
+    DWORD_PTR done = 0;
+    SendMessageTimeoutW(session2, WM_QUERYENDSESSION, 0, 0, SMTO_ABORTIFHUNG, 5000, &agreed);
+    SendMessageTimeoutW(session2, WM_ENDSESSION, TRUE, 0, SMTO_ABORTIFHUNG, 5000, &done);
+    const std::string by = readFile(marker.string()).substr(before.size());
+    check(by.find("sysquit\nshutdown") != std::string::npos, "shutdown() has run when the end of the session is answered");
+    const DWORD code = finish(again, 15000);
+    const std::string rest = readFile(marker.string()).substr(before.size());
+    check(code == 7 && rest.find("shutdown", rest.find("shutdown") + 1) == std::string::npos,
+          "it ran once, and the application quits the same way");
+  } else {
+    check(false, "the second application's session window is there");
+  }
   fs::remove(marker, ec);
 }
 
@@ -1461,6 +1808,40 @@ static void testForwardToBusyInstance() {
   fs::remove(marker, ec);
 }
 
+/** A file opened while the first instance is saving on its way out: that one
+ *  takes no more command lines, and the second one runs once it has gone. */
+static void testForwardToEndingInstance() {
+  std::printf("\n-- Application: a second launch while the first shuts down --\n");
+  const std::string name = "SonoreAppEnding-" + std::to_string((unsigned long) GetCurrentProcessId());
+  const fs::path marker = fs::temp_directory_path() / (name + ".log");
+  std::error_code ec;
+  fs::remove(marker, ec);
+  const std::wstring m = marker.wstring();
+  const std::wstring n = msgboxd::widen(name);
+  const std::wstring sessionTitle = L"SonoreApplication:" + n;
+  const auto endSession = [&]() {
+    DWORD_PTR agreed = 0;
+    if (HWND session = FindWindowW(nullptr, sessionTitle.c_str()))
+      SendMessageTimeoutW(session, WM_QUERYENDSESSION, 0, 0, SMTO_ABORTIFHUNG, 5000, &agreed);
+  };
+
+  PROCESS_INFORMATION first = launchChild(L"--app-child \"" + m + L"\" " + n + L" busy-end");
+  check(waitForText(marker.string(), "init:"), "the first instance starts");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  endSession();
+  PROCESS_INFORMATION second = launchChild(L"--app-child \"" + m + L"\" " + n + L" late.wav");
+  const auto start = Clock::now();
+  check(waitForText(marker.string(), "late.wav", 8000) && msSince(start) < 8000, "the file is opened, soon after");
+  const std::string log = readFile(marker.string());
+  check(log.find("another:") == std::string::npos && log.find("init:", log.find("shutdown")) != std::string::npos,
+        "by the second instance, once the first has shut down");
+  check(finish(first, 15000) == 7, "which ended as usual");
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  endSession();
+  check(finish(second, 40000) == 7, "and so does the second");
+  fs::remove(marker, ec);
+}
+
 /** Closing an application's console: Windows sends CTRL_CLOSE_EVENT and
  *  ends the process as soon as the handler returns. */
 static void testConsoleClose() {
@@ -1491,6 +1872,50 @@ static void testConsoleClose() {
   fs::remove(marker, ec);
 }
 
+/** What a window owns is deleted once, and not at all when somebody else has. */
+static void testClosesWhenLeft() {
+  std::printf("\n[a palette that closes itself when another window is turned to]\n");
+  struct Palette : TopLevelWindow {
+    std::unique_ptr<Palette>& mine;
+    int& turns;
+    Palette(std::unique_ptr<Palette>& m, int& t) : TopLevelWindow("Palette"), mine(m), turns(t) {}
+    void activeWindowStatusChanged() override {
+      ++turns;
+      if (!isActiveWindow()) mine.reset();
+    }
+  };
+  int turns = 0;
+  std::unique_ptr<Palette> palette;
+  palette.reset(new Palette(palette, turns));
+  palette->centreWithSize(200, 100);
+  TopLevelWindow other("Another");
+  // Neither is shown, and still the one is this thread's active window and then the other.
+  HWND frame = (HWND) palette->getWindowHandle();
+  SetActiveWindow(frame);
+  const bool was = palette && turns == 1;
+  SetActiveWindow((HWND) other.getWindowHandle());
+  check(was && turns == 2 && !palette && !IsWindow(frame), "it is closed, and not touched after");
+}
+
+static void testOwnedContent() {
+  std::printf("\n[a window's own content]\n");
+  int deleted = 0;
+  struct Owned : Component {
+    int* gone;
+    explicit Owned(int* g) : gone(g) {}
+    ~Owned() override { ++*gone; }
+  };
+  DocumentWindow window("Settings", Colour(30, 30, 30), 0, false);
+  window.setContentOwned(new Owned(&deleted), false);
+  window.clearContentComponent();
+  check(deleted == 1 && !window.getContentComponent(), "a window deletes the content it owns, once");
+  Component* mine = new Owned(&deleted);
+  window.setContentOwned(mine, false);
+  delete mine;
+  window.setBounds({0, 0, 300, 200});
+  check(deleted == 2 && !window.getContentComponent(), "and does not delete what somebody else has");
+}
+
 int main(int argc, char** argv) {
   if (argc > 3 && std::strcmp(argv[1], "--app-child") == 0) {
     gMarker = argv[2];
@@ -1503,6 +1928,8 @@ int main(int argc, char** argv) {
   const auto start = Clock::now();
   MessageManager::getInstance();
   testDocumentWindow();
+  testOwnedContent();
+  testClosesWhenLeft();
   testMessageBoxes();
   testProgressWindow();
   testSplash();
@@ -1510,6 +1937,7 @@ int main(int argc, char** argv) {
   testEmbedding();
   testApplication();
   testForwardToBusyInstance();
+  testForwardToEndingInstance();
   testConsoleClose();
   MessageManager::deleteInstance();
 

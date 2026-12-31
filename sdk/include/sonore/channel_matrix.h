@@ -52,13 +52,13 @@ public:
   /** The linear gain from input channel `input` into output channel
    *  `output`, both 0-based; 1 is unity. An index at or past kMaxChannels is
    *  ignored. Gains outside the current size are kept but not used. */
-  void setGain(size_t output, size_t input, float gain) {
+  void setRoute(size_t input, size_t output, float gain) {
     if (output < kMaxChannels && input < kMaxChannels) gain_[output][input] = gain;
   }
 
   /** The linear gain set from `input` into `output`; 0 for an index at or
    *  past kMaxChannels. */
-  float getGain(size_t output, size_t input) const {
+  float routeGain(size_t input, size_t output) const {
     if (output >= kMaxChannels || input >= kMaxChannels) return 0.0f;
     return gain_[output][input];
   }
@@ -72,7 +72,10 @@ public:
    * Build the matrix from what the channels MEAN.
    *
    * Every output takes its own role at unity when the input has it. What is
-   * left over is folded by the standard rules: centre and surrounds split
+   * left over is folded by the standard rules: a surround goes to the other pair
+   * of surrounds if there is one -- as it is when that is only another name for
+   * the same speakers, at -3 dB when they have a signal of their own -- and
+   * otherwise centre and surrounds split
    * across front left and right at -3 dB, sides likewise. LFE is deliberately
    * NOT folded into full-range outputs: a subwoofer channel summed into the
    * mains is 10 dB of mud and the single most common downmix mistake.
@@ -89,11 +92,23 @@ public:
       return -1;
     };
 
+    // The output that IS this input. Two channels can share a role -- the four
+    // of an ambisonic bus, which have none -- and then the second belongs to the
+    // second, not on top of the first. A named one with no second to go to joins
+    // the first; one without a name could be anything, and is not guessed at.
+    auto findSame = [&](size_t input) -> long {
+      size_t earlier = 0;
+      for (size_t k = 0; k < input; ++k) earlier += inputRoles[k] == inputRoles[input] ? 1 : 0;
+      for (size_t o = 0; o < outputs_; ++o)
+        if (outputRoles[o] == inputRoles[input] && earlier-- == 0) return (long) o;
+      return inputRoles[input] == kChannelUnknown ? -1 : findOutput(inputRoles[input]);
+    };
+
     const float minus3dB = 0.70794578f; // 10^(-3/20)
 
     for (size_t i = 0; i < inputs_; ++i) {
       const uint8_t role = inputRoles[i];
-      const long direct = findOutput(role);
+      const long direct = findSame(i);
       if (direct >= 0) {
         gain_[(size_t) direct][i] = 1.0f;
         continue;
@@ -112,10 +127,36 @@ public:
         continue;
       }
 
+      // 5.1 comes with its surrounds called back or side, depending on who is
+      // asked, and 7.1 has both. Sent to the fronts, the room behind moved to
+      // the screen whenever the two ends used different names.
+      const auto toSurround = [&](uint8_t sibling) {
+        const long there = findOutput(sibling);
+        if (there < 0) return false;
+        bool taken = false;
+        for (size_t k = 0; k < inputs_; ++k) taken = taken || inputRoles[k] == sibling;
+        gain_[(size_t) there][i] = taken ? minus3dB : 1.0f;
+        return true;
+      };
+      if (role == kChannelBL && toSurround(kChannelSL)) continue;
+      if (role == kChannelBR && toSurround(kChannelSR)) continue;
+      if (role == kChannelSL && toSurround(kChannelBL)) continue;
+      if (role == kChannelSR && toSurround(kChannelBR)) continue;
+      if (role == kChannelBC) {
+        long l = findOutput(kChannelBL), r = findOutput(kChannelBR);
+        if (l < 0 || r < 0) l = findOutput(kChannelSL), r = findOutput(kChannelSR);
+        if (l >= 0 && r >= 0) {
+          gain_[(size_t) l][i] = gain_[(size_t) r][i] = minus3dB;
+          continue;
+        }
+      }
+
       switch (role) {
         case kChannelFC:
         case kChannelBC:
         case kChannelTC:
+        case kChannelTFC:
+        case kChannelTBC:
           // Centred content splits equally, at -3 dB so the sum keeps its
           // level rather than gaining 3 dB in the middle.
           if (left >= 0) gain_[(size_t) left][i] = minus3dB;
@@ -125,6 +166,7 @@ public:
         case kChannelSL:
         case kChannelTFL:
         case kChannelTBL:
+        case kChannelTSL:
         case kChannelFLC:
           if (left >= 0) gain_[(size_t) left][i] = minus3dB;
           break;
@@ -132,11 +174,12 @@ public:
         case kChannelSR:
         case kChannelTFR:
         case kChannelTBR:
+        case kChannelTSR:
         case kChannelFRC:
           if (right >= 0) gain_[(size_t) right][i] = minus3dB;
           break;
         default:
-          // An unmodelled role is dropped rather than smeared across the
+          // A channel nobody has a name for is dropped rather than smeared across the
           // fronts, where it would arrive at the wrong level and the wrong
           // place.
           break;

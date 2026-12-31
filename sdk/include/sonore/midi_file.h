@@ -3,7 +3,8 @@
 //
 // The interchange format for patterns: what an arpeggiator exports, what a
 // chord generator imports, what a user drags out of a DAW and into a plugin.
-// Reading and writing SMF format 0 and 1.
+// Reading and writing SMF format 0 and 1. Format 2, several patterns that are
+// not one piece, is refused.
 //
 // Two things in this format break every naive parser, and both are handled
 // explicitly below:
@@ -46,14 +47,31 @@ struct MidiTempoEvent {
   double bpm = 120.0; ///< Quarter notes per minute from there on.
 };
 
-/** One track of a file: its name (the 0x03 meta event) and its channel
- *  messages in tick order. Only channel messages travel either way: a read
- *  skips SysEx and every meta event but the name and tempo (tempo goes to
- *  MidiFileData::tempoChanges), and a write leaves out anything else it is
- *  handed. */
+/** A change of time signature: the bars from `tick` on. */
+struct MidiTimeSignature {
+  uint32_t tick = 0;   ///< Where it begins, in ticks from the start.
+  int numerator = 4;   ///< Beats in a bar as written, 1 to 255: the 6 of 6/8.
+  int denominator = 4; ///< The note value of one beat, a power of two up to 64: the 8 of 6/8.
+};
+
+/** One whole SysEx message at an absolute position, its 0xF0 and its 0xF7
+ *  included. */
+struct MidiFileSysex {
+  uint32_t tick = 0;          ///< Ticks from the start of the track.
+  std::vector<uint8_t> bytes; ///< 0xF0, data bytes under 0x80, 0xF7.
+};
+
+/** One track of a file: its name (the 0x03 meta event), its channel messages
+ *  and its SysEx, each in tick order. Nothing else travels either way: a read
+ *  skips every meta event but the name, tempo and time signature (the last two
+ *  go to MidiFileData), and a write leaves out anything else it is handed. */
 struct MidiTrack {
   std::string name;                  ///< The track name meta event's text; empty for none.
   std::vector<MidiFileEvent> events; ///< Sorted by tick.
+  /** Sorted by tick, and apart from the events as in MidiBuffer; written ahead
+   *  of the events at the same tick. One the file splits into packets, or that
+   *  is not whole, is skipped. */
+  std::vector<MidiFileSysex> sysex;
 };
 
 /**
@@ -64,16 +82,21 @@ struct MidiTrack {
  *
  * Plain data, and offline: reading and writing allocate and do file I/O, so
  * neither belongs on the audio thread. Times are ticks; tickToSeconds()
- * follows the tempo map. A file timed in SMPTE frames is refused, not read.
+ * follows the tempo map. A file timed in SMPTE frames is refused, not read, and
+ * so is a format 2 file of more than one pattern: they are not played together,
+ * and each has a tempo map of its own.
  */
 struct MidiFileData {
   /** Ticks per quarter note. The other SMF timing mode (SMPTE frames) is
    *  vanishingly rare in musical files and is refused rather than
    *  misinterpreted as a tick count. */
-  uint16_t ticksPerQuarter = 480;
+  uint16_t ticksPerQuarter = 480; ///< 1 to 32767; the format has no room for more.
   std::vector<MidiTrack> tracks; ///< In the file's order; the first holds the tempo map when written.
   /** Every track's tempo changes, sorted by tick. */
   std::vector<MidiTempoEvent> tempoChanges;
+  /** Every track's time signatures, sorted by tick. A file with none is in 4/4.
+   *  One a file cannot spell (3/5) is left out when written. */
+  std::vector<MidiTimeSignature> timeSignatures;
 
   /** Seconds at a given tick, following the tempo map. With no tempo events
    *  the file means 120 BPM, which is what the specification says. */
@@ -97,6 +120,14 @@ struct MidiFileData {
 };
 
 namespace midifile {
+
+/** 0xF0, data bytes only, 0xF7: a SysEx message that is all there. */
+inline bool isWholeSysex(const uint8_t* bytes, size_t count) {
+  if (!bytes || count < 2 || bytes[0] != 0xF0 || bytes[count - 1] != 0xF7) return false;
+  for (size_t i = 1; i + 1 < count; ++i)
+    if (bytes[i] & 0x80) return false;
+  return true;
+}
 
 // ── Variable-length quantities ───────────────────────────────────────────────
 
@@ -168,7 +199,8 @@ inline int dataBytesFor(uint8_t status) {
 
 /** Parse one track chunk into events, following running status. */
 inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
-                       std::vector<MidiTempoEvent>* tempos) {
+                       std::vector<MidiTempoEvent>* tempos,
+                       std::vector<MidiTimeSignature>* signatures = nullptr) {
   size_t pos = 0;
   uint32_t tick = 0;
   uint8_t runningStatus = 0;
@@ -176,6 +208,7 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
   while (pos < size) {
     uint32_t delta = 0;
     if (!readVarLen(data, size, pos, &delta)) return false;
+    if (delta > UINT32_MAX - tick) return false; // round to the start again, and out of order
     tick += delta;
     if (pos >= size) return false;
 
@@ -200,6 +233,11 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
             ((uint32_t) data[pos] << 16) | ((uint32_t) data[pos + 1] << 8) | data[pos + 2];
         if (microseconds > 0 && tempos)
           tempos->push_back({tick, 60000000.0 / (double) microseconds});
+      } else if (type == 0x58 && length >= 2) {
+        // The denominator is written as a power of two. Past 64ths it is damage,
+        // and a bar of no beats is no bar.
+        if (data[pos] > 0 && data[pos + 1] <= 6 && signatures)
+          signatures->push_back({tick, (int) data[pos], 1 << data[pos + 1]});
       } else if (type == 0x03 && length > 0) { // track name
         track->name.assign((const char*) data + pos, length);
       } else if (type == 0x2f) {
@@ -209,9 +247,29 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
       continue;
     }
 
-    if (status == 0xf0 || status == 0xf7) { // sysex: skipped, never guessed at
+    if (status == 0xf0 || status == 0xf7) { // sysex, or an escape: skipped
       uint32_t length = 0;
       if (!readVarLen(data, size, pos, &length)) return false;
+      if (length > size - pos) return false;
+      // The length counts what follows the F0, the F7 included.
+      if (status == 0xf0) {
+        MidiFileSysex message;
+        message.tick = tick;
+        message.bytes.reserve((size_t) length + 1);
+        message.bytes.push_back(0xf0);
+        message.bytes.insert(message.bytes.end(), data + pos, data + pos + length);
+        if (isWholeSysex(message.bytes.data(), message.bytes.size()))
+          track->sysex.push_back(std::move(message));
+      }
+      pos += length;
+      continue;
+    }
+
+    // The rest of the system messages have no business in a file, and are
+    // stepped over by the length they have: read as a note, one took the next
+    // two bytes with it and everything after was something else.
+    if (status > 0xf0) {
+      const size_t length = status == 0xf2 ? 2 : (status == 0xf1 || status == 0xf3 ? 1 : 0);
       if (length > size - pos) return false;
       pos += length;
       continue;
@@ -226,27 +284,8 @@ inline bool parseTrack(const uint8_t* data, size_t size, MidiTrack* track,
   return true;
 }
 
-} // namespace midifile
-
-/** Read a Standard MIDI File. Returns false on anything malformed rather than
- *  producing a half-parsed sequence. */
-inline bool readMidiFile(const char* path, MidiFileData* out) {
-  if (!path || !out) return false;
-  std::FILE* f = ::sonore::pathio::open(path, "rb");
-  if (!f) return false;
-  std::fseek(f, 0, SEEK_END);
-  const long size = std::ftell(f);
-  std::fseek(f, 0, SEEK_SET);
-  if (size < 14) {
-    std::fclose(f);
-    return false;
-  }
-  std::vector<uint8_t> data((size_t) size);
-  const bool ok = std::fread(data.data(), 1, (size_t) size, f) == (size_t) size;
-  std::fclose(f);
-  if (!ok || std::memcmp(data.data(), "MThd", 4) != 0) return false;
-
-  using namespace midifile;
+/** The file's bytes, "MThd" and all, into `out`. False on anything malformed. */
+inline bool parseFile(const std::vector<uint8_t>& data, MidiFileData* out) {
   // Lengths are the FILE's, and every sum with one is taken in 64 bits:
   // `8 + length` in 32 wraps to 0 at 0xFFFFFFF8, and a chunk that size made
   // the walk below add nothing to its position and spin for ever -- a hang
@@ -262,6 +301,7 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
   out->ticksPerQuarter = division ? division : 480;
   out->tracks.clear();
   out->tempoChanges.clear();
+  out->timeSignatures.clear();
 
   uint64_t pos = 8 + headerLength;
   while (pos + 8 <= data.size()) {
@@ -275,7 +315,8 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
     }
     if (next > data.size()) return false;
     MidiTrack track;
-    if (!parseTrack(data.data() + pos + 8, (size_t) chunkLength, &track, &out->tempoChanges))
+    if (!parseTrack(data.data() + pos + 8, (size_t) chunkLength, &track, &out->tempoChanges,
+                    &out->timeSignatures))
       return false;
     out->tracks.push_back(std::move(track));
     pos = next;
@@ -286,16 +327,48 @@ inline bool readMidiFile(const char* path, MidiFileData* out) {
   // 8,947,848 seconds. Stable, so changes at one tick keep their file order.
   std::stable_sort(out->tempoChanges.begin(), out->tempoChanges.end(),
                    [](const MidiTempoEvent& a, const MidiTempoEvent& b) { return a.tick < b.tick; });
+  std::stable_sort(
+      out->timeSignatures.begin(), out->timeSignatures.end(),
+      [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
+  // Format 2's tracks are patterns of their own, not parts of one piece: read as
+  // format 1 they all played at once, at each other's tempo. A single one is
+  // what format 0 is.
+  if (readU16(data.data() + 8) >= 2 && out->tracks.size() > 1) return false;
   return !out->tracks.empty();
+}
+
+} // namespace midifile
+
+/** Read a Standard MIDI File. Returns false on anything malformed rather than
+ *  producing a half-parsed sequence, and on what MidiFileData has no place for:
+ *  SMPTE timing, and the separate patterns of format 2. */
+inline bool readMidiFile(const char* path, MidiFileData* out) {
+  if (!path || !out) return false;
+  // The bound the audio readers hold: a file of any size at all was read into
+  // memory before its first four bytes were looked at.
+  std::vector<uint8_t> data;
+  if (!::sonore::pathio::readWhole(path, &data, 14, 1L << 30)) return false;
+  if (std::memcmp(data.data(), "MThd", 4) != 0) return false;
+
+  // Parsed, a file is several times its size.
+  if (::sonore::pathio::ifMemoryAllows([&] { return midifile::parseFile(data, out); })) return true;
+  *out = MidiFileData();
+  return false;
 }
 
 /** Write a Standard MIDI File: format 0 for one track, format 1 for several.
  *  Events are assumed sorted by tick; anything out of order would produce a
  *  negative delta, so it is clamped rather than wrapped. A gap longer than a
  *  delta can say (0x0FFFFFFF ticks) is bridged with empty text events, which
- *  readMidiFile() skips, so every event keeps its tick. */
+ *  readMidiFile() skips, so every event keeps its tick. False, with nothing
+ *  written, past what the format can say: 32767 ticks a quarter note and
+ *  65535 tracks. */
 inline bool writeMidiFile(const char* path, const MidiFileData& file) {
   if (!path || file.tracks.empty()) return false;
+  // The header has fifteen bits for the resolution, the sixteenth meaning
+  // SMPTE frames, and sixteen for the count. Past either, a file no reader
+  // opens and one said to hold a single track were written and called saved.
+  if (file.ticksPerQuarter > 0x7FFF || file.tracks.size() > 0xFFFF) return false;
   using namespace midifile;
 
   std::vector<uint8_t> out;
@@ -323,7 +396,12 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
     // top: the file played at 60 throughout, and a note at 6 s landed at 8 s.
     // At one tick a tempo goes before the events, which play at the new one.
     std::vector<MidiTempoEvent> tempos;
+    std::vector<MidiTimeSignature> signatures;
     if (t == 0) {
+      signatures = file.timeSignatures;
+      std::stable_sort(
+          signatures.begin(), signatures.end(),
+          [](const MidiTimeSignature& a, const MidiTimeSignature& b) { return a.tick < b.tick; });
       tempos = file.tempoChanges;
       std::stable_sort(tempos.begin(), tempos.end(),
                        [](const MidiTempoEvent& a, const MidiTempoEvent& b) { return a.tick < b.tick; });
@@ -345,10 +423,25 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       writeVarLen(body, gap);
       last = tick > last ? tick : last;
     };
+    size_t nextSignature = 0;
+    auto signaturesUpTo = [&](uint32_t tick, bool all) {
+      while (nextSignature < signatures.size() && (all || signatures[nextSignature].tick <= tick)) {
+        const MidiTimeSignature& s = signatures[nextSignature++];
+        int power = 0;
+        while (power < 6 && (1 << power) < s.denominator) ++power;
+        // One a file cannot spell is left out rather than turned into another.
+        if ((1 << power) != s.denominator || s.numerator < 1 || s.numerator > 255) continue;
+        delta(s.tick);
+        // A click a quarter, and eight 32nds to the quarter: what everybody writes.
+        const uint8_t meta[] = {0xff, 0x58, 4, (uint8_t) s.numerator, (uint8_t) power, 24, 8};
+        body.insert(body.end(), meta, meta + sizeof(meta));
+      }
+    };
     size_t nextTempo = 0;
     auto tempoUpTo = [&](uint32_t tick, bool all) {
       while (nextTempo < tempos.size() && (all || tempos[nextTempo].tick <= tick)) {
         const MidiTempoEvent& tempo = tempos[nextTempo++];
+        signaturesUpTo(tempo.tick, false);
         delta(tempo.tick);
         body.push_back(0xff);
         body.push_back(0x51);
@@ -365,6 +458,20 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
         body.push_back((uint8_t) ((microseconds >> 8) & 0xff));
         body.push_back((uint8_t) (microseconds & 0xff));
       }
+      signaturesUpTo(tick, all);
+    };
+
+    size_t nextSysex = 0;
+    auto sysexUpTo = [&](uint32_t tick) {
+      for (; nextSysex < track.sysex.size() && track.sysex[nextSysex].tick <= tick; ++nextSysex) {
+        const MidiFileSysex& message = track.sysex[nextSysex];
+        if (!isWholeSysex(message.bytes.data(), message.bytes.size())) continue;
+        tempoUpTo(message.tick, false);
+        delta(message.tick);
+        body.push_back(0xf0);
+        writeVarLen(body, (uint32_t) (message.bytes.size() - 1));
+        body.insert(body.end(), message.bytes.begin() + 1, message.bytes.end());
+      }
     };
 
     for (const MidiFileEvent& e : track.events) {
@@ -374,6 +481,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       // the reset vanished and its two zeros were taken for a meta length.
       // Realtime and system common bytes have no place in a file.
       if (status < 0x80 || status >= 0xF0) continue;
+      sysexUpTo(e.tick);
       tempoUpTo(e.tick, false);
       delta(e.tick);
       body.push_back(status);
@@ -382,6 +490,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
       // a whole class of compatibility bug for a file nobody measures.
       if (dataBytesFor(status) == 2) body.push_back((uint8_t) e.message.getRawData2());
     }
+    sysexUpTo(UINT32_MAX);
     tempoUpTo(0, true); // changes after the last event still belong in the map
 
     writeVarLen(body, 0);
@@ -394,11 +503,7 @@ inline bool writeMidiFile(const char* path, const MidiFileData& file) {
     out.insert(out.end(), body.begin(), body.end());
   }
 
-  std::FILE* f = ::sonore::pathio::open(path, "wb");
-  if (!f) return false;
-  const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-  std::fclose(f);
-  return ok;
+  return ::sonore::pathio::writeWhole(path, out.data(), out.size());
 }
 
 } // namespace sonore

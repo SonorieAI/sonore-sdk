@@ -57,7 +57,8 @@ public:
    *  times (80 Hz .. 8 kHz, 5 ms and 30 ms until told otherwise). Call it
    *  before setRange(), whose limits depend on the rate. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
+    gain_.setSampleRate(sr_);
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].setSampleRate(sr_);
@@ -65,7 +66,7 @@ public:
       }
       env_[b].setSampleRate(sr_);
     }
-    setRange(lowHz_, highHz_);
+    setRange(askedLowHz_, askedHighHz_);
     setTimes(attackMs_, releaseMs_);
   }
   /** The centres of the lowest and highest band, in Hz: the low one held to
@@ -74,14 +75,19 @@ public:
    *  frequency, and their Q follows from the spacing. The filters' state is
    *  kept. */
   void setRange(float lowHz, float highHz) {
-    lowHz_ = clampf(lowHz, 20.0f, sr_ * 0.4f);
-    highHz_ = clampf(highHz, lowHz_ * 2.0f, sr_ * 0.45f);
-    const float ratio = std::pow(highHz_ / lowHz_, 1.0f / (float) (Bands - 1));
+    // What was asked is kept apart from what this rate allows: a host that
+    // prepared at 16 kHz for a moment held 8 kHz to 7.2, and the vocoder
+    // stayed 7.2 kHz wide at 48 when setSampleRate() set it up again.
+    askedLowHz_ = lowHz;
+    askedHighHz_ = highHz;
+    const float lo = clampf(lowHz, 20.0f, sr_ * 0.4f);
+    const float hi = clampf(highHz, lo * 2.0f, sr_ * 0.45f);
+    const float ratio = std::pow(hi / lo, 1.0f / (float) (Bands - 1));
     // Constant Q from the spacing: a band's width is the gap to its neighbours.
     const float q = std::sqrt(ratio) / (ratio - 1.0f);
     norm_ = 1.0f / q; // unity peak per SVF stage
     for (int b = 0; b < Bands; ++b) {
-      const float f = lowHz_ * std::pow(ratio, (float) b);
+      const float f = lo * std::pow(ratio, (float) b);
       centre_[b] = f;
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].set(f, q);
@@ -97,10 +103,16 @@ public:
     releaseMs_ = releaseMs;
     for (int b = 0; b < Bands; ++b) env_[b].setTimes(attackMs, releaseMs);
   }
-  /** A linear gain on the summed output, 1 by default; not clamped. */
-  void setOutputGain(float g) { gain_ = g; }
-  /** Silence: every band's filters and envelope cleared, the settings kept. */
+  /** A linear gain on the summed output, 1 by default, held to a million
+   *  either way; glides once audio runs (see Glide). One that is not a finite
+   *  number is no setting, and the last one stands. */
+  void setOutputGain(float g) {
+    if (std::isfinite(g)) gain_.set(clampf(g, -1e6f, 1e6f));
+  }
+  /** Silence: every band's filters and envelope cleared, the settings kept and
+   *  the output gain landed. */
   void reset() {
+    gain_.snap();
     for (int b = 0; b < Bands; ++b) {
       for (int s = 0; s < 2; ++s) {
         mod_[b][s].reset();
@@ -133,15 +145,16 @@ public:
       const float sign = (b & 1) ? -1.0f : 1.0f;
       out += sign * car_[b][1].bp * norm_ * level;
     }
-    return out * gain_;
+    return out * gain_.next();
   }
 
 private:
   SVF mod_[Bands][2], car_[Bands][2];
   EnvFollower env_[Bands];
   float centre_[Bands]{};
-  float sr_ = 48000.0f, lowHz_ = 80.0f, highHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
-  float gain_ = 1.0f, norm_ = 1.0f;
+  float sr_ = 48000.0f, askedLowHz_ = 80.0f, askedHighHz_ = 8000.0f, attackMs_ = 5.0f, releaseMs_ = 30.0f;
+  Glide gain_{1.0f, 1.0f};
+  float norm_ = 1.0f;
 };
 
 // ── Formant filter ───────────────────────────────────────────────────────────
@@ -151,6 +164,10 @@ private:
  * A, E, I, O, U and interpolates the formants between neighbours, so a knob
  * sweeps through the vowels the way a mouth does. The first formant peaks at
  * unity; the rest sit at the table's levels below it.
+ *
+ * The position glides once audio runs (see Glide), the resonances placed again
+ * every 16 samples of it: landed in one sample, a knob turned a little every
+ * block stepped the output 61 times its natural bend at each.
  */
 class FormantFilter {
 public:
@@ -166,41 +183,39 @@ public:
   /** The rate in Hz; one of 1 or less, or NaN, is taken as 48000. The
    *  current vowel is installed again for it. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     for (auto& f : filter_) f.setSampleRate(sr_);
-    setVowel(position_);
+    position_.setSampleRate(sr_ / (float) kUpdateEvery);
+    place();
   }
   /** 0..4: A, E, I, O, U, with the fractions in between morphed. */
   void setVowel(float position) {
-    position_ = clampf(position, 0.0f, 4.0f);
-    const int a = (int) position_;
-    const int b = a < 4 ? a + 1 : 4;
-    const float t = position_ - (float) a;
-    for (int f = 0; f < kFormants; ++f) {
-      // Frequencies and bandwidths interpolate geometrically, levels in dB:
-      // a vowel halfway between two should sound halfway, not average to
-      // a formant that belongs to neither.
-      const float hz = kTable[a][f].hz * std::pow(kTable[b][f].hz / kTable[a][f].hz, t);
-      const float bw = kTable[a][f].bw * std::pow(kTable[b][f].bw / kTable[a][f].bw, t);
-      const float db = kTable[a][f].db + (kTable[b][f].db - kTable[a][f].db) * t;
-      const float q = clampf(hz / bw, 0.5f, 60.0f);
-      filter_[f].set(clampf(hz, 20.0f, sr_ * 0.45f), q);
-      gain_[f] = dbToGain(db) / q; // unity peak, then the table's level
-      centre_[f] = hz;
-    }
+    position_.set(clampf(position, 0.0f, 4.0f));
+    if (!position_.running) place();
+    else if (position_.now != position_.target) moving_ = true;
   }
   /** Exactly one vowel, unmorphed. */
   void setVowel(Vowel v) { setVowel((float) v); }
-  /** Clear the five resonators; the vowel stays. */
+  /** Clear the five resonators and land on the vowel, which stays. */
   void reset() {
     for (auto& f : filter_) f.reset();
+    position_.snap();
+    counter_ = 0;
+    moving_ = true;
+    place();
   }
-  /** Formant f's centre as installed (interpolated), for the curious. */
-  float formantHz(int f) const { return f >= 0 && f < kFormants ? centre_[f] : 0.0f; }
+  /** Formant f's centre at the position set (interpolated), for the curious. */
+  float formantHz(int f) const { return f >= 0 && f < kFormants ? between(position_.target, f).hz : 0.0f; }
 
   /** [audio-thread] One sample through the five resonances in parallel,
    *  summed. Allocation-free. */
   inline float process(float x) {
+    if (moving_ && --counter_ < 0) {
+      counter_ = kUpdateEvery - 1;
+      position_.next();
+      place();
+      moving_ = position_.now != position_.target;
+    }
     float out = 0.0f;
     for (int f = 0; f < kFormants; ++f) {
       filter_[f].process(x);
@@ -211,6 +226,7 @@ public:
 
 private:
   static constexpr int kFormants = 5;
+  static constexpr int kUpdateEvery = 16;
   /** One formant of a vowel in the table: centre in Hz, level in dB against
    *  the first formant, bandwidth in Hz. */
   struct Formant { float hz, /**< centre, Hz */ db, /**< level against the first formant, dB */ bw; /**< bandwidth, Hz */ };
@@ -222,11 +238,34 @@ private:
     {{450.0f, 0.0f, 70.0f}, {800.0f, -11.0f, 80.0f}, {2830.0f, -22.0f, 100.0f}, {3800.0f, -22.0f, 130.0f}, {4950.0f, -50.0f, 135.0f}},  // O
     {{325.0f, 0.0f, 50.0f}, {700.0f, -16.0f, 60.0f}, {2700.0f, -35.0f, 170.0f}, {3800.0f, -40.0f, 180.0f}, {4950.0f, -60.0f, 200.0f}},  // U
   };
+  /** Formant f at a position 0..4. */
+  static Formant between(float position, int f) {
+    const int a = (int) position;
+    const int b = a < 4 ? a + 1 : 4;
+    const float t = position - (float) a;
+    // Frequencies and bandwidths interpolate geometrically, levels in dB:
+    // a vowel halfway between two should sound halfway, not average to
+    // a formant that belongs to neither.
+    return {kTable[a][f].hz * std::pow(kTable[b][f].hz / kTable[a][f].hz, t),
+            kTable[a][f].db + (kTable[b][f].db - kTable[a][f].db) * t,
+            kTable[a][f].bw * std::pow(kTable[b][f].bw / kTable[a][f].bw, t)};
+  }
+  /** The five resonances put where the position is now. */
+  void place() {
+    for (int f = 0; f < kFormants; ++f) {
+      const Formant at = between(position_.now, f);
+      const float q = clampf(at.hz / at.bw, 0.5f, 60.0f);
+      filter_[f].set(clampf(at.hz, 20.0f, sr_ * 0.45f), q);
+      gain_[f] = dbToGain(at.db) / q; // unity peak, then the table's level
+    }
+  }
 
   SVF filter_[kFormants];
   float gain_[kFormants]{};
-  float centre_[kFormants]{};
-  float sr_ = 48000.0f, position_ = 0.0f;
+  float sr_ = 48000.0f;
+  Glide position_;
+  int counter_ = 0;     // samples to the next placing while it glides
+  bool moving_ = true;  // the glide has somewhere to go, or has not begun
 };
 
 } // namespace sonore

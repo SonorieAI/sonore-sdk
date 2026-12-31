@@ -104,7 +104,7 @@ const MODULES = [
   // Was out of scope as "not an audio plugin concern; a page can carry a
   // <video> if it must" -- true only of the webview editor, the same rot the
   // opengl and animation notes had once the native toolkit became the default.
-  ["video", "video", "frames as Bitmaps through Graphics; Windows run, macOS compiled"],
+  ["video", "video", "frames as Bitmaps through Graphics; Windows and macOS run"],
 ];
 
 // module, the reference's name for the capability, ours, and the symbol that proves it.
@@ -153,8 +153,7 @@ const MAP = [
    "workgroup, so there the hook is never called, and the header says so.\n" +
    "      Written blind, and built not to be silent about it: os_workgroup_* are " +
    "found with dlsym, so an older macOS gets a workgroup that says why, and every " +
-   "failed join says which errno. COMPILED for macOS against tests/au_shim " +
-   "(mac_syntax_mac_host.cpp), NEVER RUN -- no Mac here; mac_host_selftest.cpp " +
+   "failed join says which errno. RUN on a Mac: mac_host_selftest.cpp " +
    "joins the default device's group from a real-time thread and prints each " +
    "answer. Off macOS RUN on Windows (mac_host_test.cpp): every join fails, the " +
    "token is inactive and describe() says why",
@@ -489,7 +488,8 @@ const MAP = [
   ["processors", "KnownPluginList", "PluginCache", "class PluginCache"],
   ["processors", "AudioPluginFormat (hosting)", "host.h", "class Vst3Plugin"],
   ["processors", "PluginDirectoryScanner",
-   "host.h scanDirectory(); plugin_cache.h scanDirectoryCached() keeps what it found",
+   "host.h scanDirectory(), and installedPluginFiles() for the folders plugins are " +
+   "installed in; plugin_cache.h scanDirectoryCached() keeps what it found",
    "std::vector<PluginDescription> scanDirectory("],
   ["processors", "AudioUnitPluginFormat (hosting an Audio Unit)",
    "host_au.h, included by host.h: AudioUnitPluginFormat scans the AU registry by " +
@@ -507,10 +507,9 @@ const MAP = [
    "latency, tail, bypass; the editor from kAudioUnitProperty_CocoaUI or an AUv3's " +
    "requested view controller, in the caller's NSView. AudioToolbox, CoreFoundation " +
    "and libobjc are opened, not linked, so no host gains a framework to name.\n" +
-   "      COMPILED for macOS against tests/au_shim, NEVER RUN: there is no Mac " +
-   "here. Every Apple call's status is checked and reported by name (lastError(), " +
-   "the loader's error string); mac_host_selftest.cpp loads Apple's AUDelay and " +
-   "DLSMusicDevice and is the run a Mac owes it. The portable half -- ids, the " +
+   "      RUN on a Mac: mac_host_selftest.cpp loads Apple's AUDelay and " +
+   "DLSMusicDevice. Every Apple call's status is checked and reported by name " +
+   "(lastError(), the loader's error string). The portable half -- ids, the " +
    "parameter mapping, channel negotiation, emitted MIDI, error names -- RUN on " +
    "Windows by mac_host_test.cpp",
    "class AudioUnitPluginFormat"],
@@ -558,8 +557,7 @@ const MAP = [
    "undo/redo moving widgets and the host, and state round trips through a " +
    "DSP shaped as the wrappers drive one; tests/fuzz_plugin_state.cpp feeds " +
    "replaceState and the undo path 50,000 mutated states under ASan, each one " +
-   "that loads left in range, on its steps, and a fixed point. Linux and " +
-   "macOS: compiled only",
+   "that loads left in range, on its steps, and a fixed point",
    "class AudioProcessorValueTreeState"],
 
 
@@ -731,7 +729,7 @@ const MAP = [
   // paper's property, not the code's.
   ["dsp", "(the reference has no delay machine)",
    "delay.h: StereoDelay -- two lines, filtered feedback, ping-pong, modulation, tempo sync; " +
-   "a time change is a queued equal-power crossfade or a slew-capped glide, never a click",
+   "a time change is a queued equal-gain crossfade or a slew-capped glide, never a click",
    "class StereoDelay"],
   ["dsp", "(the reference has no hysteresis)",
    "tape.h: JilesAtherton -- the ferromagnetic loop, RK4 per sample at 2x with sub-steps, " +
@@ -746,8 +744,8 @@ const MAP = [
    "bias in the loop (bisection), grid conduction, unity and upright by default",
    "class TubeStage"],
   ["dsp", "(the reference has no tone stack)",
-   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, bilinear into a " +
-   "third-order section in double, equal to the circuit at every pre-warped frequency",
+   "ToneStack: the '59 Bassman network from Yeh & Smith's symbolic solution, its bilinear " +
+   "transform run on the three capacitors' voltages, equal to the circuit at every pre-warped frequency",
    "class ToneStack"],
   ["dsp", "(the reference has only a two-way crossover)",
    "crossover.h: MultibandSplitter -- 2..8 bands that SUM FLAT, every band carrying the " +
@@ -963,12 +961,101 @@ const MAP = [
    "(freedesktop trash, xdg-open) parsed against POSIX stubs here and run only " +
    "where CI runs Linux",
    "PresetProvider"],
+  ["client", "names for the keys (AudioProcessor::getNameForMidiNoteNumber)",
+   "clap_wrapper.h, vst3_wrapper.h: a DSP's `std::string noteName(int key) " +
+   "const`, as CLAP's note-name and as the pitch names of a VST3's factory " +
+   "programs. A kit loaded later is told to the host. " +
+   "tests/note_names_test.cpp",
+   "HasNoteNames"],
+  ["client", "a hosted plugin told of an offline render",
+   "host.h: HostedPlugin::setOffline(), as clap.render, VST3's process mode, " +
+   "lv2:freeWheeling and kAudioUnitProperty_OfflineRender, and to a whole " +
+   "PluginGraph. tests/host_transport_test.cpp",
+   "void setOffline"],
+  ["client", "a hosted plugin told of the track it is on",
+   "host.h: HostedPlugin::setTrackInfo(), as clap.track-info, VST3's " +
+   "IInfoListener and kAudioUnitProperty_ContextName. " +
+   "tests/host_transport_test.cpp",
+   "bool setTrackInfo"],
+  ["client", "the preset a hosted plugin is on",
+   "host.h: HostedPlugin::currentPreset(), from clap.preset-load, VST3's program " +
+   "control and kAudioUnitProperty_PresentPreset. tests/host_stranger_test.cpp, " +
+   "host_test.cpp; RUN on a Mac by mac_host_selftest.cpp",
+   "int currentPreset"],
+  ["client", "a graph of hosted plugins saved with a session",
+   "graph.h: PluginGraph::saveState() and loadState(), a missing plugin's part " +
+   "kept, and findPlugin() among those scanned. tests/graph_unit_test.cpp, " +
+   "graph_test.cpp",
+   "using Loader"],
+  ["client", "a graph rewired with its notes and tails going on",
+   "graph.h: PluginGraph::update() prepares only the plugins that need it, " +
+   "prepareFor() one that is still to be added. tests/graph_unit_test.cpp, " +
+   "graph_test.cpp",
+   "bool update()"],
+  ["client", "any plugin of a graph switched off while audio runs",
+   "graph.h: PluginGraph::setBypassed(), its input in its place at the same " +
+   "latency, faded, notes let go. tests/graph_unit_test.cpp",
+   "bool setBypassed(NodeId"],
+  ["client", "a hosted plugin's parameter moved on a given sample",
+   "host.h: HostedPlugin::automate(), and PluginGraph::automate(), as late as " +
+   "the audio is. tests/host_automation_test.cpp, vst3_split_test.cpp, " +
+   "graph_unit_test.cpp",
+   "bool automate(int index"],
+  ["client", "a hosted plugin's parameters renamed while it runs",
+   "host.h: takeParameterInfoChanged(), from CLAP_PARAM_RESCAN_INFO, VST3's " +
+   "kParamTitlesChanged and an AU's ParameterInfo. tests/host_params_test.cpp, " +
+   "vst3_split_test.cpp, au_rename_test.cpp",
+   "takeParameterInfoChanged"],
+  ["client", "clap.audio-ports and clap.note-ports rescan, for hosted plugins",
+   "host.h: ports that change after loading are read again, at once or in the " +
+   "restart the plugin asks for. tests/host_bus_test.cpp",
+   "hostPortsRescan"],
+  ["client", "LV2 patch:writable and patch:readable, for hosted plugins",
+   "host.h: HostedProperty, HostedPropertyValue, numProperties(), " +
+   "setPropertyValue(). tests/lv2_ports_test.cpp",
+   "setPropertyValue"],
+  ["client", "LV2 state:state and state:loadDefaultState, for hosted plugins",
+   "host.h: a bundle's own state, and presets that are state, through " +
+   "loadPreset(). tests/lv2_ports_test.cpp",
+   "readBundleState"],
+  ["client", "clap.log and lv2 log:log, for hosted plugins",
+   "host.h: setPluginLog(), with PluginLogLevel. tests/host_bus_test.cpp, " +
+   "lv2_ports_test.cpp",
+   "PluginLogLevel"],
+  ["client", "clap.thread-check, for hosted plugins",
+   "host.h: which thread is the main one and which the audio one, by the calls " +
+   "the plugin is being given. tests/host_flush_test.cpp",
+   "hostIsAudioThread"],
+  ["client", "the parameter under the pointer (VST3 IParameterFinder)",
+   "vst3_wrapper.h asks the native editor, where the attachments have each " +
+   "control say which parameter it shows. tests/vst3_x11_editor_test.cpp, " +
+   "vst3_host_test.cpp",
+   "int parameterIndexAt"],
+  ["client", "INoteExpressionPhysicalUIMapping",
+   "vst3_wrapper.h: which note expression a finger's sideways movement, slide " +
+   "and pressure drive, pressure under an id of the plugin's own. " +
+   "tests/vst3_tuning_test.cpp",
+   "physicalMappingGet"],
+  ["client", "files kept with a session (LV2 state:mapPath)",
+   "state_bag.h: StateBag::setFile() marks a path as a file, and " +
+   "lv2_wrapper.h has the host map it, on saving and on opening. " +
+   "tests/lv2_state_files_test.cpp",
+   "void setFile"],
+  ["client", "clap.param-indication",
+   "param_indication.h, clap_wrapper.h: a hardware mapping or automation the " +
+   "host marks on a parameter, as a dot on its control in a native editor " +
+   "and as sonore.onIndication in a page. tests/param_indication_test.cpp",
+   "struct ParamIndication"],
+  ["client", "clap.state-context",
+   "clap_wrapper.h: a state the host keeps as a preset brings the sound, and " +
+   "neither the bypass nor the window's size, whichever of the two " +
+   "extensions loads it. tests/user_presets_test.cpp",
+   "kStateContextExt"],
   ["client", "state dirty (the host's save prompt)",
-   "clap_wrapper.h: a DSP that reports whether its state has changed since the " +
-   "last save, so the host can ask before closing. Detected rather than " +
-   "required -- a plugin that does not answer is treated as always-dirty, which " +
-   "is the safe direction: an unnecessary prompt costs a click and a missing " +
-   "one costs the work",
+   "clap_wrapper.h: consumeStateDirty(), a DSP's word that something no " +
+   "parameter shows has changed, so the host can ask before closing. Passed on " +
+   "in every plugin format, LV2's state:StateChanged included; a file loaded " +
+   "through the editor is reported without it",
    "HasStateDirty"],
   ["client", "VST3 preset files (.vstpreset)",
    "preset_file.h: Vst3PresetFile, the format Steinberg's own browser reads. A " +
@@ -1045,7 +1132,9 @@ const MAP = [
   // ── audio_utils ─────────────────────────────────────────────────────
   ["utils", "MidiKeyboardComponent", "sonore.notes + the page's own keys", "api.__notes"],
   ["utils", "AudioVisualiserComponent", "sonore.level / db / vu", "api.__meter"],
-  ["utils", "AudioDeviceSelectorComponent", "the in-window picker", "inline void installDeviceBridge"],
+  ["utils", "AudioDeviceSelectorComponent",
+   "the in-window picker: in the page, or gfx/standalone_shell.h's panel over a " +
+   "plugin's own native editor (on Linux in an AppWindowX11, with no GTK)", "class StandaloneShell"],
   ["utils", "AudioAppComponent", "standalone App + processBlock", "inline void processBlock"],
   ["utils", "AudioThumbnail", "peak envelopes for a waveform display", "class AudioThumbnail"],
 
@@ -1152,8 +1241,8 @@ const MAP = [
    "class NoteIdBuffer"],
   ["dsp", "sample-accurate automation",
    "plugin.h: PluginDescriptor::automationGranularity. Where a host's automation " +
-   "moves a parameter inside a block, the CLAP and VST3 wrappers split the block " +
-   "there, so a change lands within N frames of where the host drew it, at any " +
+   "moves a parameter inside a block, the CLAP, VST3 and AUv3 wrappers split the " +
+   "block there, so a change lands within N frames of where the host drew it, at any " +
    "buffer size, with splits at least N frames apart; the DSP is only handed " +
    "shorter blocks. Off by default",
    "automationGranularity"],
@@ -1173,6 +1262,13 @@ const MAP = [
    "where synth.h's NoteModulation lets a note's own amount replace the " +
    "plugin-wide one, as CLAP has it, rather than add to it",
    "class ParamModBuffer"],
+  ["basics", "surround channel layouts, Audio Units",
+   "apple_channel_layout.h: Core Audio's layout tags, bitmaps and speaker " +
+   "lists as ChannelRoles. An Audio Unit wider than stereo offers a layout for " +
+   "each width it runs at, takes the host's own and tells the DSP which " +
+   "speaker each channel is, in the host's order; an AUv3 reads it from its " +
+   "bus format. RUN on macOS both ways (au_layout_test)",
+   "inline std::vector<uint8_t> rolesOfLayout"],
   ["basics", "channel routing matrix",
    "channel_matrix.h: ChannelMatrix. What a plugin uses when its input layout " +
    "and its output layout are not the same one -- a mono-to-stereo, a " +
@@ -1563,10 +1659,9 @@ const MAP = [
    "native window", "class NativeWindowX11"],
   ["gui", "ComponentPeer (macOS)",
    "gfx/window_cocoa.h: an NSView registered against the Objective-C runtime, " +
-   "so no .mm file and no mixed-language build. COMPILED on macOS by CI since " +
-   "2026-09-01, never RUN: no macOS test opens a window, and there is no Mac " +
-   "in this loop. The Win32 and X11 peers are checked against real windows; " +
-   "this one is not",
+   "so no .mm file and no mixed-language build. Checked against real windows, " +
+   "as the Win32 and X11 peers are: cocoa_window_test, and every format's editor " +
+   "in mac_editor_test",
    "class NativeWindowCocoa"],
   ["gui", "the Cocoa files, read by a compiler",
    "tests/cocoa_syntax.cpp against an Objective-C runtime shim. webview_cocoa.h " +
@@ -1671,7 +1766,7 @@ const MAP = [
    "Win32 WM_DROPFILES and X11 XDND, both routed to the same component " +
    "interface. XDND is a handshake -- the source waits for an answer BEFORE " +
    "the user may release -- so the X11 peer lights a target on hover where the " +
-   "Win32 one cannot. macOS is written but never run",
+   "Win32 one cannot",
    "isInterestedInFileDrag"],
   ["gui", "ResizableCornerComponent / ComponentBoundsConstrainer",
    "gfx/tooltip.h: a grip that ASKS for a size rather than taking one -- a " +
@@ -2028,7 +2123,13 @@ const MAP = [
    "so a value moved by the host's automation is said without being asked for " +
    "-- at most four times a second, the last value always. native_window_test " +
    "registers a client for both and hears the focus land on Gain and -12 then " +
-   "-18 dB as the host moves it",
+   "-18 dB as the host moves it.\n" +
+   "      And it ACTS: Invoke, Toggle, RangeValue and Value SetValue, SetFocus and " +
+   "ShowContextMenu, each carried out on the window's thread through the control's " +
+   "own keys and clicks. native_window_test does every one through a client: one " +
+   "bracketed edit a set, a disabled button and a read-only field refused, a " +
+   "button that closes its window, and a window too busy to answer, which is " +
+   "given up on after three seconds and does not do it later",
    "class RootProvider"],
   ["gui", "the accessibility bridge, macOS (NSAccessibility)",
    "gfx/accessibility_mac.h: MacAccessibilityRoot, the NSAccessibility bridge " +
@@ -2068,15 +2169,12 @@ const MAP = [
    "every action through real widgets, the element matching, the " +
    "announcer\'s rate limits and the flip with known numbers; " +
    "native_window_test still reads Gain, Freq and Shape through a real UIA " +
-   "client with the table behind it. COMPILED, NOT RUN: the bridge itself, " +
-   "with MSVC /W4 and clang against tests/au_shim, for arm64 and x86_64 " +
-   "(tests/mac_syntax_mac_input.cpp). No Mac has executed a line of it. " +
-   "tests/mac_input_selftest.cpp, macOS only, is what a Mac developer runs: " +
-   "it asks AppKit through the attribute API -- the path the accessibility " +
-   "server takes for VoiceOver -- for the tree, performs AXIncrement and " +
-   "AXPress, sets AXValue and AXFocused, hit-tests, and checks every frame " +
-   "against AppKit\'s own conversion. Until somebody has, this is written, " +
-   "not known to work",
+   "client with the table behind it. The bridge itself is RUN on an Intel Mac by " +
+   "tests/mac_input_selftest.cpp, by the methods AppKit calls for a reader: the " +
+   "tree, what each control reads, increment and press, setting a value and the " +
+   "focus, hit tests, every frame against AppKit\'s own conversion, and an " +
+   "editor closed by what the reader did. What VoiceOver says of it is for a " +
+   "person to hear (--wait)",
    "class MacAccessibilityRoot"],
   ["gui", "AlertWindow / DialogWindow",
    "gfx/alert.h: AlertOverlay. A plugin had NO way to tell the user anything -- " +
@@ -2345,8 +2443,7 @@ const MAP = [
    "AVIF and ICO in its refusal. tests/images_test.cpp; tests/fuzz_images.cpp " +
    "ran 72,059 mutated cases of the 25 fixtures under ASan with a per-case " +
    "deadline, none crashing or hanging. Run on Windows (MSVC, /W4 clean, " +
-   "after a bare windows.h too); macOS and Linux compiled only -- there is no " +
-   "platform code in them",
+   "after a bare windows.h too), Linux and macOS",
    "class JpegDecoder"],
   ["graphics", "ImageType / NativeImageType / SoftwareImageType",
    "gfx/image.h: ImageType with create, getTypeID and convert, and the two " +
@@ -2357,8 +2454,7 @@ const MAP = [
    "the same thing and say so by type ID. They exist so code written against " +
    "the reference's Image(format, w, h, clear, type) has somewhere to land. " +
    "create always clears: memory that held another plugin's pixels is not an " +
-   "optimisation. Tested in images_test (cleared, sized, convert is a copy); " +
-   "run on Windows, compiled only elsewhere",
+   "optimisation. Tested in images_test (cleared, sized, convert is a copy)",
    "class SoftwareImageType"],
   ["graphics", "ImageCache",
    "gfx/image.h: shared pointers to decoded Bitmaps by file path (with its " +
@@ -2375,7 +2471,7 @@ const MAP = [
    "No timer thread: each call purges, and purge() is there for an editor's " +
    "timer. Decoding happens outside the lock. images_test drives it on an " +
    "injected clock: shared decodes, expiry only when unheld, the budget's " +
-   "eviction order. Run on Windows, compiled only elsewhere",
+   "eviction order",
    "class ImageCache"],
   ["graphics", "ScaledImage",
    "gfx/image.h: a Bitmap with the scale it was drawn for -- getImage, " +
@@ -2385,7 +2481,7 @@ const MAP = [
    "chooses among renditions for a density, as Backing::scale reports it: the " +
    "smallest at least that dense, else the densest. images_test draws @2x art " +
    "at 1x and under a 2x transform and checks the edges land on the logical " +
-   "size. Run on Windows, compiled only elsewhere",
+   "size",
    "class ScaledImage"],
   ["graphics", "EdgeTable / PathFlatteningIterator",
    "gfx/graphics.h and gfx/path.h, as the rasteriser's own internals. Curves " +
@@ -2411,7 +2507,7 @@ const MAP = [
    "handed to drawImageTransformed. DrawableText's box is one. images_test: a " +
    "rotated box's bounds, a sheared one's containment following the lean, " +
    "every corner landing through transformFrom, and an image drawn through it " +
-   "filling the shape and nothing else. Run on Windows, compiled only elsewhere",
+   "filling the shape and nothing else",
    "struct Parallelogram"],
   ["graphics", "GlyphArrangement / PositionedGlyph / TypefaceMetrics / FontOptions",
    "gfx/font.h, inside Font rather than beside it. A run of text is walked once " +
@@ -2561,7 +2657,7 @@ const MAP = [
    "loaded at run time, so nobody links version.lib), from " +
    "CFBundleShortVersionString on macOS, else from what the host reported. " +
    "getPluginLoadedAs() reads the format from the MODULE's own path (.clap, " +
-   ".vst3, .component, .appex, .lv2, or the executable itself for the " +
+   ".vst3, .component, .appex, .lv2, .aaxplugin, or the executable itself for the " +
    "standalone), because one binary of this SDK carries several entry points.\n" +
    "      Logic's AUHostingService process is not Logic and is not called " +
    "Logic: the AU wrapper reads kAudioUnitProperty_AUHostIdentifier, the name " +
@@ -2572,8 +2668,7 @@ const MAP = [
    "name and NumVersion into HostInfo is RUN in sdk_tests. " +
    "Tested in tests/plugin_state_test.cpp, RUN on Windows: 38 executables, " +
    "bundles and reported names; module paths for every format; the installed " +
-   "REAPER's real version resource read (not launched); this process. macOS " +
-   "(against tests/au_shim) and Linux: compiled only",
+   "REAPER's real version resource read (not launched); this process",
    "class PluginHostType"],
   ["core", "PluginListComponent",
    "gfx/plugin_list.h: PluginListComponent, a view of a PluginCache -- which " +
@@ -2616,8 +2711,7 @@ const MAP = [
    "both sides of a stereo bus, state saved and restored into a second " +
    "instance. The state decoder and the hint rules are fuzzed under ASan -- " +
    "which found a one-sided bound of 1e30 giving an empty range, now treated " +
-   "as no bound. The test library builds as a .so too; Linux and macOS: " +
-   "compiled only here",
+   "as no bound. The test library is a .so on Linux, a .dylib on macOS",
    "class LADSPAPluginFormat"],
   ["core", "VSTPluginFormat",
    "deliberately never: hosting VST2 needs the VST2 SDK, which Steinberg " +
@@ -2638,9 +2732,9 @@ const MAP = [
    "resize and by a 30 Hz timer, because the tree has no move or visibility " +
    "listener. This row used to say a host's problem; host_au.h made this SDK a " +
    "host whose plugins have NSView editors.\n" +
-   "      COMPILED for macOS against tests/au_shim, NEVER RUN: no Mac here; " +
-   "mac_host_selftest.cpp embeds a plain NSView in a peer and checks where it " +
-   "went. Off macOS the class exists and setView() refuses with a reason, and the " +
+   "      RUN on a Mac: the nsview_embed test puts a plain NSView in a peer and " +
+   "checks where it went, through hiding, moving to another window and closing. " +
+   "Off macOS the class exists and setView() refuses with a reason, and the " +
    "placement arithmetic is RUN on Windows by mac_host_test.cpp",
    "class NSViewComponentWithParent"],
   ["gui", "FocusTraverser / KeyboardFocusTraverser",
@@ -2735,15 +2829,13 @@ const MAP = [
    "and setText interrupting a composition, XIM preedit draws and caret " +
    "moves -- 113 checks with the accessibility ones, clean under " +
    "AddressSanitizer; native_window_test still places the Windows " +
-   "composition point beside the caret. COMPILED, NOT RUN: the macOS half " +
-   "(au_shim, arm64 and x86_64, MSVC and clang) and the X11 half (the real " +
-   "Xlib.h, MSVC and clang). There is no Mac, no X server and no input " +
-   "method here, and the Xvfb x11_window_test runs under has no input " +
-   "method server. tests/mac_input_selftest.cpp drives NSTextInputClient " +
-   "through the view and a real keyDown:; tests/x11_input_selftest.cpp " +
+   "composition point beside the caret. tests/mac_input_selftest.cpp, RUN on an " +
+   "Intel Mac, drives NSTextInputClient through the view -- a Japanese " +
+   "composition, its ranges, where it is on the screen, its commit -- and a " +
+   "keyDown:. The X11 half is not run with an input method: the Xvfb that " +
+   "x11_window_test runs under has none. tests/x11_input_selftest.cpp " +
    "prints what was negotiated, checks the spot is the caret, and echoes " +
-   "every composition and commit while a developer types. Until somebody " +
-   "has typed into them, both are written, not known to work",
+   "every composition and commit while a developer types",
    "class TextInputSession"],
   ["gui", "ModalComponentManager",
    "gfx/alert.h: Overlay and AlertOverlay, which are drawn INSIDE the editor " +
@@ -2917,8 +3009,7 @@ const MAP = [
    "untouched and keeps WM_DROPFILES as before (making it an STA from inside " +
    "a plugin re-routes UI Automation's calls through a message loop the host " +
    "may not be pumping -- native_window_test's reader caught exactly that). " +
-   "ole32 is loaded at run time, not linked. performExternalDragDropOfText " +
-   "drags text OUT through DoDragDrop. Tested: an internal text drag " +
+   "ole32 is loaded at run time, not linked. Tested: an internal text drag " +
    "delivers enter (with position), moves, exit and drop, a refusing target " +
    "is skipped, an item drag is not mistaken for text; a UTF-8 string " +
    "round-trips through OleTextDataObject, CF_HDROP files parse as UTF-8 " +
@@ -2927,11 +3018,28 @@ const MAP = [
    "OLE thread its registration is confirmed by OLE refusing a second. RUN " +
    "on Windows.\n" +
    "      macOS: the view registers public.utf8-plain-text beside the file types " +
-   "and hands a drag with no files to a TextDragDispatcher -- compiled, " +
-   "never run; dragging text OUT is not implemented there (it needs an " +
-   "NSDraggingSource and the mouse-down NSEvent). X11: the XDND peer does " +
-   "not yet hand text to the dispatcher",
+   "and hands a drag with no files to a TextDragDispatcher, RUN on macOS " +
+   "with a pasteboard of the test's own (cocoa_window_test). X11: XDND, UTF8_STRING or text/plain when no file is in the " +
+   "drag, the source's whole list of types read, RUN against a second program " +
+   "on a real server. " +
+   "Text dragged OUT is external_drag.h's, below",
    "class TextDragAndDropTarget"],
+  ["gui", "performExternalDragDropOfFiles / performExternalDragDropOfText",
+   "gfx/external_drag.h: a clip onto a track of the host, a loop onto the " +
+   "desktop. Called from a component's mouseDown or mouseDrag; false when no " +
+   "drag began (no button down, or a file that is not there, checked before " +
+   "anything is offered), and a callback says whether it was taken. The " +
+   "component gets one mouseUp, so no gesture is left open. Windows: " +
+   "DoDragDrop with CF_HDROP or text. macOS: an NSDraggingSession going on " +
+   "from the event being handled. X11: XDND version 5 as the SOURCE, spoken " +
+   "by the editor's own window (X11DragSource): the target found through " +
+   "nested windows and XdndProxy, one Position at a time until it is " +
+   "answered, the drop held back until the last answer, Escape, and a target " +
+   "that quits is not waited for. Tested on Windows through OLE's own loop " +
+   "and by reading the data object back; on macOS up to the session, whose " +
+   "items, names, picture, operation and end are checked; on X11 against a " +
+   "second program on a real server, with the pointer the server's own",
+   "performExternalDragDropOfFiles"],
   ["gui", "Relative positioning: MarkerList, RelativeCoordinate, RelativePoint, " +
           "RelativeRectangle, RelativePointPath, RelativeParallelogram, " +
           "RelativeCoordinatePositionerBase",
@@ -2950,9 +3058,10 @@ const MAP = [
    "abs; evaluated in a RelativeScope.\n" +
    "      Cycles are detected, not looped on: a marker defined through itself " +
    "fails with the chain named (\"m1 -> m2 -> m3 -> m1\"), and a positioner " +
-   "re-entered while applying stops and flags every positioner in the loop " +
-   "(hasCycle) unless its answer has not changed -- so x from one component " +
-   "and y from the other converges and is not a cycle. The evaluator is " +
+   "re-entered while applying applies again if its answer has changed, and " +
+   "flags every positioner in the loop (hasCycle) only when that does not " +
+   "settle in a few rounds -- so x from one component and y from the other " +
+   "converges and is not a cycle. The evaluator is " +
    "detail::RelativeExpression, written here because the SDK has no general " +
    "Expression class: a bounded recursive-descent parser (length and depth " +
    "capped, numbers parsed without the C locale, non-finite ones refused) " +
@@ -3011,7 +3120,7 @@ const MAP = [
    "apply and leaves the rest, and hasRange is what tells a bridge whether the " +
    "numeric half means anything.\n" +
    "      The Windows bridge in gfx/uia_win32.h turns those fields into UIA's " +
-   "Value and RangeValue patterns, which is the same split arriving at the " +
+   "Value and RangeValue patterns, to read and to set, which is the same split arriving at the " +
    "same place -- it is just made at the bridge rather than at every control",
    "bool hasRange"],
   ["gui", "AccessibilityTableInterface / AccessibilityCellInterface",
@@ -3099,7 +3208,8 @@ const MAP = [
    "sharedEnvironment"],
   ["extras", "WebBrowserComponent's resource provider (files served at the page's origin)",
    "ui_assets.h + sonore_add_ui(): a FOLDER compiled into the plugin -- the page, its " +
-   "ES modules, images, fonts, HDRIs, models, wasm -- as UiAsset entries of a UiAssets " +
+   "ES modules, images, fonts, HDRIs, models, wasm, and sounds and videos a part at a " +
+   "time (UiRange) -- as UiAsset entries of a UiAssets " +
    "table, served at the page's own origin by every backend: WebView2 answers " +
    "https://<label>.sonore.invalid/ from WebResourceRequested, WebKitGTK and WKWebView " +
    "a sonore-ui:// scheme (registered secure and CORS-enabled on GTK, where module " +
@@ -3112,8 +3222,9 @@ const MAP = [
    "Windows by webview_page_test (modules importing modules, all 256 byte values, " +
    "types, 404, a Worker, WebGL2 read back) and clap_ui_folder (a plugin built " +
    "with UI_DIR/UI_ENTRY whose page proves the same before it moves a parameter); " +
-   "the WebKitGTK, WKWebView and Android servers COMPILED (gcc, the Apple shim, the " +
-   "NDK and javac) and not yet run",
+   "and on Linux by web_editor_x11_test (two plugins with a folder each in one host, " +
+   "a module, part of a file, what the page stored); the WKWebView server by " +
+   "webview_mac_selftest (the same, a sound sought in, and the keys), the Android one COMPILED (the NDK and javac) and not yet run",
    "struct UiAssets"],
   ["extras", "WebSliderRelay / WebComboBoxRelay / WebToggleButtonRelay / " +
              "WebControlParameterIndexReceiver",
@@ -3140,15 +3251,19 @@ const MAP = [
    "NSViewComponent adds an NSView to the peer's flipped view " +
    "(NSViewComponentWithParent, the reverse, is another row's). XEmbedComponent " +
    "speaks XEmbed as the embedder: a socket window, the client reparented in " +
-   "and told XEMBED_EMBEDDED_NOTIFY, activation and focus, kept to the socket's " +
-   "size -- or a socket id handed to another process to embed into. " +
-   "UIViewComponent and AndroidViewComponent are not built: this SDK has no iOS " +
-   "or Android target.\n" +
+   "and told XEMBED_EMBEDDED_NOTIFY, activation and focus, given the keys, kept " +
+   "to the socket's size -- or a socket id handed to another process to embed into. " +
+   "UIViewComponent and AndroidViewComponent are not built: nothing embeds a " +
+   "platform view in the iOS and Android peers.\n" +
    "      RUN on Windows: a foreign HWND parented, moved, sized, hidden with an " +
    "ancestor and released; the WebBrowser control created, in-place active, " +
    "reached through IWebBrowser2, moved, mouse-disabled and deleted, and a " +
-   "CLSID naming nothing failing cleanly. NSViewComponent and XEmbedComponent " +
-   "are compiled only",
+   "CLSID naming nothing failing cleanly. RUN on Linux against an X server, " +
+   "with a second connection as the client: handed over and coming by itself, " +
+   "shown as its _XEMBED_INFO says, typed into, taken along to another window, " +
+   "kept when the window or a plugin's editor closes, and gone at any moment. RUN on macOS: an " +
+   "NSView placed, hidden with an ancestor, taken along to another window, out " +
+   "of one that closes, sized to fit, and in a parent of either orientation",
    "class HWNDComponent"],
   ["extras", "CodeEditorComponent / CodeDocument / CPlusPlusCodeTokeniser / LuaTokeniser / " +
              "XmlTokeniser",
@@ -3223,7 +3338,8 @@ const MAP = [
    "StatusNotifierItem over D-Bus, a bus connection and object this SDK does " +
    "not carry (isAvailable says so). PushNotifications, the LOCAL half: Windows " +
    "through the tray balloon (a toast on 10 and 11), macOS " +
-   "UNUserNotificationCenter, Linux notify-send; REMOTE push is not here -- it " +
+   "UNUserNotificationCenter (a click heard through its delegate, set only " +
+   "where there is none), Linux notify-send; REMOTE push is not here -- it " +
    "needs APNs or FCM servers and credentials -- and getDeviceToken is empty.\n" +
    "      gfx/splash_screen.h: SplashScreen -- borderless, centred, topmost, off " +
    "the taskbar; deleteAfterDelay(minimum, removeOnMouseClick) fades it out " +
@@ -3253,8 +3369,10 @@ const MAP = [
    "clicks and the balloon's click as the shell sends them, Explorer's restart, " +
    "a notification and its click reaching the listener; the splash's style, " +
    "placement, timing at its edges, alpha read back from the window, the click " +
-   "and the self-deletion. NSStatusItem and UNUserNotificationCenter are " +
-   "compiled only",
+   "and the self-deletion. RUN on macOS (tests/tray_cocoa_test): the status " +
+   "item's image, mask, tooltip and removal, clicks by either button, twice, " +
+   "with Control and from the keyboard, and a notification's click from the " +
+   "message the system sends; none is posted there",
    "class SystemTrayIconComponent : public Component"],
   ["extras", "BubbleMessageComponent",
    "gfx/alert.h: CallOutBox with a caption, and TooltipManager for the fading " +
@@ -3516,7 +3634,7 @@ const MAP = [
    "offerAudioWorkgroup() wait-free from the audio thread, where an AU's " +
    "workgroupChanged() runs. The interval calls (os_workgroup_interval_*) belong " +
    "to the group's owner, CoreAudio's IO thread, and a joiner does not make them.\n" +
-   "      COMPILED for macOS, NEVER RUN (mac_host_selftest.cpp is the run). Off " +
+   "      RUN on a Mac by mac_host_selftest.cpp. Off " +
    "macOS the token is inactive and describe() says audio workgroups are an Apple " +
    "API, and a realtime pool runs its jobs and workgroupState() says nothing was " +
    "joined and why -- RUN on Windows by mac_host_test.cpp, with the Mach tick " +
@@ -3955,8 +4073,7 @@ const MAP = [
    "draw byte-identically to before the change and the 19 with text now draw " +
    "it, matching resvg with the same system fonts at a white-ink IoU of 0.98. " +
    "fuzz_images ran 17,691 mutations of the eight SVGs under ASan, none crashing " +
-   "or hanging. Run on Windows; macOS and " +
-   "Linux compiled only, font folders and directory walk written for both",
+   "or hanging",
    "class DrawableText"],
   ["graphics", "StrokeOptions",
    "gfx/stroke.h: StrokeStyle, with LineJoin and LineCap beside it, and " +
@@ -4004,7 +4121,7 @@ const MAP = [
    "audiofile.h: one loadAudioFile that sniffs the header and dispatches. The reference " +
    "has a registry because an application lets the USER add formats and then " +
    "asks which of them can open a file; the set here is fixed at build time -- " +
-   "WAV, AIFF, FLAC, MP3, Ogg Vorbis -- so the dispatch is a switch on the " +
+   "WAV, Wave64, AIFF, CAF, FLAC, MP3, Ogg Vorbis -- so the dispatch is a switch on the " +
    "first four bytes and there is no registry to populate or to get wrong.\n" +
    "      A fixed set is also the honest one for a plugin: what it can open is " +
    "a property of the plugin, not of the machine it is running on, so a sample " +
@@ -4015,10 +4132,10 @@ const MAP = [
    "readAudioFile"],
   ["extras", "AudioFormatReader over a MemoryInputStream (BinaryData)",
    "audiofile.h: every reader has a twin that takes the file's BYTES -- readAudioFile(data, " +
-   "size, &out), and readWav/readAiff/readFlac/readMp3/readOgg likewise -- for audio compiled " +
+   "size, &out), and readWav/readWave64/readAiff/readCaf/readFlac/readMp3/readOgg likewise -- for audio compiled " +
    "into the plugin, which cannot go missing the way a file beside it can. The file readers " +
-   "read the file and call the twin, so the two cannot disagree: dsp_options decodes fourteen " +
-   "WAV/AIFF/FLAC/MP3/Ogg fixtures both ways, bit for bit. ImpulseResponse::loadFromFileData() " +
+   "read the file and call the twin, so the two cannot disagree: dsp_options decodes fifteen " +
+   "WAV/Wave64/AIFF/CAF/FLAC/MP3/Ogg fixtures both ways, bit for bit. ImpulseResponse::loadFromFileData() " +
    "is the convolution's loadImpulseResponse from binary data",
    "inline bool readAudioFile(const void* fileData"],
   ["extras", "CoreAudioFormat / WindowsMediaAudioFormat",
@@ -4032,7 +4149,7 @@ const MAP = [
    "format that opens on one machine and not the next is a project that loads " +
    "with an empty sampler: readAudioFile keeps its fixed set until " +
    "enableSystemAudioFormats() puts the system decoders behind it, and even " +
-   "then the built-in WAV/AIFF/FLAC/MP3/Ogg decoders go first and the system " +
+   "then the built-in WAV/Wave64/AIFF/CAF/FLAC/MP3/Ogg decoders go first and the system " +
    "only sees what they refuse (an M4A; ADTS AAC, which shares MP3's sync; MP3 " +
    "inside a RIFF). mfplat is loaded at runtime from System32, so a Windows N " +
    "edition without Media Foundation gets isAvailable() == false rather than a " +
@@ -4045,9 +4162,9 @@ const MAP = [
    "minimp3 agrees to 87 dB; the dispatcher's choices are counted; a caller's " +
    "single-threaded apartment survives a decode; 1200 truncated and " +
    "byte-flipped files under ASan decode or refuse without a crash. " +
-   "CoreAudioFormat is COMPILED only (tests/mac_syntax_audio_io.cpp against " +
-   "au_shim, now with ExtAudioFile); its round-trip test runs when macOS CI " +
-   "does. Linux has no system codec API, and says so",
+   "CoreAudioFormat RUN on macOS: float WAV bit-exact, and AAC and ALAC made " +
+   "by afconvert, stereo and surround, in length, level and the order of their " +
+   "channels, which is a WAV's whatever the file's. Linux has no system codec API, and says so",
    "class WindowsMediaAudioFormat"],
   ["extras", "LAMEEncoderAudioFormat",
    "lame_encoder.h: LAMEEncoderAudioFormat, the way the reference does it -- the " +
@@ -4336,11 +4453,10 @@ const MAP = [
    "after. A context that cannot be created -- no driver, or the GDI 1.1 renderer over " +
    "remote desktop -- makes attachTo return false with the reason, and the component keeps " +
    "its software painting.\n" +
-   "      RUN on Windows (sdk/tests/opengl_test.cpp, AMD Radeon, GL 4.6 compatibility and 3.2 " +
-   "core, 4x MSAA): pixels read back from shaders, textures and the composited component, " +
-   "and 200 attach/detach cycles with GDI, USER and kernel handles flat. macOS and X11 are " +
-   "COMPILED ONLY -- against tests/au_shim (tests/mac_syntax_opengl.cpp) and real Xlib " +
-   "headers, by MSVC and clang -- and have not run on any machine. X11 has no surface clock: " +
+   "      RUN on Windows (sdk/tests/opengl_test.cpp, AMD Radeon and NVIDIA, GL 4.6 compatibility " +
+   "and 3.2 core, 4x MSAA), on macOS (Intel, GL 2.1 and 4.1 core, 4x MSAA) and on X11 (Mesa's " +
+   "software renderer, GL 4.5): pixels read back from shaders, textures and the composited " +
+   "component, and 200 attach/detach cycles with handles and descriptors flat. X11 has no surface clock: " +
    "the editor's own tick must call OpenGLContext::tick()",
    "class OpenGLContext"],
   ["opengl", "OpenGLShaderProgram / OpenGLTexture / OpenGLFrameBuffer / OpenGLHelpers",
@@ -4369,6 +4485,17 @@ const MAP = [
    "      Tested on Windows: a custom shader's ramp read back pixel by pixel, a GPU image " +
    "painted with Graphics, an OpenGLAppComponent initialised and shut down exactly once",
    "class OpenGLGraphicsContextCustomShader"],
+  ["opengl", "MetalContext / MetalRenderer / MetalFrame",
+   "gfx/metal.h, macOS: a CAMetalLayer over a component in a native editor, with a render " +
+   "thread of its own. A renderer gets a frame with the command buffer and an open, cleared " +
+   "encoder; the component's painting goes over it. Depth buffer, multisampling, vsync, " +
+   "newLibrary() from source, newTexture() from a Bitmap, and a slot per frame in flight whose " +
+   "last use the GPU has finished. It follows the component's position, size, clip and " +
+   "visibility, and closes the renderer when the host closes the window first.\n" +
+   "      RUN on macOS (sdk/tests/metal_test.cpp, Intel): pixels read back from the drawable " +
+   "and from the window server, and 120 opens and closes with memory flat. Elsewhere attachTo " +
+   "returns false with the reason; OpenGLContext is the one for every platform",
+   "class MetalContext"],
   ["opengl", "Matrix3D / Quaternion / Vector3D / Draggable3DOrientation",
    "gfx/maths3d.h, no GL needed. Vector3D (dot, cross, and the reference's * and ^), " +
    "Matrix3D column-major with frustum, perspective, orthographic, lookAt, axis-angle and " +
@@ -4572,7 +4699,13 @@ const MAP = [
    "edge drags, the drawn buttons and the bar's drag, zoom, minimise, kiosk, " +
    "topmost and alpha, keys reaching the tree through the frame, the menu-bar " +
    "hook with a stand-in component, windows deleting themselves from their own " +
-   "close. The NSWindow and X11 frames are compiled only",
+   "close. RUN on X11 (tests/desktop_window_x11_test, under a window manager of " +
+   "the test's own and under openbox): the client area where it was asked to be " +
+   "with a border round it, one window active at a time, maximise, minimise and " +
+   "full screen by the program and by the user, states asked for while hidden, " +
+   "fixed and limited sizes, the drawn bar's drag. RUN on macOS " +
+   "(tests/desktop_window_cocoa_test): the same but for minimising and full screen, " +
+   "which whoever is at the Mac would see",
    "class DocumentWindow : public ResizableWindow"],
   ["gui", "NativeMessageBox / MessageBoxOptions / ScopedMessageBox",
    "gfx/message_box.h: NativeMessageBox (show, showAsync, showScopedAsync and the " +
@@ -4591,7 +4724,8 @@ const MAP = [
    "      RUN on Windows: TaskDialog, MessageBoxW and the drawn box, each async " +
    "with a posted click and closed from code; the sync form answered from " +
    "another thread; the owner window. A box a person answers runs only with " +
-   "SONORE_INTERACTIVE_TESTS=1. NSAlert and zenity/kdialog are compiled only",
+   "SONORE_INTERACTIVE_TESTS=1. The NSAlert, and what zenity and kdialog are asked " +
+   "and answer, in message_box_test",
    "class NativeMessageBox"],
   ["gui", "ThreadWithProgressWindow",
    "gfx/progress_window.h: ThreadWithProgressWindow -- run() on a std::thread while " +
@@ -4655,7 +4789,7 @@ const MAP = [
    "Hz display, DXGI): 59.98 callbacks a second through a blocking message " +
    "loop; the test requires the display's rate within 40 % and runs.\n" +
    "      macOS: CVDisplayLink hopping to the main queue with dispatch_async_f, " +
-   "both looked up at run time -- compiled against the shim, never run. X11: " +
+   "both looked up at run time. RUN: 59 a second of a 60 Hz display. X11: " +
    "no display link -- a timer at XRandR's current rate (60 Hz if " +
    "unreadable), checked on every pump of the X11 peer, so the rate is the " +
    "lower of the monitor's and the host's pumping; compiled against the real " +
@@ -4780,7 +4914,7 @@ const MAP = [
    "refunded; garbage cycles are collected by trial deletion), and string " +
    "and array length checked before allocating. A script cannot catch any of " +
    "them.\n" +
-   "      Tested by sdk/tests/javascript_test.cpp: 140 scripts whose expected " +
+   "      Tested by sdk/tests/javascript_test.cpp: 164 scripts whose expected " +
    "values were each checked against node, the reference's additions, 17 " +
    "errors at their lines, native objects both ways, the limits (six endless " +
    "loops, recursion a million deep, 200,000 nested brackets, an array nested " +
@@ -4845,8 +4979,9 @@ const MAP = [
    "webcam is listed, opened and delivers frames and a still. fuzz_modules decodes 300 mutated " +
    "files under ASan. macOS (AVPlayer + AVPlayerItemVideoOutput, AVAssetReader, " +
    "AVCaptureSession -- through the Objective-C runtime, every C function by dlsym, and a " +
-   "refusal rather than a TCC kill when the host declares no camera use) COMPILED against " +
-   "tests/au_shim by MSVC and clang, never run. Linux: every entry point reports \"not " +
+   "refusal rather than a TCC kill when the host declares no camera use) RUN by the same test on " +
+   "a file AVFoundation wrote, on Intel; no camera frame has come through it. Faster than 2x " +
+   "AVPlayer shows key frames alone. Linux: every entry point reports \"not " +
    "available on this platform\" (compiled)",
    "class VideoComponent"],
 

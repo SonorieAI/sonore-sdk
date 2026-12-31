@@ -336,11 +336,13 @@ public:
     repaint();
   }
   bool keyPressed(const KeyPress& key) override {
+    if (!isEnabled()) return false;
     if (!key.is(KeyPress::Return) && !key.is(KeyPress::Down) && key.character != ' ') return false;
     if (onOpen) onOpen(true);
     return true;
   }
-  AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Button); }
+  AccessibleInfo accessibleInfo() const override { return buttonInfo(); }
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
 private:
   bool pressed_ = false;
@@ -480,11 +482,14 @@ public:
   }
 
   AccessibleInfo accessibleInfo() const override {
-    AccessibleInfo info = baseInfo(toggleable_ ? AccessibleRole::ToggleButton : AccessibleRole::Button);
+    AccessibleInfo info = buttonInfo(toggleable_, toggled_);
     if (info.name.empty()) info.name = textLabel();
-    if (toggleable_) info.value = toggled_ ? "on" : "off";
+    // While the toolbar is being edited it does what keyPressed does: nothing.
+    if (editingMode() != EditingMode::normalMode) info.actions &= ~accessibleActionBit(AccessibleAction::Press);
     return info;
   }
+
+  bool performAccessibleAction(AccessibleAction action) override { return pressForReader(action); }
 
   /** The constructor's `iconSvg` parsed to something drawable. */
   bool hasIcon() const { return !icon_.isEmpty(); }
@@ -541,8 +546,7 @@ public:
     if (vertical == vertical_) return;
     vertical_ = vertical;
     overflowButton_.vertical = vertical;
-    resized();
-    repaint();
+    layOutAgain();
   }
   /** What setVertical() set. */
   bool isVertical() const { return vertical_; }
@@ -558,9 +562,7 @@ public:
     if (style == style_) return;
     style_ = style;
     for (auto& item : items_) item->setStyle(style);
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
   /** The style items are given (iconsWithText by default). */
   ToolbarItemStyle style() const { return style_; }
@@ -599,7 +601,11 @@ public:
   void addDefaultItems(ToolbarItemFactory& factory) {
     std::vector<int> ids;
     factory.getDefaultItemSet(ids);
-    for (int id : ids) addItem(factory, id);
+    detail::DeletionWatch here(this); // see layOutAgain()
+    for (int id : ids) {
+      if (here.deleted) return;
+      addItem(factory, id);
+    }
   }
 
   /** Take an item off, destroying it. */
@@ -614,15 +620,14 @@ public:
     item->toolbar_ = nullptr;
     item->setVisible(true);
     item->setEditingMode(ToolbarItemComponent::EditingMode::normalMode);
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
     return item;
   }
 
   /** Remove and destroy every item; calls onItemsChanged once per item. */
   void clear() {
-    while (!items_.empty()) removeAndReturnItem((int) items_.size() - 1);
+    detail::DeletionWatch here(this); // onItemsChanged may be the end of it
+    while (!here.deleted && !items_.empty()) removeAndReturnItem((int) items_.size() - 1);
   }
 
   /** Move an item to a new place along the toolbar. */
@@ -636,9 +641,7 @@ public:
     std::unique_ptr<ToolbarItemComponent> item = std::move(items_[(size_t) from]);
     items_.erase(items_.begin() + (long) from);
     items_.insert(items_.begin() + (long) to, std::move(item));
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
 
   /** Fired whenever the arrangement or the style changes, so an owner can
@@ -678,8 +681,12 @@ public:
       if (id > -1000000 && id < 1000000) ids.push_back((int) id);
       p = end;
     }
+    detail::DeletionWatch here(this); // as in clear()
     clear();
-    for (int id : ids) addItem(factory, id);
+    for (int id : ids) {
+      if (here.deleted) return true;
+      addItem(factory, id);
+    }
     return true;
   }
 
@@ -859,13 +866,21 @@ private:
     // The chevron and the mark stay above every item.
     overflowButton_.toFront();
     if (mark_.parent() == this) mark_.toFront();
-    resized();
-    repaint();
-    changed();
+    if (layOutAgain()) changed();
   }
 
   void changed() {
     if (onItemsChanged) onItemsChanged();
+  }
+
+  /** False when the toolbar has gone: an item there is no room for is hidden,
+   *  a field in it commits as it loses the keyboard, and its owner may answer
+   *  with that. */
+  bool layOutAgain() {
+    detail::DeletionWatch here(this);
+    resized();
+    if (!here.deleted) repaint();
+    return !here.deleted;
   }
 
   /**
@@ -906,10 +921,12 @@ private:
     }
 
     float at = 0.0f;
+    detail::DeletionWatch here(this);
     for (size_t i = 0; i < n; ++i) {
       ToolbarItemComponent* item = items_[i].get();
       if ((int) i >= firstHidden_) {
         item->setVisible(false);
+        if (here.deleted || n != items_.size()) return; // see layOutAgain()
         continue;
       }
       float size = pref[i];
@@ -1063,8 +1080,8 @@ public:
   void itemDropped(const DragSource& source, Point) override {
     dropHover_ = false;
     const int index = toolbar_.indexOfItem(source.source);
-    if (index >= 0) toolbar_.removeToolbarItem(index);
     repaint();
+    if (index >= 0) toolbar_.removeToolbarItem(index); // last: its owner hears of it
   }
 
   AccessibleInfo accessibleInfo() const override { return baseInfo(AccessibleRole::Group); }
@@ -1110,15 +1127,17 @@ public:
         if (styles_[i] == toolbar_.style()) styleBox_.setSelectedIndex((int) i, false);
       styleBox_.setAccessibleName("Toolbar style");
       styleBox_.onChange = [this](int index) {
+        DeletionWatch here(this);
         if (index >= 0 && index < (int) styles_.size()) toolbar_.setStyle(styles_[(size_t) index]);
-        palette_.resized();
+        if (!here.deleted) palette_.resized();
       };
       addChild(&styleBox_);
     }
     if (flags_ & Toolbar::showResetToDefaultsButton) {
       reset_.onClick = [this]() {
+        DeletionWatch here(this); // this goes with the toolbar
         toolbar_.clear();
-        toolbar_.addDefaultItems(factory_);
+        if (!here.deleted) toolbar_.addDefaultItems(factory_);
       };
       addChild(&reset_);
     }
@@ -1280,7 +1299,7 @@ inline Component* ToolbarItemComponent::customisationDialog() const {
   // dialog: the nearest ancestor that takes the keyboard is it.
   if (toolbar_) return toolbar_->customiser_.get();
   for (Component* c = parent(); c; c = c->parent())
-    if (c->wantsKeyboardFocus()) return c;
+    if (c->takesKeyboardFocus()) return c;
   return nullptr;
 }
 

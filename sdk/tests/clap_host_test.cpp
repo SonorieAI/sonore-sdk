@@ -15,6 +15,7 @@
 #include <clap/clap.h>
 #include <clap/factory/preset-discovery.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -37,7 +38,9 @@ static void closeLib(LibHandle h) { FreeLibrary(h); }
 #else
 #include <dlfcn.h>
 using LibHandle = void*;
-static LibHandle openLib(const char* path) { return dlopen(path, RTLD_LOCAL | RTLD_NOW); }
+static LibHandle openLib(const char* path) { // a bare name is a file here, not a system library
+  return dlopen((std::strchr(path, '/') ? std::string(path) : std::string("./") + path).c_str(), RTLD_LOCAL | RTLD_NOW);
+}
 static void* symbol(LibHandle h, const char* name) { return dlsym(h, name); }
 static void closeLib(LibHandle h) { dlclose(h); }
 #endif
@@ -338,7 +341,12 @@ static bool paramTryPush(const clap_output_events_t*, const clap_event_header_t*
   return true;
 }
 
+/** Every parameter value pushed. */
+static std::vector<clap_event_param_value_t> g_emittedValues;
+
 static bool outTryPush(const clap_output_events_t*, const clap_event_header_t* h) {
+  if (h && h->type == CLAP_EVENT_PARAM_VALUE && h->space_id == CLAP_CORE_EVENT_SPACE_ID)
+    g_emittedValues.push_back(*reinterpret_cast<const clap_event_param_value_t*>(h));
   if (h && h->type == CLAP_EVENT_NOTE_END && h->space_id == CLAP_CORE_EVENT_SPACE_ID) {
     g_noteEnds.push_back(*reinterpret_cast<const clap_event_note_t*>(h));
   } else if (h && h->type == CLAP_EVENT_MIDI && h->space_id == CLAP_CORE_EVENT_SPACE_ID) {
@@ -648,6 +656,14 @@ int main(int argc, char** argv) {
   // ── Activate + process ────────────────────────────────────────────────────
   const uint32_t blockSize = 128;
   const double sampleRate = 48000.0;
+  {
+    // Refused, and not carried into prepare(): see the VST3 test.
+    bool refused = true;
+    for (double rate : {0.0, -48000.0, std::numeric_limits<double>::infinity(), std::nan("")})
+      refused = refused && !plugin->activate(plugin, rate, 1, blockSize);
+    check(refused && !plugin->activate(plugin, sampleRate, 1, UINT32_MAX),
+          "a rate that is none is refused, and a block that fits in no memory");
+  }
   check(plugin->activate(plugin, sampleRate, 1, blockSize), "the plugin activates");
   check(plugin->start_processing(plugin), "processing starts");
 
@@ -805,11 +821,21 @@ int main(int argc, char** argv) {
     // Note on -> it must sound.
     events.storage.clear();
     events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0); // A4
+    // Notes on minus notes off, over what the plugin emitted: how many it has
+    // left sounding.
+    const auto sounding = [&] {
+      int up = 0;
+      for (const auto& e : g_emitted.events)
+        up += (e.data[0] & 0xF0) == 0x90 ? 1 : ((e.data[0] & 0xF0) == 0x80 ? -1 : 0);
+      return up;
+    };
+    int soundingBefore = 0; // from the block below, which the run after it goes on from
     if (expectMidiOut) {
       // The first step lands ON the key, not one step after it. The step
       // clock started from zero, so the first note came a whole step late --
       // two seconds at the slowest rate, which a player reads as a dead key.
       run(1, true);
+      soundingBefore = sounding();
       int firstOnAt = -1;
       for (const auto& e : g_emitted.events)
         if ((e.data[0] & 0xf0) == 0x90 && e.data[2] > 0) {
@@ -837,6 +863,29 @@ int main(int argc, char** argv) {
       }
       check(pitchesInRange, "…with data bytes inside MIDI's 7-bit range");
       check(offsetsInBlock, "…and frame offsets inside the block the host gave");
+
+      // What is on its way out has an end, however it is stopped. A panic (a
+      // choke of every key, which the wrapper turns into All Sound Off) was
+      // passed on and the keys stayed held: the arpeggio went on after a
+      // DAW's stop. And a reset forgot the note that was sounding without
+      // ending it, so the instrument after this held it. An arpeggiator's
+      // rules: a fixture that plays a note of its own every block has none.
+      const bool arpeggiator = desc->name && std::strstr(desc->name, "Arp") != nullptr;
+      int left = soundingBefore + sounding(); // from the two runs above
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_CHOKE, -1, 0.0, 0);
+      run(oneSecond / 2, true);
+      left += sounding();
+      if (arpeggiator)
+        check(left == 0 && g_emitted.countStatus(0x90) == 0, "a panic ends the arpeggio, and not only the synth");
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0);
+      run(1, true);
+      if (arpeggiator) check(sounding() == 1, "the first note is played as the key goes down, not a step later");
+      plugin->reset(plugin);
+      run(1, true);
+      if (arpeggiator) check(sounding() == -1, "and a reset ends the note that was sounding");
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0); // held again, as the note-off below expects
+      run(1, true);
     } else {
       check(playing.energy > 0.0, "note-on makes the instrument sound");
     }
@@ -848,6 +897,32 @@ int main(int argc, char** argv) {
     run(oneSecond * 3, true); // let the release finish
     const Result released = run(oneSecond / 4, true);
     check(released.peak < 1e-3, "note-off releases back to silence");
+
+    // A key or channel past MIDI's. The wrapper kept seven and four bits of
+    // them, so a note-on for key 300 played key 44, and a note-off for key 300
+    // ended key 44 while the player still held it. The VST3 build refused
+    // such a note-on already. Measured against the same key held with no
+    // note-off at all, so an instrument whose notes die away by themselves is
+    // not failed for it.
+    if (!expectMidiOut) {
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_ON, 300, 1.0, 0);
+      events.addNote(CLAP_EVENT_NOTE_ON, 60, 1.0, 0, 40);
+      const Result wild = run(oneSecond / 4, true);
+      check(wild.finite && wild.peak < 1e-4, "a note-on for key 300, or on channel 40, plays nothing");
+      events.addNote(CLAP_EVENT_NOTE_ON, 44, 1.0, 0);
+      run(oneSecond * 3, true);
+      const Result held = run(oneSecond / 4, true);
+      events.addNote(CLAP_EVENT_NOTE_OFF, 300, 0.0, 0);
+      events.addNote(CLAP_EVENT_NOTE_OFF, 44, 0.0, 0, 40);
+      run(oneSecond * 3, true);
+      const Result after = run(oneSecond / 4, true);
+      if (held.peak > 1e-3)
+        check(after.peak > held.peak * 0.5, "...and a note-off for key 300, or on channel 40, ends no note held");
+      events.addNote(CLAP_EVENT_NOTE_OFF, 44, 0.0, 0);
+      run(oneSecond * 3, true);
+      check(run(oneSecond / 4, true).peak < 1e-3, "...while the note's own note-off still ends it");
+    }
 
     // ── The damper pedal ────────────────────────────────────────
     //
@@ -949,6 +1024,27 @@ int main(int argc, char** argv) {
       std::snprintf(line, sizeof(line), "reset() silences a note still held, which no note-off "
                     "will ever end (peak %.4f after it)", afterReset.peak);
       check(afterReset.peak < 1e-3, line);
+
+      // With the damper down as it is reset, and its release never sent: the
+      // pedal went on holding every note played afterwards.
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 127, 0);
+      events.addNote(CLAP_EVENT_NOTE_ON, 69, 1.0, 0);
+      run(oneSecond / 4, true);
+      events.storage.clear();
+      plugin->reset(plugin);
+      events.addNote(CLAP_EVENT_NOTE_ON, 64, 1.0, 0);
+      const Result next = run(oneSecond / 4, true);
+      events.storage.clear();
+      events.addNote(CLAP_EVENT_NOTE_OFF, 64, 0.0, 0);
+      run(oneSecond * 3, true);
+      const Result ended = run(oneSecond / 4, true);
+      std::snprintf(line, sizeof(line), "...and lets the pedal up: a note played after it ends with its key "
+                    "(peak %.4f, then %.4f)", next.peak, ended.peak);
+      check(next.peak > 1e-3 && ended.peak < 1e-3, line);
+      events.storage.clear();
+      events.addMidi(0xb0, 64, 0, 0);
+      run(oneSecond, true);
     }
 
     // The first note after a reset plays at the level the Level control
@@ -1130,6 +1226,7 @@ int main(int argc, char** argv) {
     params->get_info(plugin, i, &info);
     double v = 0.0;
     params->get_value(plugin, info.id, &v);
+    if (info.flags & CLAP_PARAM_IS_READONLY) continue; // not a host's to move
     if (std::fabs(v - info.max_value) > 1e-4) tookMax = false;
   }
   check(tookMax, "parameter events land on the plugin's state");
@@ -1167,6 +1264,36 @@ int main(int argc, char** argv) {
   plugin->process(plugin, &process);
   events.storage.clear();
   plugin->reset(plugin);
+
+
+  // ── Turned down, and started ──────────────────────────────────────────────
+  // A host resets a plugin each time it starts to play. One whose gain begins
+  // at a guess and glides to where the control is lets a track that has been
+  // turned down be heard for a moment every time: five of the examples began
+  // at unity, and one at -24 dB played its first moments 19 dB too loud.
+  if (!isInstrument) {
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (!params->get_info(plugin, i, &info)) continue;
+      if ((std::strcmp(info.name, "Output") != 0 && std::strcmp(info.name, "Gain") != 0) ||
+          info.min_value > -20.0 || info.default_value != 0.0)
+        continue;
+      events.addParam(info.id, info.min_value, 0);
+      run(oneSecond / 2, false);
+      const double quiet = run(oneSecond / 4, false).peak;
+      plugin->reset(plugin);
+      const double starting = run(4, false).peak;
+      std::printf("  ---- %s at %.0f dB: %.5f, and %.5f from a reset ----\n", info.name,
+                  info.min_value, quiet, starting);
+      // Or as the input would be at that gain, for one that is mostly a filter.
+      const double least = 0.25 * std::pow(10.0, info.min_value / 20.0);
+      check(starting < (quiet + least) * 2.0, "turned down, it is as quiet when it starts as later");
+      events.addParam(info.id, info.default_value, 0);
+      run(oneSecond / 4, false);
+      plugin->reset(plugin);
+      break;
+    }
+  }
 
   // ── Latency ───────────────────────────────────────────────────────────────
   // A DSP that delays its signal has to say so, or the host cannot time-align
@@ -1558,7 +1685,17 @@ int main(int argc, char** argv) {
       check(pages > 0, "…on at least one page");
       // Enough pages to hold everything: with eight slots each, fewer than
       // ceil(n/8) means something was dropped.
-      check(pages >= (nParams + 7) / 8, "…and enough of them to hold every control");
+      // A meter turns nothing and a hidden parameter is not shown: neither
+      // is a control, and neither gets a knob.
+      const auto turns = [&](uint32_t i) {
+        clap_param_info_t info{};
+        return params->get_info(plugin, i, &info) &&
+               (info.flags & (CLAP_PARAM_IS_READONLY | CLAP_PARAM_IS_HIDDEN)) == 0;
+      };
+      uint32_t controls = 0;
+      for (uint32_t i = 0; i < nParams; ++i)
+        if (turns(i)) ++controls;
+      check(pages >= (controls + 7) / 8, "…and enough of them to hold every control");
 
       std::vector<int> seen((size_t) nParams, 0);
       bool namesOk = true, idsOk = true;
@@ -1593,7 +1730,7 @@ int main(int argc, char** argv) {
       // spending one of eight knobs on it would waste a slot and put an
       // accidental mute under the user's hand.
       int missing = 0, duplicated = 0;
-      bool bypassOnAPage = false;
+      bool bypassOnAPage = false, deadKnob = false;
       for (size_t i = 0; i < seen.size(); ++i) {
         clap_param_info_t info{};
         const bool isBypass = params->get_info(plugin, (uint32_t) i, &info) &&
@@ -1602,10 +1739,15 @@ int main(int argc, char** argv) {
           if (seen[i] > 0) bypassOnAPage = true;
           continue;
         }
+        if (!turns((uint32_t) i)) {
+          if (seen[i] > 0) deadKnob = true;
+          continue;
+        }
         if (seen[i] == 0) ++missing;
         if (seen[i] > 1) ++duplicated;
       }
       check(!bypassOnAPage, "…the host's own bypass does not take one of the eight knobs");
+      check(!deadKnob, "…and neither does a meter or a parameter the plugin hides");
       std::printf("  ---- remote controls: %u pages, %d unreachable, %d duplicated ----\n",
                   (unsigned) pages, missing, duplicated);
       check(missing == 0, "…and no control is left unreachable from the hardware");
@@ -1974,6 +2116,92 @@ int main(int argc, char** argv) {
       plugin->process(plugin, &process);
       events.storage.clear();
       const double tremolo = swing();
+
+      // Half a second from a reset, then the next note if there is one, over
+      // the first, and another half.
+      const int halfSecond = oneSecond / 2;
+      auto line = [&](int16_t key, double velocity, int16_t next, double nextVelocity) {
+        plugin->reset(plugin);
+        events.storage.clear();
+        events.addNote(CLAP_EVENT_NOTE_ON, key, velocity, 0);
+        std::vector<float> out;
+        for (int b = 0; b < 2 * halfSecond; ++b) {
+          if (b == halfSecond && next >= 0) events.addNote(CLAP_EVENT_NOTE_ON, next, nextVelocity, 0);
+          plugin->process(plugin, &process);
+          events.storage.clear();
+          out.insert(out.end(), outL.begin(), outL.begin() + blockSize);
+        }
+        return out;
+      };
+      // Its random shapes, S&H and Drift, on the cutoff.
+      events.addParam(ids[1], 1.0, 0);
+      events.addParam(ids[2], 60.0, 0);
+      bool repeats = true;
+      for (const double shape : {4.0, 5.0}) {
+        events.addParam(ids[4], shape, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> first = line(48, 1.0, -1, 0.0);
+        repeats = repeats && first == line(48, 1.0, -1, 0.0);
+      }
+      check(repeats, "a random LFO goes the same way each time the song is rendered from a reset");
+
+      // A legato line has the key and the velocity of the note it is on.
+      double wasMode = 0.0, wasCutoff = 0.0, wasResonance = 0.0;
+      const uint32_t mode = findParam("Mode", &wasMode), cutoff = findParam("Cutoff", &wasCutoff),
+                     resonance = findParam("Resonance", &wasResonance);
+      if (mode != UINT32_MAX && cutoff != UINT32_MAX && resonance != UINT32_MAX) {
+        const size_t half = (size_t) halfSecond * blockSize;
+        auto level = [&](const std::vector<float>& out) { // the last tenth of a second
+          double e = 0.0;
+          for (size_t i = out.size() - 4800; i < out.size(); ++i) e += (double) out[i] * out[i];
+          return std::sqrt(e / 4800.0);
+        };
+        events.addParam(mode, 2.0, 0); // Legato
+        events.addParam(cutoff, 1000.0, 0);
+        events.addParam(ids[2], 100.0, 0);
+        double most = 0.0;
+        for (const double source : {3.0, 4.0}) { // Velocity, Key
+          events.addParam(ids[0], source, 0);
+          plugin->process(plugin, &process);
+          const double alone = level(line(72, 0.9, -1, 0.0));
+          most = std::max(most, std::fabs(20.0 * std::log10(level(line(36, 0.2, 72, 0.9)) / alone)));
+        }
+        std::printf("  ---- Velocity and Key -> Cutoff: a legato C5 is at most %.2f dB from the same note alone ----\n", most);
+        check(most < 0.5, "a legato note has its own velocity and key in the matrix, and not the line's first note's");
+
+        // The routes off and the filter shut, so nothing else in it is steep.
+        events.addParam(ids[0], 0.0, 0);
+        events.addParam(cutoff, 200.0, 0);
+        events.addParam(resonance, 0.0, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> louder = line(36, 0.15, 38, 1.0);
+        auto steepest = [&](size_t from, size_t to) {
+          double step = 0.0;
+          for (size_t i = from; i < to; ++i) step = std::max(step, (double) std::fabs(louder[i] - louder[i - 1]));
+          return step;
+        };
+        const double atNote = steepest(half - 1, half + 100), itsOwn = steepest(2 * half - 4800, 2 * half);
+        std::printf("  ---- the largest step at a louder legato note is %.2f of that note's own ----\n", atNote / itsOwn);
+        check(atNote < 0.6 * itsOwn, "and its velocity is glided to: no step in the level where it starts");
+
+        // Velocity on the level as well, a loud note and then a soft one. The
+        // same line with both loud, divided out, leaves the gain alone.
+        events.addParam(ids[0], 3.0, 0);
+        events.addParam(ids[1], 4.0, 0);
+        plugin->process(plugin, &process);
+        const std::vector<float> softer = line(36, 1.0, 38, 0.2), loud = line(36, 1.0, 38, 1.0);
+        float peak = 0.0f;
+        for (const float x : loud) peak = std::max(peak, std::fabs(x));
+        double jump = 0.0;
+        for (size_t i = half; i < half + 1000; ++i)
+          if (std::fabs(loud[i]) > 0.1f * peak && std::fabs(loud[i - 1]) > 0.1f * peak)
+            jump = std::max(jump, std::fabs((double) softer[i] / loud[i] - (double) softer[i - 1] / loud[i - 1]));
+        std::printf("  ---- Velocity -> Level: the gain moves by at most %.4f a sample at a softer legato note ----\n", jump);
+        check(jump > 0.0 && jump < 0.01, "...nor with a route from it to the level");
+        events.addParam(mode, wasMode, 0);
+        events.addParam(cutoff, wasCutoff, 0);
+        events.addParam(resonance, wasResonance, 0);
+      }
       for (int k = 0; k < 5; ++k) events.addParam(ids[k], was[k], 0);
       plugin->process(plugin, &process);
       events.storage.clear();
@@ -2285,6 +2513,54 @@ int main(int argc, char** argv) {
     plugin->process(plugin, &process);
     checkNear(outR[0], 0.10, 1e-3, "…and a stopped transport reads as stopped");
     process.transport = nullptr;
+  }
+
+  // ── A transport no host should send ───────────────────────────────────────
+  // An infinite tempo with a time signature, in a block that automation cuts
+  // into pieces, four beats into a count-in. Carrying the bar across the
+  // pieces was a loop of a bar a turn; the infinite tempo, cast to a beat
+  // count, wrapped the negative position round to 9e18, a billion turns a
+  // piece, and the audio thread spent seconds a block in process(). Then a
+  // bar start far behind the position, which a host's own bug can send.
+  {
+    clap_event_transport_t tp{};
+    tp.header.size = sizeof(tp);
+    tp.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+    tp.header.type = CLAP_EVENT_TRANSPORT;
+    tp.flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE |
+               CLAP_TRANSPORT_HAS_TIME_SIGNATURE | CLAP_TRANSPORT_IS_PLAYING;
+    tp.tempo = HUGE_VAL;
+    tp.song_pos_beats = tp.bar_start = (clap_beattime) (-4 * CLAP_BEATTIME_FACTOR);
+    tp.tsig_num = 4;
+    tp.tsig_denom = 4;
+    process.transport = &tp;
+    bool finite = true;
+    double slowest = 0.0;
+    for (int pass = 0; pass < 2; ++pass) {
+      events.storage.clear();
+      // Every control moved at three frames: a plugin that asks for
+      // sample-accurate automation is cut there (one modulated per note is
+      // not, so all of them, not the first).
+      for (uint32_t at : {16u, 48u, 96u})
+        for (uint32_t i = 0; i < nParams; ++i) {
+          clap_param_info_t info{};
+          if (params->get_info(plugin, i, &info) && !(info.flags & CLAP_PARAM_IS_READONLY))
+            events.addParam(info.id, info.default_value, at);
+        }
+      for (uint32_t i = 0; i < blockSize; ++i) { inL[i] = inR[i] = 0.1f; }
+      const auto began = std::chrono::steady_clock::now();
+      plugin->process(plugin, &process);
+      slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+      for (uint32_t i = 0; i < blockSize; ++i) finite = finite && std::isfinite(outL[i]) && std::isfinite(outR[i]);
+      tp.tempo = 120.0;
+      tp.song_pos_beats = (clap_beattime) 4000000000000000000LL; // far past the bar start of 8
+    }
+    events.storage.clear();
+    process.transport = nullptr;
+    char line[200];
+    std::snprintf(line, sizeof line, "a block at an infinite tempo, or with its bar start far behind, is played "
+                  "through finite and in time (the slower took %.1f ms)", slowest * 1000.0);
+    check(finite && slowest < 0.25, line);
   }
 
   // ── Aux output buses ──────────────────────────────────────────────────────
@@ -2698,6 +2974,54 @@ int main(int argc, char** argv) {
     check(quietKey.energy > 0.0, "with a silent key the main signal passes");
     check(hotKey.energy < quietKey.energy * 0.5,
           "a hot key ducks the main signal (the sidechain reaches the DSP)");
+
+    // ── And it says by how much ───────────────────────────────────
+    //
+    // A read-only parameter is the plugin's to move. The host is told when it
+    // does, is told not to record it, and gets nowhere by writing to it.
+    clap_param_info_t reading{};
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (params->get_info(plugin, i, &info) && (info.flags & CLAP_PARAM_IS_READONLY)) reading = info;
+    }
+    check(reading.name[0] != 0 && !(reading.flags & CLAP_PARAM_IS_AUTOMATABLE),
+          "the ducker publishes a read-only parameter, which cannot be automated");
+    // The key is silent again: let go, with the shortest release rather than
+    // the longest, which is where the automation above left it.
+    events.storage.clear();
+    for (uint32_t i = 0; i < nParams; ++i) {
+      clap_param_info_t info{};
+      if (params->get_info(plugin, i, &info) && std::strcmp(info.name, "Release") == 0)
+        events.addParam(info.id, info.min_value, 0);
+    }
+    run(200, false);
+    events.storage.clear();
+    g_emittedValues.clear();
+    run(4, false);
+    check(g_emittedValues.empty(), "a reading that stands still is not repeated");
+    for (uint32_t i = 0; i < blockSize; ++i) scL[i] = scR[i] = 0.9f;
+    run(20, false);
+    std::fill(scL.begin(), scL.end(), 0.0f);
+    std::fill(scR.begin(), scR.end(), 0.0f);
+    bool wellMade = !g_emittedValues.empty();
+    for (const auto& e : g_emittedValues)
+      wellMade = wellMade && e.param_id == reading.id && e.header.time < blockSize &&
+                 (e.header.flags & CLAP_EVENT_DONT_RECORD) && !(e.header.flags & CLAP_EVENT_IS_LIVE) &&
+                 e.value >= reading.min_value && e.value <= reading.max_value;
+    check(wellMade, "one that moves is sent, in range, marked not to be recorded");
+    double now = -1.0;
+    params->get_value(plugin, reading.id, &now);
+    check(!g_emittedValues.empty() && now == g_emittedValues.back().value && now > 3.0,
+          "and asking gives the value last sent");
+
+    events.addParam(reading.id, 33.0, 0);
+    clap_output_events_t sink{};
+    sink.try_push = outTryPush;
+    params->flush(plugin, events.events(), &sink); // no block runs, so nothing hides a write
+    events.storage.clear();
+    double after = -1.0;
+    params->get_value(plugin, reading.id, &after);
+    check(after == now, "a host that writes to it changes nothing");
   }
 
   // ── State round-trip ──────────────────────────────────────────────────────
@@ -3403,8 +3727,9 @@ int main(int argc, char** argv) {
       params->get_info(plugin, nParamsNow - 1, &last);
       double lastValue = 0.0;
       params->get_value(plugin, last.id, &lastValue);
-      checkNear(lastValue, last.default_value, 1e-3,
-                "…and the one it never heard of sits at its default");
+      if (!(last.flags & CLAP_PARAM_IS_READONLY)) // which no session sets
+        checkNear(lastValue, last.default_value, 1e-3,
+                  "…and the one it never heard of sits at its default");
     }
 
     // ── And from a plugin that had MORE ────────────────────────────────────
@@ -3459,7 +3784,17 @@ int main(int argc, char** argv) {
       // DOUBLE on every round trip until it clamped -- and persist the
       // inflated size into the session. Set a 2x scale, echo the reported
       // size back, and require it to be STABLE.
+#if defined(__APPLE__)
+      // A window measured in points is scaled by the system, not by a plugin.
+      uint32_t before[2] = {}, after[2] = {};
+      gui->get_size(plugin, &before[0], &before[1]);
+      const bool taken = gui->set_scale && gui->set_scale(plugin, 2.0);
+      gui->get_size(plugin, &after[0], &after[1]);
+      check(!taken && after[0] == before[0] && after[1] == before[1], "a scale is refused where windows are in points");
+      if (false) {
+#else
       if (gui->set_scale) {
+#endif
         gui->set_scale(plugin, 2.0);
         uint32_t d1 = 0, e1 = 0;
         gui->get_size(plugin, &d1, &e1);
@@ -3471,6 +3806,17 @@ int main(int argc, char** argv) {
                       "at 2x scale the size survives a set/get round trip: %ux%u -> %ux%u, "
                       "not doubled", d1, e1, d2, e2);
         check(d2 == d1 && e2 == e1, note);
+        // What a host may ask for is what it then gets, at this scale too: the
+        // editor is a whole number of logical pixels, and an odd width was
+        // agreed to and then reported one pixel wider.
+        bool agreed = true;
+        for (const uint32_t asked : {1u, 777u, 1501u, 100000u}) {
+          uint32_t w = asked, h = asked;
+          agreed = agreed && gui->adjust_size(plugin, &w, &h) && gui->set_size(plugin, w, h) &&
+                   gui->get_size(plugin, &d2, &e2) && d2 == w && e2 == h;
+        }
+        check(agreed, "...and the size it is allowed is the size it gets");
+        gui->set_size(plugin, d1, e1);
         // And the floor adjust_size enforces, in DEVICE pixels, is twice the
         // 1x one. It clamped the host's device numbers against the logical
         // limits, approving half the size set_size then produced.
@@ -3861,8 +4207,8 @@ int main(int argc, char** argv) {
       if (expectBridge) {
         // 150 ms grace. Read lazily on the first hidden tick, and this is the
         // first hide this process performs, so the latch takes this value.
-        // Both sides share ucrtbase's environment, which is why the plugin's
-        // std::getenv sees a _putenv_s made here.
+        // _putenv_s sets the process's environment as well as this program's
+        // copy of it, and the process's is the one the plugin reads.
         _putenv_s("SONORE_WEBVIEW_PARK_MS", "150");
 
         // Zero the parameter the page drives on load, so "it is 0.777 again"
@@ -4242,6 +4588,16 @@ int main(int argc, char** argv) {
         audioPorts && audioPorts->get(plugin, 0, false, &pi) &&
         (pi.flags & CLAP_AUDIO_PORT_SUPPORTS_64BITS) != 0;
     if (declares64) {
+      // One size for the whole block: a 32-bit input beside a 64-bit output
+      // was allowed, and read as silence.
+      bool oneSize = true;
+      for (const bool input : {true, false})
+        for (uint32_t i = 0; i < audioPorts->count(plugin, input); ++i) {
+          clap_audio_port_info_t port{};
+          oneSize = oneSize && audioPorts->get(plugin, i, input, &port) &&
+                    (port.flags & CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE) != 0;
+        }
+      check(oneSize, "a plugin that takes 64 bits says its ports share one sample size");
       const clap_plugin_t* p64 = factory->create_plugin(factory, &host, desc->id);
       if (p64) {
         p64->init(p64);

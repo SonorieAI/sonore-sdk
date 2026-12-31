@@ -37,6 +37,7 @@
 // until there is room is the dropout this whole arrangement exists to avoid.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
@@ -130,8 +131,8 @@ public:
    * From the AUDIO thread.
    *
    * Copies at most kMaxLine bytes into a fixed ring and returns. No
-   * allocation, no lock, no syscall. Longer messages are TRUNCATED rather than
-   * split, because a message spanning two ring slots could be interleaved with
+   * allocation, no lock, no syscall. Longer messages are TRUNCATED, between
+   * two characters of UTF-8, rather than split, because a message spanning two ring slots could be interleaved with
    * another thread's and neither would be readable.
    *
    * Returns false when the ring is full, so a caller that cares can count its
@@ -169,6 +170,10 @@ public:
     }
     size_t i = 0;
     for (; i + 1 < kMaxLine && message[i] != '\0'; ++i) slot->text[i] = message[i];
+    // Half a character is not UTF-8, and one is enough for a reader to refuse
+    // or misread the whole file.
+    if (i > 0 && message[i] != '\0')
+      for (int back = 0; back < 3 && i > 0 && ((unsigned char) message[i] & 0xC0) == 0x80; ++back) --i;
     slot->text[i] = '\0';
     // RELEASE, so the bytes above are visible before the slot reads as full.
     // drain() acquires the same variable, and without the pair it can
@@ -290,40 +295,42 @@ private:
   }
 
   /**
-   * Start again, keeping the most recent lines rather than nothing.
+   * Start again, keeping the file's most recent lines rather than nothing.
    *
    * A log that truncated to empty at the moment it got interesting would be
-   * worse than one that grew. But only as many lines as fit in HALF the cap --
-   * the first version wrote back everything it had in memory, which is up to
-   * five hundred lines, so a small cap could never be honoured at all and the
-   * file came out sixteen times the limit it was given. Half, so there is room
-   * to write again before the next rotation, rather than rotating on every
-   * line from then on.
+   * worse than one that grew. But only as many lines as fit in HALF the cap,
+   * so there is room to write again before the next rotation, rather than
+   * rotating on every line from then on.
    *
-   * Counted backwards from the newest, because the newest lines are the ones
-   * that describe whatever just went wrong.
+   * The FILE's lines, not the ones in memory. Memory holds what this process
+   * wrote, and the file what every session and every plugin sharing it did: a
+   * user who restarted after a crash and crossed the cap a minute later was
+   * left with that minute, and the crash was gone. Written beside the old one
+   * and put in its place, so being killed here costs nothing either.
    */
   void rotateLocked() {
     const size_t budget = maxBytes_ / 2;
-    size_t used = 0;
-    size_t from = recent_.size();
-    while (from > 0) {
-      const size_t cost = recent_[from - 1].size() + 1;
-      if (used + cost > budget) break;
-      used += cost;
-      --from;
+    std::string kept;
+    bool whole = false;
+    {
+      std::FILE* f = ::sonore::pathio::open(path_.c_str(), "rb");
+      if (!f) return;
+      std::fseek(f, 0, SEEK_END);
+      const long size = std::ftell(f);
+      // One byte more than is kept: whether it ends a line says whether the
+      // first line kept is a whole one.
+      const size_t want = size > 0 ? (std::min)((size_t) size, budget + 1) : 0;
+      whole = size >= 0 && (size_t) size <= budget;
+      std::fseek(f, size > 0 ? size - (long) want : 0, SEEK_SET);
+      kept.resize(want);
+      kept.resize(want ? std::fread(&kept[0], 1, want, f) : 0);
+      std::fclose(f);
     }
-
-    std::FILE* f = ::sonore::pathio::open(path_.c_str(), "wb");
-    if (!f) return;
-    const std::string header =
-        stamp() + "-- log restarted, " + std::to_string(from) + " older line(s) discarded --\n";
-    std::fwrite(header.data(), 1, header.size(), f);
-    for (size_t i = from; i < recent_.size(); ++i) {
-      std::fwrite(recent_[i].data(), 1, recent_[i].size(), f);
-      std::fputc('\n', f);
-    }
-    std::fclose(f);
+    if (whole) return; // somebody else sharing the file has just done this
+    const size_t firstEnd = kept.find('\n');
+    kept.erase(0, firstEnd == std::string::npos ? kept.size() : firstEnd + 1);
+    const std::string header = stamp() + "-- log restarted, older lines discarded --\n";
+    ::sonore::pathio::writeWhole(path_.c_str(), header.data(), header.size(), kept.data(), kept.size());
   }
 
   mutable std::mutex mutex_;

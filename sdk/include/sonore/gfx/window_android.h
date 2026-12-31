@@ -26,7 +26,8 @@
 // down is the PRIMARY pointer: it moves the focus and goes through the router
 // as the mouse does; the others are delivered as touches of their own
 // (MouseInputSources). A stylus is a pen with pressure, a mouse (a Chromebook,
-// a tablet with a trackpad) is a mouse with hover, buttons and a wheel.
+// a tablet with a trackpad) is a mouse with hover, buttons and a wheel. A
+// hardware keyboard types what its own layout says (KeyCharacterMap).
 //
 // ── Scale ───────────────────────────────────────────────────────────────────
 //
@@ -52,6 +53,7 @@
 #include <string>
 #include <vector>
 
+#include "../android_jni.h"
 #include "backing.h"
 #include "clipboard.h"
 #include "component.h"
@@ -154,6 +156,7 @@ private:
     fullFrame_ = true;
   }
   NativeWindowAndroid* layerAt(int x, int y) const;
+  NativeWindowAndroid* keyLayer() const;
   NativeWindowAndroid* grabbingPopup() const;
   bool handleMotion(const AInputEvent* event);
   bool handleKey(const AInputEvent* event);
@@ -187,6 +190,11 @@ public:
 
   /** Called once a frame by the surface's clock. */
   std::function<void()> onTick;
+
+  /** The window became another size, whoever changed it, and is about to draw.
+   *  The content's to lay itself out again: a host may size the view it was
+   *  given without saying so to anyone, and an AU's always does. */
+  std::function<void()> onResized;
   /** A touch landed outside this popup while it grabs the pointer. */
   std::function<void()> onDismissedOutside;
 
@@ -211,7 +219,8 @@ public:
     AndroidSurface& surface = AndroidSurface::instance();
     const float scale = isPopup_ && popupScale > 0.0f ? popupScale : surface.densityScale();
     content_ = &content;
-    router_ = new MouseRouter(content);
+    session_ = std::make_shared<WindowSession>(content);
+    router_ = &session_->router;
     backing_.setContent(content_);
     backing_.setScale(scale);
     logicalWidth_ = (float) width;
@@ -240,9 +249,11 @@ public:
   }
 
   void close() {
+    if (session_) session_->open = false;
     if (open_) AndroidSurface::instance().remove(this);
     open_ = false;
-    delete router_;
+    // Whoever is delivering something holds a share of it until they are back.
+    session_.reset();
     router_ = nullptr;
     content_ = nullptr;
     backing_.setContent(nullptr);
@@ -257,6 +268,9 @@ public:
   bool isOpen() const { return open_; }
   bool isPopup() const { return isPopup_; }
   bool grabsPointer() const { return isPopup_ && grabsMouse_; }
+  /** Not a tooltip, which is only looked at: what is under it gets the touch,
+   *  the pointer and the keys. */
+  bool takesInput() const { return !isPopup_ || grabsMouse_; }
 
   Bitmap& bitmap() { return backing_.bitmap(); }
   const Bitmap& bitmap() const { return backing_.bitmap(); }
@@ -264,6 +278,8 @@ public:
   float logicalWidth() const { return logicalWidth_; }
   float logicalHeight() const { return logicalHeight_; }
   MouseRouter* router() { return router_; }
+  /** What input is delivered through, for whoever delivers it to hold. */
+  const std::shared_ptr<WindowSession>& session() const { return session_; }
   Point lastMousePosition() const { return lastPointer_; }
 
   void setScale(float scale) {
@@ -282,6 +298,8 @@ public:
     if (!open_) return;
     backing_.setDeviceSize(width, height);
     AndroidSurface::instance().invalidate();
+    // A copy: one that closes the window may take onResized with it.
+    if (const std::function<void()> laidOut = onResized) laidOut();
     render();
   }
 
@@ -347,7 +365,8 @@ private:
   }
 
   Component* content_ = nullptr;
-  MouseRouter* router_ = nullptr;
+  std::shared_ptr<WindowSession> session_;
+  MouseRouter* router_ = nullptr; // the session's, while there is one
   Backing backing_;
   float logicalWidth_ = 0.0f, logicalHeight_ = 0.0f;
   int x_ = 0, y_ = 0;
@@ -364,7 +383,13 @@ private:
 
 inline NativeWindowAndroid* AndroidSurface::layerAt(int x, int y) const {
   for (auto it = layers_.rbegin(); it != layers_.rend(); ++it)
-    if ((*it)->contains(x, y)) return *it;
+    if ((*it)->takesInput() && (*it)->contains(x, y)) return *it;
+  return nullptr;
+}
+
+inline NativeWindowAndroid* AndroidSurface::keyLayer() const {
+  for (auto it = layers_.rbegin(); it != layers_.rend(); ++it)
+    if ((*it)->takesInput()) return *it;
   return nullptr;
 }
 
@@ -392,7 +417,8 @@ inline void AndroidSurface::tick() {
   const std::vector<NativeWindowAndroid*> layers = layers_;
   for (NativeWindowAndroid* layer : layers) {
     if (std::find(layers_.begin(), layers_.end(), layer) == layers_.end()) continue;
-    if (layer->onTick) layer->onTick();
+    // A copy: one that closes the window may take onTick with it.
+    if (const std::function<void()> tick = layer->onTick) tick();
   }
   for (NativeWindowAndroid* layer : layers_) layer->renderIfDirty();
   present();
@@ -487,6 +513,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
   auto deliver = [&](size_t index, PointerSample::Phase phase) {
     NativeWindowAndroid* layer = touchLayer_;
     if (!layer || !layer->router()) return;
+    const std::shared_ptr<WindowSession> hold = layer->session(); // the touch may close it
     const int32_t id = AMotionEvent_getPointerId(event, index);
     const int32_t tool = AMotionEvent_getToolType(event, index);
     PointerSample s;
@@ -531,7 +558,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       if (popup && !popup->contains(x, y)) {
         touchLayer_ = nullptr;
         primaryPointer_ = -1;
-        if (popup->onDismissedOutside) popup->onDismissedOutside();
+        if (const std::function<void()> dismissed = popup->onDismissedOutside) dismissed();
         return true;
       }
       touchLayer_ = popup ? popup : layerAt(x, y);
@@ -563,6 +590,7 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       const int x = (int) AMotionEvent_getX(event, 0), y = (int) AMotionEvent_getY(event, 0);
       NativeWindowAndroid* layer = layerAt(x, y);
       if (!layer || !layer->router()) return true;
+      const std::shared_ptr<WindowSession> hold = layer->session();
       const Point at = layer->toLogical((float) x, (float) y);
       layer->lastPointer_ = at;
       layer->router()->mouseMove(at, (meta & AMETA_SHIFT_ON) != 0, (meta & AMETA_CTRL_ON) != 0,
@@ -570,13 +598,19 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
       return true;
     }
     case AMOTION_EVENT_ACTION_HOVER_EXIT:
-      for (NativeWindowAndroid* layer : layers_)
-        if (layer->router()) layer->router()->mouseExitWindow();
+    {
+      const std::vector<NativeWindowAndroid*> layers = layers_; // one may close
+      for (NativeWindowAndroid* layer : layers) {
+        if (std::find(layers_.begin(), layers_.end(), layer) == layers_.end()) continue;
+        if (const std::shared_ptr<WindowSession> hold = layer->session()) hold->router.mouseExitWindow();
+      }
       return true;
+    }
     case AMOTION_EVENT_ACTION_SCROLL: {
       const int x = (int) AMotionEvent_getX(event, 0), y = (int) AMotionEvent_getY(event, 0);
       NativeWindowAndroid* layer = layerAt(x, y);
       if (!layer || !layer->router()) return true;
+      const std::shared_ptr<WindowSession> hold = layer->session();
       const float dx = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_HSCROLL, 0);
       const float dy = AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_VSCROLL, 0);
       // One delta, as every wheel here: the vertical one, the horizontal
@@ -591,12 +625,40 @@ inline bool AndroidSurface::handleMotion(const AInputEvent* event) {
   }
 }
 
+/**
+ * What a key types on the keyboard it was pressed on: KeyCharacterMap.load(
+ * device).get(code, meta), which knows the layout, Shift, Caps Lock and the
+ * number pad's Num Lock. 0 for nothing, an accent waiting for its letter
+ * included. False where there is no Java to ask.
+ */
+inline bool androidKeyCharacter(int32_t device, int32_t code, int32_t meta, uint32_t* character) {
+  JNIEnv* e = android::env();
+  if (!e) return false;
+  bool asked = false;
+  jclass mapClass = e->FindClass("android/view/KeyCharacterMap");
+  jmethodID load = (!android::failed(e) && mapClass)
+                       ? e->GetStaticMethodID(mapClass, "load", "(I)Landroid/view/KeyCharacterMap;")
+                       : nullptr;
+  jobject map = (!android::failed(e) && load) ? e->CallStaticObjectMethod(mapClass, load, (jint) device) : nullptr;
+  if (!android::failed(e) && map) {
+    jmethodID get = e->GetMethodID(mapClass, "get", "(II)I");
+    const jint typed = (!android::failed(e) && get) ? e->CallIntMethod(map, get, (jint) code, (jint) meta) : 0;
+    asked = !android::failed(e) && get;
+    *character = typed > 0 ? (uint32_t) typed : 0; // an accent has COMBINING_ACCENT, the top bit
+  }
+  if (map) e->DeleteLocalRef(map);
+  if (mapClass) e->DeleteLocalRef(mapClass);
+  return asked;
+}
+
 inline bool AndroidSurface::handleKey(const AInputEvent* event) {
-  // A hardware keyboard, into whichever layer has the focus: the top one.
+  // A hardware keyboard, into whichever layer has the focus: the top one that
+  // is not a tooltip.
   if (AKeyEvent_getAction(event) != AKEY_EVENT_ACTION_DOWN) return false;
   const int32_t code = AKeyEvent_getKeyCode(event);
   if (code == AKEYCODE_BACK) return false; // the system's: it ends the activity
-  if (layers_.empty() || !layers_.back()->router()) return false;
+  NativeWindowAndroid* layer = keyLayer();
+  if (!layer || !layer->router()) return false;
   const int32_t meta = AKeyEvent_getMetaState(event);
   KeyPress k;
   k.shiftDown = (meta & AMETA_SHIFT_ON) != 0;
@@ -618,15 +680,34 @@ inline bool AndroidSurface::handleKey(const AInputEvent* event) {
     case AKEYCODE_ESCAPE: k.keyCode = KeyPress::Escape; break;
     case AKEYCODE_TAB: k.keyCode = KeyPress::Tab; break;
     case AKEYCODE_SPACE: k.character = ' '; break;
-    default:
-      if (code >= AKEYCODE_A && code <= AKEYCODE_Z)
+    default: {
+      // Without Ctrl and Meta, which type nothing. Alt may choose the character,
+      // as AltGr does, and is no modifier then; with Ctrl it is one.
+      const int32_t altKeys = AMETA_ALT_ON | AMETA_ALT_LEFT_ON | AMETA_ALT_RIGHT_ON;
+      const int32_t typing = meta & ~(AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON | AMETA_CTRL_RIGHT_ON | AMETA_META_ON |
+                                      AMETA_META_LEFT_ON | AMETA_META_RIGHT_ON | (k.ctrlDown ? altKeys : 0));
+      const int32_t device = AInputEvent_getDeviceId(event);
+      const bool asked = androidKeyCharacter(device, code, typing, &k.character);
+      if (k.character && !k.ctrlDown) k.altDown = false;
+      if ((k.ctrlDown || k.altDown) && code >= AKEYCODE_A && code <= AKEYCODE_Z) {
+        // A shortcut has the key's own letter, in lower case, by the key's code:
+        // that follows a French layout, and is Latin on a Russian one too.
+        k.character = (uint32_t) ('a' + (code - AKEYCODE_A));
+      } else if (asked) {
+        if (!k.character && k.altDown) androidKeyCharacter(device, code, typing & ~altKeys, &k.character);
+        // Nothing typed goes back to the system, which may know the key as
+        // another: the number pad's with Num Lock off are arrows.
+        if (!k.character) return false;
+      } else if (code >= AKEYCODE_A && code <= AKEYCODE_Z)
         k.character = (uint32_t) ((k.shiftDown ? 'A' : 'a') + (code - AKEYCODE_A));
       else if (code >= AKEYCODE_0 && code <= AKEYCODE_9)
         k.character = (uint32_t) ('0' + (code - AKEYCODE_0));
       else
         return false;
+    }
   }
-  return layers_.back()->router()->keyPressed(k);
+  const std::shared_ptr<WindowSession> hold = layer->session();
+  return hold->router.keyPressed(k);
 }
 
 } // namespace gfx

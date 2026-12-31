@@ -466,7 +466,7 @@ const TOOLS = [
   { name: "sonore_rules", alias: "rules", title: "The rules of a plugin",
     description:
       "The shape of a Sonore plugin and the rules that are not guessable from the API: which " +
-      "process signature makes an instrument, latency reporting, what is forbidden on the audio " +
+      "process signature takes what, latency reporting, what is forbidden on the audio " +
       "thread, and which objects are too big for the stack. Read it once before writing a plugin.",
     inputSchema: schema({}),
     run: toolRules },

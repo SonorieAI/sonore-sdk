@@ -223,8 +223,8 @@ public:
     replacing_ = replacingIndex >= 0 && replacingIndex < (int) keys.size() ? keys[(size_t) replacingIndex]
                                                                           : Shortcut();
     setSelectedRow(rowForCommand(commandId));
-    if (MouseRouter* r = routerFor(this)) r->setFocus(this);
     repaint();
+    if (MouseRouter* r = routerFor(this)) r->setFocus(this); // last: see AlertOverlay::show
   }
 
   /** Stop waiting for a key, assigning nothing (Escape, a click, or the
@@ -274,8 +274,9 @@ public:
         pendingCommand_ = 0;
         // The keyboard back first and the change LAST: apply() ends in
         // onMappingsChanged, the owner's code, which may destroy this editor.
+        detail::DeletionWatch alive(this);
         if (MouseRouter* r = routerFor(this)) r->setFocus(this);
-        if (choice == 0) apply(command, key, replaced);
+        if (choice == 0 && !alive.deleted) apply(command, key, replaced);
       });
       return;
     }
@@ -294,8 +295,9 @@ public:
     alert_.show("Reset key mappings", "Put every key back to its default? Keys you have changed will be lost.",
                 {"Reset", "Cancel"}, [this](int choice) {
                   // Focus first: resetToDefaults ends in the owner's code.
+                  detail::DeletionWatch alive(this);
                   if (MouseRouter* r = routerFor(this)) r->setFocus(this);
-                  if (choice == 0) resetToDefaults();
+                  if (choice == 0 && !alive.deleted) resetToDefaults();
                 });
   }
 
@@ -413,8 +415,10 @@ public:
 
   bool mouseWheel(const MouseEvent&, float delta) override {
     if (delta == 0.0f || contentHeight() <= listBounds().h) return false;
+    const float before = scroll_;
     scroll_ -= delta * ScrollBar::kWheelStep;
     clampScroll();
+    if (scroll_ == before) return false; // at the end: the page's turn
     scrollBar_.setPosition(scroll_, false);
     repaint();
     return true;

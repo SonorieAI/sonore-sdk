@@ -19,13 +19,14 @@
 // itself correct. ScopedState makes it structural: the restore happens when
 // the scope ends, including on an early return.
 //
-// ── Clipping is a rectangle, and only a rectangle ───────────────────────────
+// ── Clipping is a rectangle, and a mask where one is not enough ─────────────
 //
-// A framework clips to arbitrary regions. This clips to one PixelRect, because
-// is what a component tree actually needs -- nested rectangles -- and an
-// arbitrary clip means the rasteriser needs a coverage mask per pixel. If a
-// rounded panel ever needs its children clipped to its corners, that is the
-// point to add it, not before.
+// The clip is one PixelRect, because that is what a component tree mostly
+// needs -- nested rectangles -- and clipTo(Rect) costs nothing per pixel. A
+// rounded panel whose children must stop at its corners uses clipToPath, and
+// drawing can be the mask through beginMask and endMask: each adds a coverage
+// mask to the rectangle, a byte per pixel of its area and a multiply per
+// pixel drawn.
 #pragma once
 
 #include <memory>
@@ -503,16 +504,11 @@ public:
   void drawImage(const Bitmap& source, const Rect& destination) {
     if (source.isEmpty() || destination.isEmpty() || isClippedOut()) return;
 
-    // Into device space, through the current transform. The corners are enough
-    // because only translate and scale are supported.
-    const Point topLeft = state_.transform.apply({destination.x, destination.y});
-    const Point bottomRight =
-        state_.transform.apply({destination.right(), destination.bottom()});
-    const float x0 = topLeft.x < bottomRight.x ? topLeft.x : bottomRight.x;
-    const float y0 = topLeft.y < bottomRight.y ? topLeft.y : bottomRight.y;
-    const float x1 = topLeft.x < bottomRight.x ? bottomRight.x : topLeft.x;
-    const float y1 = topLeft.y < bottomRight.y ? bottomRight.y : topLeft.y;
-    const float spanX = x1 - x0, spanY = y1 - y0;
+    // Into device space, through the current transform: the box round all four
+    // corners. Two of them are one above the other at 45 degrees, and the image
+    // between those has no width at all.
+    const Rect box = transformedBounds(destination);
+    const float x0 = box.x, y0 = box.y, spanX = box.w, spanY = box.h;
     // Written to fail for NaN, and an infinite span -- a corner at infinity --
     // has no pixels to sample either.
     if (!(spanX > 0.0f && spanY > 0.0f) || !std::isfinite(spanX) || !std::isfinite(spanY)) return;

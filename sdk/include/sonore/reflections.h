@@ -67,7 +67,7 @@ public:
    *  that rate and clear the line. Nothing is allocated: the line and the
    *  taps are the fixed arrays the template sized. */
   void prepare(const ProcessSpec& spec) {
-    sr_ = (float) spec.sampleRate;
+    sr_ = (float) ::sonore::detail::usableSampleRate(spec.sampleRate);
     for (int c = 0; c < 2; ++c) damp_[c].setSampleRate(sr_);
     setRoom(room_);
     reset();
@@ -94,6 +94,9 @@ public:
     const float d0 = std::sqrt((r.sourceX - r.listenerX) * (r.sourceX - r.listenerX) +
                                (r.sourceY - r.listenerY) * (r.sourceY - r.listenerY) +
                                (r.sourceZ - r.listenerZ) * (r.sourceZ - r.listenerZ));
+    // No nearer than a path is held to below. At nothing at all, which is both
+    // of them in the middle of the room, every gain was nothing.
+    const float direct = d0 > 0.1f ? d0 : 0.1f;
     for (int ch = 0; ch < 2; ++ch) {
       count_[ch] = 0;
       dropped_[ch] = 0;
@@ -108,7 +111,7 @@ public:
             const float dx = x - r.listenerX, dy = y - ear[ch], dz = z - r.listenerZ;
             const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
             const float delay = d / c * sr_;
-            if (delay < 1.0f) continue;
+            if (!(delay >= 1.0f)) continue; // or not a number
             // Longer than the line: dropped, and COUNTED. MaxDelay is in
             // samples, so the same room at a higher rate reaches further
             // into it -- 16384 holds 85 ms at 192 kHz, and a large room or a
@@ -119,7 +122,7 @@ public:
               continue;
             }
             delay_[ch][count_[ch]] = delay;
-            gain_[ch][count_[ch]] = (d0 / (d > 0.1f ? d : 0.1f)) * std::pow(reflect, (float) bounces);
+            gain_[ch][count_[ch]] = (direct / (d > 0.1f ? d : 0.1f)) * std::pow(reflect, (float) bounces);
             ++count_[ch];
           }
     }

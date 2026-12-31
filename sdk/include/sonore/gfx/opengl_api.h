@@ -47,9 +47,8 @@
 // The child is transparent to the mouse, so the component tree under it still
 // receives every click exactly as it did.
 //
-// Windows is RUN by sdk/tests/opengl_test.cpp on real hardware. The macOS and
-// X11 halves are compiled only -- against the Apple shims in tests/au_shim and
-// against real Xlib headers -- and have not executed on any machine here.
+// All three are RUN by sdk/tests/opengl_test.cpp: Windows and macOS on real
+// hardware, X11 through Mesa's software renderer.
 #pragma once
 
 #include <atomic>
@@ -61,7 +60,9 @@
 #include <string>
 #include <vector>
 
+#include "../win_class.h"
 #include "component.h"
+#include "component_surface.h"
 #include "geometry.h"
 
 #if defined(_WIN32)
@@ -837,6 +838,22 @@ private:
 
 namespace gldetail {
 
+/** One pass of the render thread. On a Mac it lets go of what the pass
+ *  autoreleased, which on a thread of ours nothing else does: a renderer that
+ *  asked Cocoa for anything grew the host for as long as the editor was open. */
+struct ThreadPass {
+#if defined(__APPLE__)
+  id pool = cocoa::msg<id>(cocoa::msg<id>(cocoa::cls("NSAutoreleasePool"), sel_registerName("alloc")),
+                           sel_registerName("init"));
+  ~ThreadPass() { cocoa::msg<void>(pool, sel_registerName("drain")); }
+#else
+  ~ThreadPass() {}
+#endif
+  ThreadPass() {}
+  ThreadPass(const ThreadPass&) = delete;
+  ThreadPass& operator=(const ThreadPass&) = delete;
+};
+
 /** The context-creation knobs the platform halves need, gathered so each of
  *  them takes one argument rather than five. */
 struct SurfaceRequest {
@@ -844,25 +861,13 @@ struct SurfaceRequest {
   OpenGLVersion version = OpenGLVersion::defaultGLVersion;
   bool multisampling = false;
   void* shareWith = nullptr;
+  /** Runs what it is given while no thread has `shareWith` current; empty where
+   *  nobody can arrange that. Windows only: a driver there may refuse to share
+   *  with a context in use, and NVIDIA's does. */
+  std::function<void(const std::function<void()>&)> withShareReleased;
 };
 
-/** Where the surface goes, in the units the platform positions children in:
- *  device pixels on Windows and X11, points on macOS. */
-struct SurfaceBounds {
-  int x = 0, y = 0, w = 0, h = 0;
-  bool visible = false;
-  /** The visible part, in the surface's OWN coordinates, when an ancestor
-   *  clips it -- a GL view scrolled half out of a viewport. Empty = whole. */
-  PixelRect clip;
-  bool clipped = false;
-
-  bool operator==(const SurfaceBounds& o) const {
-    return x == o.x && y == o.y && w == o.w && h == o.h && visible == o.visible &&
-           clipped == o.clipped && clip.x == o.clip.x && clip.y == o.clip.y &&
-           clip.w == o.clip.w && clip.h == o.clip.h;
-  }
-  bool operator!=(const SurfaceBounds& o) const { return !(*this == o); }
-};
+using SurfaceBounds = surfacedetail::SurfaceBounds;
 
 #if defined(_WIN32)
 // ═══ Windows: WGL ═══════════════════════════════════════════════════════════
@@ -925,7 +930,7 @@ inline std::wstring& glSurfaceClassName() {
   return name;
 }
 
-/** Our own class, named per module for the reason window_win32.h gives: two
+/** Our own class, named per module for the reason win_class.h gives: two
  *  plugins sharing one class name would share one window procedure, and the
  *  one in the module that unloads first takes the other's windows with it.
  *  CS_OWNDC because a GL surface wants the same DC for its whole life -- a
@@ -939,17 +944,7 @@ inline ATOM registerGLSurfaceClass() {
     wc.hInstance = glModuleOfThisCode();
     wc.hCursor = nullptr;
     wc.hbrBackground = nullptr;
-    ATOM a = 0;
-    for (int attempt = 0; attempt < 64 && !a; ++attempt) {
-      wchar_t buffer[80];
-      std::swprintf(buffer, 80, L"SonoreGLSurface_%p_%d", (void*) glModuleOfThisCode(), attempt);
-      glSurfaceClassName() = buffer;
-      wc.lpszClassName = glSurfaceClassName().c_str();
-      a = RegisterClassExW(&wc);
-      if (!a && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) break;
-    }
-    if (!a) glSurfaceClassName().clear();
-    return a;
+    return windowdetail::registerOwnClass(wc, L"SonoreGLSurface", glSurfaceClassName());
   }();
   return atom;
 }
@@ -1168,9 +1163,13 @@ public:
       return false;
     }
 
-    context_ = createContext(request);
+    if (request.shareWith && request.withShareReleased)
+      request.withShareReleased([&]() { context_ = createContext(request); });
+    else
+      context_ = createContext(request);
     if (!context_) {
-      error = request.version == OpenGLVersion::defaultGLVersion
+      error = request.shareWith ? "the driver cannot create an OpenGL context of this version that shares with the other"
+              : request.version == OpenGLVersion::defaultGLVersion
                   ? "wglCreateContext failed"
                   : "the driver cannot create the requested core-profile OpenGL version";
       destroy();
@@ -1428,7 +1427,7 @@ inline const char* platformGLUnavailableReason() {
 // Deprecated since 10.14 and still present on every release since, including
 // Apple silicon, where it runs on Metal underneath. Written against the
 // Objective-C runtime like the rest of the Cocoa code here, so a project needs
-// no .mm file. Compiled against tests/au_shim; never run.
+// no .mm file. opengl_test runs it.
 
 constexpr uint32_t kNSPFADoubleBuffer = 5, kNSPFAColorSize = 8, kNSPFAAlphaSize = 11,
                    kNSPFADepthSize = 12, kNSPFAStencilSize = 13, kNSPFASampleBuffers = 55,
@@ -1483,6 +1482,7 @@ inline BOOL sonoreGLViewIsOpaque(id, SEL) { return YES; }
 inline id sonoreGLViewHitTest(id, SEL, cocoa::CGPoint2) { return nullptr; }
 inline void sonoreGLViewTick(id self, SEL, id);
 inline void sonoreGLViewRepaint(id self, SEL, id);
+inline void sonoreGLViewMovedToSuperview(id self, SEL);
 
 inline Class registeredGLViewClass() {
   static Class klass = [] {
@@ -1491,6 +1491,7 @@ inline Class registeredGLViewClass() {
     std::snprintf(name, sizeof(name), "SonoreGLView_%llx",
                   (unsigned long long) (uintptr_t) (void*) &sonoreGLViewIsFlipped);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &sonoreGLViewIsFlipped); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSView"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreGLSurface", sizeof(void*), 3, "^v");
@@ -1498,6 +1499,7 @@ inline Class registeredGLViewClass() {
     class_addMethod(c, sel_registerName("isOpaque"), (IMP) sonoreGLViewIsOpaque, "c@:");
     class_addMethod(c, sel_registerName("hitTest:"), (IMP) sonoreGLViewHitTest,
                     "@@:{CGPoint=dd}");
+    class_addMethod(c, sel_registerName("viewDidMoveToSuperview"), (IMP) sonoreGLViewMovedToSuperview, "v@:");
     class_addMethod(c, sel_registerName("sonoreGLTick:"), (IMP) sonoreGLViewTick, "v@:@");
     class_addMethod(c, sel_registerName("sonoreGLRepaint:"), (IMP) sonoreGLViewRepaint, "v@:@");
     objc_registerClassPair(c);
@@ -1547,17 +1549,26 @@ public:
     using InitFrame = id (*)(id, SEL, cocoa::CGRect2);
     view_ = reinterpret_cast<InitFrame>(objc_msgSend)(view_, sel_registerName("initWithFrame:"),
                                                       frame);
-    if (!view_) {
+    // The GL view goes into the editor's inside another, which is as big as the
+    // part of it that shows and clips it to that.
+    clip_ = reinterpret_cast<InitFrame>(objc_msgSend)(
+        cocoa::msg<id>((id) viewClass, sel_registerName("alloc")), sel_registerName("initWithFrame:"), frame);
+    if (!view_ || !clip_) {
       error = "the GL view could not be created";
       destroy();
       return false;
     }
+    if (cocoa::msg<BOOL>(clip_, sel_registerName("respondsToSelector:"), sel_registerName("setClipsToBounds:")))
+      cocoa::msg<void>(clip_, sel_registerName("setClipsToBounds:"), (BOOL) YES);
     object_setInstanceVariable(view_, "sonoreGLSurface", this);
     // Retina: a drawable in PIXELS rather than points, so the GL content is as
     // sharp as the software-rendered editor around it.
     cocoa::msg<void>(view_, sel_registerName("setWantsBestResolutionOpenGLSurface:"), (BOOL) YES);
     cocoa::msg<void>(view_, sel_registerName("setHidden:"), (BOOL) YES);
-    cocoa::msg<void>((id) parent, sel_registerName("addSubview:"), view_);
+    cocoa::msg<void>(clip_, sel_registerName("addSubview:"), view_);
+    cocoa::msg<void>((id) parent, sel_registerName("addSubview:"), clip_);
+    // From here on, out of the editor's view is gone: see movedToSuperview().
+    object_setInstanceVariable(clip_, "sonoreGLSurface", this);
     cocoa::msg<void>(context_, sel_registerName("setView:"), view_);
 
     using Sched = id (*)(id, SEL, double, id, SEL, id, BOOL);
@@ -1584,11 +1595,12 @@ public:
       cocoa::msg<void>(pixelFormat_, sel_registerName("release"));
       pixelFormat_ = nullptr;
     }
-    if (view_) {
-      object_setInstanceVariable(view_, "sonoreGLSurface", nullptr);
-      cocoa::msg<void>(view_, sel_registerName("removeFromSuperview"));
-      cocoa::msg<void>(view_, sel_registerName("release"));
-      view_ = nullptr;
+    for (id* view : {&clip_, &view_}) {
+      if (!*view) continue;
+      object_setInstanceVariable(*view, "sonoreGLSurface", nullptr);
+      cocoa::msg<void>(*view, sel_registerName("removeFromSuperview"));
+      cocoa::msg<void>(*view, sel_registerName("release"));
+      *view = nullptr;
     }
     lastBounds_ = SurfaceBounds();
   }
@@ -1647,11 +1659,22 @@ public:
     if (!view_ || b == lastBounds_) return;
     lastBounds_ = b;
     std::lock_guard<std::mutex> lock(frameLock_);
-    const cocoa::CGRect2 frame{{(double) b.x, (double) b.y},
+    const PixelRect seen = b.clipped ? b.clip : PixelRect(0, 0, b.w, b.h);
+    const cocoa::CGRect2 around{{(double) (b.x + seen.x), (double) (b.y + seen.y)},
+                                {(double) (seen.w > 0 ? seen.w : 1), (double) (seen.h > 0 ? seen.h : 1)}};
+    const cocoa::CGRect2 frame{{(double) -seen.x, (double) -seen.y},
                                {(double) (b.w > 0 ? b.w : 1), (double) (b.h > 0 ? b.h : 1)}};
     using SetFrame = void (*)(id, SEL, cocoa::CGRect2);
+    reinterpret_cast<SetFrame>(objc_msgSend)(clip_, sel_registerName("setFrame:"), around);
     reinterpret_cast<SetFrame>(objc_msgSend)(view_, sel_registerName("setFrame:"), frame);
     cocoa::msg<void>(view_, sel_registerName("setHidden:"), (BOOL) (b.visible ? NO : YES));
+    if (context_) cocoa::msg<void>(context_, sel_registerName("update"));
+  }
+
+  /** Another screen's scale. The view's points are what they were, so its
+   *  frame says nothing, and the context kept the pixels of the old screen. */
+  void scaleChanged() {
+    std::lock_guard<std::mutex> lock(frameLock_);
     if (context_) cocoa::msg<void>(context_, sel_registerName("update"));
   }
 
@@ -1673,6 +1696,11 @@ public:
   void repaintFromView() {
     repaintPosted_ = false;
     if (onRepaint) onRepaint();
+  }
+  /** The editor's view went, and its subviews with it. Ours are retained, so
+   *  they are still here -- in nothing, with a render thread drawing. */
+  void movedToSuperview(id view) {
+    if (view == clip_ && !cocoa::msg<id>(view, sel_registerName("superview")) && onDestroyed) onDestroyed();
   }
 
 private:
@@ -1701,6 +1729,7 @@ private:
   }
 
   id view_ = nullptr;
+  id clip_ = nullptr;
   id context_ = nullptr;
   id pixelFormat_ = nullptr;
   id timer_ = nullptr;
@@ -1711,6 +1740,9 @@ private:
 
 inline void sonoreGLViewTick(id self, SEL, id) {
   if (NativeSurface* s = glSurfaceOfView(self)) s->tickFromView();
+}
+inline void sonoreGLViewMovedToSuperview(id self, SEL) {
+  if (NativeSurface* s = glSurfaceOfView(self)) s->movedToSuperview(self);
 }
 inline void sonoreGLViewRepaint(id self, SEL, id) {
   if (NativeSurface* s = glSurfaceOfView(self)) s->repaintFromView();
@@ -1729,7 +1761,7 @@ inline const char* platformGLUnavailableReason() {
 // taken from <GL/glx.h>: the GLX ABI this needs is a dozen functions over
 // opaque pointers and XIDs, nothing like XEvent's thirty-structure union, so
 // declaring it costs less than requiring a -dev package at build time.
-// Compiled against real Xlib headers; never run.
+// opengl_test runs it, on Mesa.
 
 constexpr int kGlxRgbaType = 0x8014, kGlxWindowBit = 0x00000001, kGlxRgbaBit = 0x00000001,
               kGlxXRenderable = 0x8012, kGlxDrawableType = 0x8010, kGlxRenderType = 0x8011,
@@ -1758,6 +1790,11 @@ struct GlxLibrary {
   int (*XMoveResizeWindow)(::Display*, ::Window, int, int, unsigned, unsigned) = nullptr;
   int (*(*XSetErrorHandler)(int (*)(::Display*, ::XErrorEvent*)))(::Display*, ::XErrorEvent*) =
       nullptr;
+  // The Shape extension, for a surface that shows in part. Not everywhere,
+  // and nothing else needs it: without it the surface shows whole.
+  int (*XShapeQueryExtension)(::Display*, int*, int*) = nullptr;
+  void (*XShapeCombineRectangles)(::Display*, ::Window, int, int, int, ::XRectangle*, int, int, int) = nullptr;
+  void (*XShapeCombineMask)(::Display*, ::Window, int, int, int, ::Pixmap, int) = nullptr;
   bool ok = false;
   std::string error;
 };
@@ -1805,6 +1842,18 @@ inline GlxLibrary loadGlxLibrary() {
     g.error = "libGL.so.1 or libX11.so.6 is missing a GLX entry point";
     return g;
   }
+  if (void* ext = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL)) {
+    bool shape = true;
+    const auto optional = [&](const char* name, void* slot) {
+      void* p = dlsym(ext, name);
+      if (!p) shape = false;
+      std::memcpy(slot, &p, sizeof(p));
+    };
+    optional("XShapeCombineRectangles", &g.XShapeCombineRectangles);
+    optional("XShapeCombineMask", &g.XShapeCombineMask);
+    optional("XShapeQueryExtension", &g.XShapeQueryExtension);
+    if (!shape) g.XShapeQueryExtension = nullptr;
+  }
   g.ok = true;
   return g;
 }
@@ -1842,7 +1891,14 @@ inline SavedCurrent saveCurrentGLContext() {
 
 inline void restoreGLContext(const SavedCurrent& s) {
   const GlxLibrary& g = glxLibrary();
-  if (g.ok && s.display) g.glXMakeCurrent(s.display, s.drawable, s.context);
+  if (!g.ok) return;
+  if (s.display && s.context) {
+    g.glXMakeCurrent(s.display, s.drawable, s.context);
+    return;
+  }
+  // Nothing was, so nothing is to be. A context left current on this thread
+  // cannot be made current on the render thread, which then draws no frame.
+  if (::Display* d = g.glXGetCurrentDisplay()) g.glXMakeCurrent(d, 0, nullptr);
 }
 
 inline bool anyGLContextCurrent() {
@@ -1859,27 +1915,46 @@ inline bool anyGLContextCurrent() {
  * the host process, gone. So while any surface is alive a handler is
  * installed that swallows errors on the connections this file opened and
  * passes everything else to whatever was installed before.
+ *
+ * The slot is the whole process's, and Xlib has no way to take a handler out
+ * from under another: a second plugin's, installed over ours, goes on calling
+ * ours after our last surface has closed.
  */
 struct GlxErrorTrap {
+  using Handler = int (*)(::Display*, ::XErrorEvent*);
   std::mutex lock;
   std::vector<::Display*> displays;
-  int (*previous)(::Display*, ::XErrorEvent*) = nullptr;
+  /** What was there each time ours went in, the oldest first. More than one
+   *  when ours went in again over a handler that still calls it. */
+  std::vector<Handler> previous;
   bool installed = false;
 };
 
+/** Made once and never destroyed: a handler left in another's hands may be
+ *  called while the process is exiting. */
 inline GlxErrorTrap& glxErrorTrap() {
-  static GlxErrorTrap trap;
-  return trap;
+  static GlxErrorTrap* trap = new GlxErrorTrap;
+  return *trap;
 }
 
 inline int glxErrorHandler(::Display* display, ::XErrorEvent* event) {
+  // How often this error has been through here already. Two plugins that each
+  // went in over the other call one another; every pass goes to an older
+  // handler, so the ring ends at the host's.
+  static thread_local size_t passes = 0;
   GlxErrorTrap& t = glxErrorTrap();
+  GlxErrorTrap::Handler next = nullptr;
   {
     std::lock_guard<std::mutex> lock(t.lock);
     for (::Display* d : t.displays)
       if (d == display) return 0;
+    if (passes < t.previous.size()) next = t.previous[t.previous.size() - 1 - passes];
   }
-  return t.previous ? t.previous(display, event) : 0;
+  if (!next) return 0;
+  ++passes;
+  const int result = next(display, event);
+  --passes;
+  return result;
 }
 
 class NativeSurface {
@@ -2049,9 +2124,13 @@ public:
   void setBounds(const SurfaceBounds& b) {
     if (!isAlive() || b == lastBounds_) return;
     const bool visibilityChanged = b.visible != lastBounds_.visible;
+    const bool clipChanged = b.clipped != lastBounds_.clipped || b.clip.x != lastBounds_.clip.x ||
+                             b.clip.y != lastBounds_.clip.y || b.clip.w != lastBounds_.clip.w ||
+                             b.clip.h != lastBounds_.clip.h;
     lastBounds_ = b;
     std::lock_guard<std::mutex> lock(displayLock_);
     const x11::XlibApi& x = x11::xlib();
+    if (clipChanged) clipTo(b);
     glxLibrary().XMoveResizeWindow(display_, window_, b.x, b.y, (unsigned) (b.w > 0 ? b.w : 1),
                                    (unsigned) (b.h > 0 ? b.h : 1));
     if (visibilityChanged) {
@@ -2095,6 +2174,23 @@ public:
   void* surfaceHandle() const { return (void*) (uintptr_t) window_; }
 
 private:
+  void clipTo(const SurfaceBounds& b) {
+    const GlxLibrary& g = glxLibrary();
+    int event = 0, error = 0;
+    if (!g.XShapeQueryExtension || !g.XShapeQueryExtension(display_, &event, &error)) return;
+    constexpr int kBounding = 0, kSet = 0, kUnsorted = 0; // X11/extensions/shapeconst.h
+    if (!b.clipped) {
+      g.XShapeCombineMask(display_, window_, kBounding, 0, 0, 0, kSet);
+      return;
+    }
+    ::XRectangle seen;
+    seen.x = (short) b.clip.x;
+    seen.y = (short) b.clip.y;
+    seen.width = (unsigned short) (std::max)(0, b.clip.w);
+    seen.height = (unsigned short) (std::max)(0, b.clip.h);
+    g.XShapeCombineRectangles(display_, window_, kBounding, 0, 0, &seen, 1, kSet, kUnsorted);
+  }
+
   void trapErrors(bool add) {
     const GlxLibrary& g = glxLibrary();
     GlxErrorTrap& t = glxErrorTrap();
@@ -2102,7 +2198,8 @@ private:
     if (add) {
       t.displays.push_back(display_);
       if (!t.installed) {
-        t.previous = g.XSetErrorHandler(&glxErrorHandler);
+        const GlxErrorTrap::Handler was = g.XSetErrorHandler(&glxErrorHandler);
+        if (was && was != &glxErrorHandler) t.previous.push_back(was);
         t.installed = true;
       }
       return;
@@ -2116,10 +2213,19 @@ private:
       // Restored only if the handler is still OURS. Somebody who installed
       // their own on top of it is owed theirs back, not ours removed from
       // under them.
-      int (*current)(::Display*, ::XErrorEvent*) = g.XSetErrorHandler(t.previous);
-      if (current != &glxErrorHandler) g.XSetErrorHandler(current);
+      const GlxErrorTrap::Handler current =
+          g.XSetErrorHandler(t.previous.empty() ? nullptr : t.previous.back());
+      if (current == &glxErrorHandler) {
+        if (!t.previous.empty()) t.previous.pop_back();
+      } else {
+        g.XSetErrorHandler(current);
+        // Theirs calls ours, now and after this plugin is unloaded: what ours
+        // passes on to is kept, and so is the code.
+        Dl_info self{};
+        if (dladdr((void*) &glxErrorHandler, &self) && self.dli_fname)
+          (void) dlopen(self.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+      }
       t.installed = false;
-      t.previous = nullptr;
     }
   }
 

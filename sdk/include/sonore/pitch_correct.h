@@ -70,7 +70,7 @@ public:
    *  rate and the lowest pitch setRange() allows: call setRange() first, and
    *  read latencySamples() after. */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = dspdetail::heldRate(sr); // an infinite one sized buffers for ever
     decimate_ = (int) std::floor(sr_ / 48000.0f + 0.5f);
     if (decimate_ < 1) decimate_ = 1;
     const float detectRate = sr_ / (float) decimate_;
@@ -91,6 +91,9 @@ public:
     in_.assign(nextPow2((size_t) delay_ + 2u * (size_t) maxPeriod_ + 64u), 0.0f);
     acc_.assign(nextPow2(4u * (size_t) maxPeriod_ + 64u), 0.0f);
     weight_.assign(acc_.size(), 0.0f);
+    // Every mark within the delay, however short the period: two are never
+    // closer than three quarters of one, and a period is 8 samples at least.
+    markAt_.assign((size_t) (delay_ / 6 + 4), 0);
     setRetune(retuneMs_);
     reset();
   }
@@ -104,7 +107,7 @@ public:
   /** How fast the correction reaches its target: 0 snaps. */
   void setRetune(float ms) {
     retuneMs_ = ms < 0.0f ? 0.0f : ms;
-    glide_ = retuneMs_ > 0.0f ? std::exp(-1.0f / (0.001f * retuneMs_ * sr_)) : 0.0f;
+    glide_ = retuneMs_ > 0.0f ? std::exp(-1.0 / (0.001 * (double) retuneMs_ * (double) sr_)) : 0.0;
   }
   /** Pitches outside this are left alone. The floor also sizes the shifter
    *  and so the latency: it takes effect at the next setSampleRate(), and
@@ -125,7 +128,7 @@ public:
     antiAlias_[0].reset();
     antiAlias_[1].reset();
     decimatePhase_ = 0;
-    ratio_ = 1.0f;
+    ratio_ = 1.0;
     target_ = 1.0f;
     detected_ = 0.0f;
     targetHz_ = 0.0f;
@@ -160,7 +163,7 @@ public:
         if (detector_.push(heard)) decide();
       }
     }
-    ratio_ = target_ + glide_ * (ratio_ - target_);
+    ratio_ = (double) target_ + glide_ * (ratio_ - (double) target_);
     return shift(x);
   }
 
@@ -174,13 +177,12 @@ public:
   /** The pitch ratio being applied on this sample: 1 is no correction. It
    *  glides to the target over the retune time, and back to 1 when the
    *  detector is not confident. */
-  float ratio() const { return ratio_; }
+  float ratio() const { return (float) ratio_; }
 
 private:
   /** Below this the corrector does not go, whatever the range says: a
    *  period sets the delay, and 40 Hz is already 62 ms of it. */
   static constexpr float kLowestHz = 40.0f;
-  static constexpr int kMarks = 32;
 
   static uint16_t rotate(uint16_t mask, int by) {
     by = ((by % 12) + 12) % 12;
@@ -249,7 +251,7 @@ private:
           }
         }
       }
-      markAt_[marks_ % kMarks] = at;
+      markAt_[(size_t) (marks_ % (int64_t) markAt_.size())] = at;
       ++marks_;
       nextMark_ = at + p;
     }
@@ -262,23 +264,34 @@ private:
       const double from = nextGrain_ - (double) delay_;
       int64_t mark = (int64_t) std::llround(from);
       double bestGap = 1e300;
-      const int64_t newest = marks_, oldest = marks_ > kMarks ? marks_ - kMarks : 0;
-      for (int64_t i = oldest; i < newest; ++i) {
-        const int64_t m = markAt_[i % kMarks];
+      // Newest first, so a short period with hundreds of marks behind it stops
+      // where it has found one. A mark can lie before the one made ahead of it,
+      // by a quarter of a period at most: that much further is looked.
+      const int64_t held = (int64_t) markAt_.size(), oldest = marks_ > held ? marks_ - held : 0;
+      for (int64_t i = marks_ - 1; i >= oldest; --i) {
+        const int64_t m = markAt_[(size_t) (i % held)];
         if (m + p > now_) continue;
         const double gap = std::fabs((double) m - from);
-        if (gap < bestGap) {
+        if (gap <= bestGap) {
           bestGap = gap;
           mark = m;
+        } else if (from - (double) m > bestGap + 0.25 * (double) maxPeriod_) {
+          break;
         }
       }
       if (mark + p > now_) mark = now_ - p; // no mark yet: the latest grain there is
       const int64_t centre = (int64_t) std::llround(nextGrain_);
-      const float scale = 3.14159265358979f / (float) p;
-      for (int k = -p; k <= p; ++k) {
+      // A longer period than the last grain was laid with -- the voice went
+      // down -- and this one should have begun already. What is left before
+      // its centre is its rise then: started part-way up the full one, it came
+      // in at up to nine tenths of its height in one sample, a click.
+      const int64_t room = centre - now_ + 1;
+      const int rise = room < 1 ? 1 : (room < (int64_t) p ? (int) room : p);
+      const float up = 3.14159265358979f / (float) rise, down = 3.14159265358979f / (float) p;
+      for (int k = -rise; k <= p; ++k) {
         const int64_t o = centre + k;
         if (o < now_) continue; // already played
-        const float w = 0.5f + 0.5f * std::cos(scale * (float) k);
+        const float w = 0.5f + 0.5f * std::cos((k < 0 ? up : down) * (float) k);
         const int64_t src = mark + k;
         const float v = src >= 0 ? in_[(size_t) src & inMask] : 0.0f;
         acc_[(size_t) o & accMask] += w * v;
@@ -286,7 +299,7 @@ private:
       }
       // Voiced, the exact period; unvoiced, the marks' own whole-sample
       // spacing, so that a ratio of one lays every grain back where it was.
-      const double step = (voiced_ ? periodExact_ : (double) p) / (double) ratio_;
+      const double step = (voiced_ ? periodExact_ : (double) p) / ratio_;
       nextGrain_ += step > 1.0 ? step : 1.0;
     }
 
@@ -307,8 +320,11 @@ private:
   Biquad antiAlias_[2];
   int decimate_ = 1, decimatePhase_ = 0;
   uint16_t mask_ = kChromatic;
-  float sr_ = 48000.0f, a4_ = 440.0f, minHz_ = 60.0f, maxHz_ = 1500.0f, retuneMs_ = 40.0f, glide_ = 0.0f;
-  float amount_ = 1.0f, ratio_ = 1.0f, target_ = 1.0f, detected_ = 0.0f, targetHz_ = 0.0f;
+  float sr_ = 48000.0f, a4_ = 440.0f, minHz_ = 60.0f, maxHz_ = 1500.0f, retuneMs_ = 40.0f;
+  float amount_ = 1.0f, target_ = 1.0f, detected_ = 0.0f, targetHz_ = 0.0f;
+  // In double, as Smooth: a float stopped short of its target for good, 10
+  // cents off with a slow retune at 192 kHz.
+  double ratio_ = 1.0, glide_ = 0.0;
 
   // The shifter: the input, the output being laid down and the windows'
   // sum over it, the marks, and where the next mark and grain go.
@@ -318,7 +334,7 @@ private:
   double periodExact_ = 320.0;
   bool voiced_ = false;
   int64_t now_ = 0, nextMark_ = 0, marks_ = 0;
-  int64_t markAt_[kMarks]{};
+  std::vector<int64_t> markAt_; // a ring over the delay; 32 were kept, too few above 750 Hz
   double nextGrain_ = 0.0;
 };
 

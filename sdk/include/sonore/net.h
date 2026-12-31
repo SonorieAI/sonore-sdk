@@ -89,7 +89,9 @@
 #include <utility>
 #include <vector>
 
+#include "apple_platform.h"
 #include "file_types.h"
+#include "path_io.h"
 #include "streams.h"
 
 #if defined(_WIN32)
@@ -109,6 +111,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -1868,7 +1871,10 @@ public:
     /** Makes an empty httpRequestCmd mean POST. withPostData() sets it;
      *  filling postData directly does not. */
     bool hasPostData = false;
-    /** Connecting, and then the longest silence while reading, in ms. */
+    /** In ms: how long connecting, sending the whole body and waiting for the
+     *  response's head may take TOGETHER, and then the longest silence while
+     *  reading. A large upload needs a larger value, enough for its slowest
+     *  user's connection: 20 MB at 4 Mbit/s take 40 s, past the default. */
     int connectionTimeoutMs = 30000;
     /** How many redirects to follow; 0 hands a 3xx back as the response. */
     int numRedirectsToFollow = 5;
@@ -1882,7 +1888,8 @@ public:
       o.httpRequestCmd = command;
       return o;
     }
-    /** A copy with one more request header. */
+    /** A copy with one more request header. A name given before is sent with
+     *  both values: this adds, it does not replace. */
     InputStreamOptions withExtraHeader(const std::string& name, const std::string& value) const {
       InputStreamOptions o = *this;
       o.extraHeaders.emplace_back(name, value);
@@ -2264,11 +2271,13 @@ public:
    *  redirects. */
   std::unique_ptr<WebInputStream> createInputStream() const { return createInputStream(InputStreamOptions()); }
 
-  /** The body as text (as bytes; no decoding), or empty on failure. */
+  /** The body as text (as bytes; no decoding), or empty on failure, as
+   *  readEntireBinaryStream(). */
   std::string readEntireTextStream(bool usePostCommand = false) const;
   /** The body as bytes: of whatever response arrived -- a 404's error page
-   *  included -- or empty when none did. `usePostCommand` sends an empty
-   *  POST instead of a GET. Blocks. */
+   *  included -- or empty when none did, or not all of it: part of a file is
+   *  not handed over as the file. `usePostCommand` sends an empty POST
+   *  instead of a GET. Blocks. */
   std::vector<uint8_t> readEntireBinaryStream(bool usePostCommand = false) const;
 
   /**
@@ -2744,9 +2753,9 @@ private:
 /**
  * The hand-over between a platform that PUSHES a response (libcurl's
  * callbacks, NSURLSession's delegate) and a reader that pulls it: the head
- * once, then bytes. Bounded -- a megabyte -- so a fast server and a slow
- * reader do not buffer a whole download in memory: the producer waits for
- * room, and cancel() releases it.
+ * once, then bytes. Bounded -- a megabyte not read yet, and at most another
+ * that has been -- so a fast server and a slow reader do not buffer a whole
+ * download in memory: the producer waits for room, and cancel() releases it.
  */
 class HttpPipe {
 public:
@@ -2770,6 +2779,11 @@ public:
       const size_t take = n < room ? n : room;
       if (readPos_ > 0 && readPos_ == data_.size()) {
         data_.clear();
+        readPos_ = 0;
+      } else if (readPos_ >= kCapacity) {
+        // A reader that is always a little behind never empties it, and what
+        // it had read stayed until the end: the whole download, in memory.
+        data_.erase(data_.begin(), data_.begin() + (std::ptrdiff_t) readPos_);
         readPos_ = 0;
       }
       data_.insert(data_.end(), p, p + take);
@@ -2836,6 +2850,12 @@ public:
     return 0;
   }
 
+  /** How many bytes it holds, the ones already read among them. */
+  size_t held() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return data_.size();
+  }
+
 private:
   size_t buffered() const { return data_.size() - readPos_; }
 
@@ -2877,6 +2897,7 @@ struct WinHttpApi {
                               uintptr_t) = nullptr;
   int(__stdcall* receiveResponse)(HInternet, void*) = nullptr;
   int(__stdcall* queryHeaders)(HInternet, unsigned long, const wchar_t*, void*, unsigned long*, unsigned long*) = nullptr;
+  int(__stdcall* queryDataAvailable)(HInternet, unsigned long*) = nullptr;
   int(__stdcall* readData)(HInternet, void*, unsigned long, unsigned long*) = nullptr;
   int(__stdcall* closeHandle)(HInternet) = nullptr;
 };
@@ -2895,10 +2916,11 @@ inline const WinHttpApi& winhttp() {
     resolveProc(m, "WinHttpSendRequest", a.sendRequest);
     resolveProc(m, "WinHttpReceiveResponse", a.receiveResponse);
     resolveProc(m, "WinHttpQueryHeaders", a.queryHeaders);
+    resolveProc(m, "WinHttpQueryDataAvailable", a.queryDataAvailable);
     resolveProc(m, "WinHttpReadData", a.readData);
     resolveProc(m, "WinHttpCloseHandle", a.closeHandle);
     a.ok = a.open && a.connect && a.openRequest && a.setTimeouts && a.setOption && a.addRequestHeaders &&
-           a.sendRequest && a.receiveResponse && a.queryHeaders && a.readData && a.closeHandle;
+           a.sendRequest && a.receiveResponse && a.queryHeaders && a.queryDataAvailable && a.readData && a.closeHandle;
     return a;
   }();
   return api;
@@ -2964,8 +2986,16 @@ public:
       cancelledError(error);
       return -1;
     }
-    unsigned long got = 0;
-    if (!winhttp().readData(request, dest, (unsigned long) maxBytes, &got)) {
+    // What is there, and no more: a synchronous WinHttpReadData waits until
+    // the whole buffer is full, so a streamed response came all at once at
+    // its end, and the timeout was on filling the buffer, not on a silence.
+    unsigned long ready = 0, got = 0;
+    if (!winhttp().queryDataAvailable(request, &ready)) {
+      fail(error);
+      return -1;
+    }
+    if (ready == 0) return 0; // the end
+    if (!winhttp().readData(request, dest, (std::min)(ready, (unsigned long) maxBytes), &got)) {
       fail(error);
       return -1;
     }
@@ -3027,11 +3057,24 @@ private:
     // and then said nothing held the caller for a minute and a half.
     unsigned long responseTimeout = (unsigned long) t;
     api.setOption(request_, kWinHttpOptionReceiveResponseTimeout, &responseTimeout, sizeof(responseTimeout));
-    std::string lines;
-    for (const auto& h : r.headers) lines += h.first + ": " + h.second + "\r\n";
-    if (!lines.empty()) {
-      const std::wstring w = pathio::widen(lines.c_str());
-      api.addRequestHeaders(request_, w.c_str(), (unsigned long) -1, kWinHttpAddReqAdd | kWinHttpAddReqReplace);
+    // WinHTTP writes a header in the system's code page, and is given it from
+    // there: what is sent is then what was given, as it is elsewhere. What it
+    // cannot write is refused, with everything else in the call, and nobody
+    // looked: a request went out without its Authorization for a name in
+    // Japanese beside it.
+    for (const auto& h : r.headers) {
+      const std::string text = h.first + ": " + h.second;
+      std::wstring line(text.size(), L'\0'); // as many characters as bytes, or fewer
+      line.resize((size_t) MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, text.data(), (int) text.size(), &line[0],
+                                               (int) line.size()));
+      if (line.empty()) // bytes that are nothing there; most are refused below
+        for (const char c : text) line += (wchar_t) (unsigned char) c;
+      // ADD alone: with REPLACE the second of two Cookie lines took the first
+      // away, and an empty value was a header to remove, refused for want of one.
+      if (!api.addRequestHeaders(request_, line.c_str(), (unsigned long) -1, kWinHttpAddReqAdd)) {
+        refusedHeader_ = h.first;
+        return false;
+      }
     }
     return true;
   }
@@ -3053,6 +3096,10 @@ private:
         return false;
       }
     }
+    if (!refusedHeader_.empty()) {
+      error = "the request header " + refusedHeader_ + " was refused";
+      return false;
+    }
     char buffer[96];
     switch (code) {
     case kErrorWinHttpTimeout: error = "timed out"; break;
@@ -3067,6 +3114,7 @@ private:
     return false;
   }
 
+  std::string refusedHeader_; // by WinHTTP, which is why there is no request
   std::mutex mutex_;
   bool cancelled_ = false;
   HInternet session_ = nullptr;
@@ -3087,7 +3135,14 @@ inline Ret nsMsg(id target, SEL selector, Args... args) {
 inline id nsClass(const char* name) { return (id) objc_getClass(name); }
 inline SEL nsSel(const char* name) { return sel_registerName(name); }
 inline id nsStr(const std::string& s) {
-  return nsMsg<id>(nsClass("NSString"), nsSel("stringWithUTF8String:"), s.c_str());
+  return nsMsg<id>(nsClass("NSString"), nsSel("stringWithUTF8String:"),
+                   pathio::wellFormedUtf8(s).c_str()); // nil for the rest, and NSURL throws at nil
+}
+/** A character for each byte, for a header: what is sent is what was given. */
+inline id nsBytes(const std::string& s) {
+  id made = nsMsg<id>(nsMsg<id>(nsClass("NSString"), nsSel("alloc")), nsSel("initWithBytes:length:encoding:"),
+                      (const void*) s.data(), (unsigned long) s.size(), 5ul /*NSISOLatin1StringEncoding*/);
+  return made ? nsMsg<id>(made, nsSel("autorelease")) : nullptr;
 }
 inline std::string fromNs(id str) {
   if (!str) return std::string();
@@ -3190,6 +3245,7 @@ inline Class nsDelegateClass() {
     std::snprintf(name, sizeof(name), "SonoreURLSessionDelegate_%llx",
                   (unsigned long long) (uintptr_t) (void*) &nsDidReceiveData);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &nsDidReceiveData); // its methods are our code
     Class c = objc_allocateClassPair((Class) nsClass("NSObject"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreState", sizeof(void*), (uint8_t) (sizeof(void*) == 8 ? 3 : 2), "^v");
@@ -3242,8 +3298,15 @@ public:
     id request = nsMsg<id>(nsClass("NSMutableURLRequest"), nsSel("requestWithURL:"), nsurl);
     nsMsg<void>(request, nsSel("setHTTPMethod:"), nsStr(r.method));
     nsMsg<void>(request, nsSel("setTimeoutInterval:"), seconds);
-    for (const auto& h : r.headers)
-      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsStr(h.second), nsStr(h.first));
+    // A second value for a name joins the first with a comma, as HTTP allows
+    // for every header but Cookie, which has its own separator.
+    std::string cookies;
+    for (const auto& h : r.headers) {
+      if (sameHeaderName(h.first, "Cookie")) cookies += (cookies.empty() ? "" : "; ") + h.second;
+      else nsMsg<void>(request, nsSel("addValue:forHTTPHeaderField:"), nsBytes(h.second), nsBytes(h.first));
+    }
+    if (!cookies.empty())
+      nsMsg<void>(request, nsSel("setValue:forHTTPHeaderField:"), nsBytes(cookies), nsBytes("Cookie"));
     if (r.body && !r.body->empty()) {
       id data = nsMsg<id>(nsClass("NSData"), nsSel("dataWithBytes:length:"), (const void*) r.body->data(),
                           (unsigned long) r.body->size());
@@ -3339,7 +3402,7 @@ public:
     cancel();
     if (worker_.joinable()) worker_.join();
     const CurlApi& api = curl();
-    if (easy_) api.easyCleanup(easy_);
+    if (easy_) api.easyCleanup(easy_); // the worker's to do, if there was one
     if (headerList_) api.slistFreeAll(headerList_);
   }
 
@@ -3392,12 +3455,23 @@ public:
       }
       if (r.method != "POST") api.easySetopt(easy_, kCurlOptCustomRequest, method_.c_str());
     }
-    for (const auto& h : r.headers) headerList_ = api.slistAppend(headerList_, (h.first + ": " + h.second).c_str());
+    // "Name;" is libcurl's way to say an empty value; "Name: " removes one.
+    for (const auto& h : r.headers)
+      headerList_ = api.slistAppend(headerList_, (h.second.find_first_not_of(" \t") == std::string::npos
+                                                      ? h.first + ";" : h.first + ": " + h.second).c_str());
     // libcurl waits a second for "100 Continue" before a large body; servers
     // that never send one cost every upload that second.
     headerList_ = api.slistAppend(headerList_, "Expect:");
     api.easySetopt(easy_, kCurlOptHttpHeader, headerList_);
     worker_ = std::thread([this] {
+      // NOSIGNAL has libcurl leave signals to the program, and older ones have
+      // OpenSSL write to the socket without MSG_NOSIGNAL: a server that closed
+      // early raised SIGPIPE, which ends the host. Held back on this thread
+      // alone, where a pending one goes when the thread does.
+      sigset_t pipeSignal;
+      sigemptyset(&pipeSignal);
+      sigaddset(&pipeSignal, SIGPIPE);
+      pthread_sigmask(SIG_BLOCK, &pipeSignal, nullptr);
       const int result = curl().easyPerform(easy_);
       std::string text;
       if (result == kCurleAbortedByCallback) text = "cancelled";
@@ -3406,6 +3480,9 @@ public:
       // A response with no body (a 204, a HEAD) has its head here at the end.
       if (result == kCurleOk) completeHead();
       pipe_.finish(result == kCurleOk, text);
+      // Here and not in the destructor: closing a TLS connection writes too.
+      curl().easyCleanup(easy_);
+      easy_ = nullptr;
     });
     return pipe_.waitForHead(head, error);
   }
@@ -3486,8 +3563,9 @@ inline std::unique_ptr<HttpBackend> makeHttpBackend() { return nullptr; }
  * read() back at once. A cancelled stream stays cancelled. The timeout
  * (InputStreamOptions::connectionTimeoutMs) is kept the same way, by a
  * deadline on a thread of the stream's own: the time to the response's head,
- * and then the longest silence while reading -- whatever the platform library
- * underneath would have done (see netdetail::Watchdog).
+ * sending the request's body included, and then the longest silence while
+ * reading -- whatever the platform library underneath would have done (see
+ * netdetail::Watchdog).
  *
  * Blocking, so never on the audio thread.
  */
@@ -3518,16 +3596,18 @@ public:
   }
 
   /** True once something failed: no response, a refused request, a read
-   *  error, a timeout, a cancel. An HTTP error status is not one -- see
-   *  getStatusCode(). */
+   *  error, a body that ended before its Content-Length, a timeout, a
+   *  cancel. An HTTP error status is not one -- see getStatusCode(). */
   bool isError() const { return !error_.empty(); }
   /** What failed, for a person; empty when nothing did. */
   const std::string& getErrorMessage() const noexcept { return error_; }
   /** The response's status, 0 when there was none. */
   int getStatusCode() const noexcept { return status_; }
+  /** Headers as (name, value) pairs, in the order they came. */
+  using HeaderList = netdetail::HeaderList;
   /** The final response's headers as name and value pairs; empty before
    *  connect(). */
-  const netdetail::HeaderList& getResponseHeaders() const noexcept { return headers_; }
+  const HeaderList& getResponseHeaders() const noexcept { return headers_; }
   /** A response header's value by name (case ignored), or empty. */
   std::string getResponseHeader(const std::string& name) const { return netdetail::findHeader(headers_, name); }
   /** Where the response came from, after redirects. */
@@ -3599,6 +3679,11 @@ public:
     if (got <= 0) {
       finished_ = true;
       if (got < 0) error_ = error.empty() ? std::string("the connection failed") : error;
+      // WinHTTP reports a connection closed part way through the body as its
+      // end; libcurl and NSURLSession as a failure. A 204 or 304 may state a
+      // length and has no body.
+      else if (total_ >= 0 && position_ < total_ && status_ != 204 && status_ != 304)
+        error_ = "the download ended early";
       return 0;
     }
     position_ += got;
@@ -3659,9 +3744,14 @@ private:
       // Credentials in the URL become a Basic header, and leave the URL: no
       // backend is handed a password to log.
       if (current.hasAuthority() && !current.getUserInfo().empty() &&
-          netdetail::findHeader(request.headers, "Authorization").empty())
-        request.headers.emplace_back("Authorization",
-                                     "Basic " + netdetail::base64(URL::removeEscapeChars(current.getUserInfo())));
+          netdetail::findHeader(request.headers, "Authorization").empty()) {
+        // The colon is there without a password too (RFC 7617, section 2): a
+        // token on its own was sent as something no server accepts. An
+        // escaped one is part of the name.
+        std::string credentials = URL::removeEscapeChars(current.getUserInfo());
+        if (current.getUserInfo().find(':') == std::string::npos) credentials += ':';
+        request.headers.emplace_back("Authorization", "Basic " + netdetail::base64(credentials));
+      }
       URL bare = current;
       bare.hasUserInfo_ = false;
       bare.userInfo_.clear();
@@ -3695,7 +3785,7 @@ private:
       const std::string location = netdetail::findHeader(headers_, "Location");
       if (!isRedirect(status_) || location.empty() || hop >= options_.numRedirectsToFollow) break;
 
-      const URL next = current.resolve(location);
+      URL next = current.resolve(location);
       if (next.getScheme() != "http" && next.getScheme() != "https")
         return fail("redirected to an unsupported scheme: " + next.toString());
       if (status_ == 303 || ((status_ == 301 || status_ == 302) && method == "POST")) {
@@ -3704,12 +3794,19 @@ private:
         netdetail::removeHeader(headers, "Content-Type");
         netdetail::removeHeader(headers, "Content-Length");
       }
-      if (next.getScheme() != current.getScheme() || next.getHost() != current.getHost() ||
+      // A host's letter case is not part of it: LOCALHOST is localhost.
+      if (next.getScheme() != current.getScheme() || !netdetail::sameHeaderName(next.getHost(), current.getHost()) ||
           next.getPortOrDefault() != current.getPortOrDefault()) {
         // Another origin is not told this one's secrets.
         netdetail::removeHeader(headers, "Authorization");
         netdetail::removeHeader(headers, "Cookie");
         netdetail::removeHeader(headers, "Proxy-Authorization");
+      } else if (!next.hasUserInfo_ && current.hasUserInfo_) {
+        // The same origin, by an absolute Location, which resolves without
+        // the credentials that a relative one keeps.
+        next.userInfo_ = current.userInfo_;
+        next.hasUserInfo_ = true;
+        next.rebuild();
       }
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -3760,6 +3857,22 @@ private:
   }};
 };
 
+namespace netdetail {
+
+/** A file's length, or -1. Asked of the filesystem without opening it: a
+ *  virus scanner may have a file it just saw being written open for itself. */
+inline int64_t sizeOnDisk(const std::string& path) {
+#if defined(_WIN32)
+  struct _stat64 st {};
+  return _wstat64(pathio::widenPath(path.c_str()).c_str(), &st) == 0 ? (int64_t) st.st_size : -1;
+#else
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 ? (int64_t) st.st_size : -1;
+#endif
+}
+
+} // namespace netdetail
+
 inline std::unique_ptr<WebInputStream> URL::createInputStream(const InputStreamOptions& options) const {
   auto stream = std::make_unique<WebInputStream>(*this, options);
   if (!stream->connect()) return nullptr;
@@ -3770,7 +3883,10 @@ inline std::vector<uint8_t> URL::readEntireBinaryStream(bool usePostCommand) con
   std::vector<uint8_t> out;
   InputStreamOptions options;
   if (usePostCommand) options = options.withPostData(std::vector<uint8_t>()).withHttpRequestCmd("POST");
-  if (auto stream = createInputStream(options)) stream->readIntoVector(out);
+  if (auto stream = createInputStream(options)) {
+    stream->readIntoVector(out);
+    if (stream->isError()) out.clear();
+  }
   return out;
 }
 
@@ -3810,7 +3926,11 @@ inline URL::DownloadResult URL::downloadToFile(const std::string& targetFile, co
       }
       result.bytesWritten += got;
     }
-    out.flush();
+    // A short download is still in the buffer: this is where a full disk says no.
+    if (!out.close()) {
+      result.error = "could not write " + temp.getFile() + " (is the disk full?)";
+      return result;
+    }
   }
   if (stream.isError()) {
     result.error = stream.getErrorMessage();
@@ -3819,6 +3939,13 @@ inline URL::DownloadResult URL::downloadToFile(const std::string& targetFile, co
   const int64_t expected = stream.getTotalLength();
   if (expected >= 0 && expected != result.bytesWritten) {
     result.error = "the download ended early";
+    return result;
+  }
+  // Counted on the disk once the file is closed: the last buffered bytes --
+  // all of a small file -- are only written then, and a full disk showed
+  // nowhere else. The good file was replaced by an empty one, and succeeded.
+  if (netdetail::sizeOnDisk(temp.getFile()) != result.bytesWritten) {
+    result.error = "could not write " + temp.getFile() + " (is the disk full?)";
     return result;
   }
   if (!temp.overwriteTargetFileWithTemporary()) {

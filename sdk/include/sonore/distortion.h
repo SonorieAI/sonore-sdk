@@ -30,6 +30,10 @@
 // Stages=2 (4x, 24 samples) the documented lighter option, and the test
 // file records both numbers.
 //
+// The oversampler's 33-tap half-bands roll the top off a little at the lower
+// rates, whatever the curve: at 44.1 kHz -0.9 dB at 18 kHz and -3.6 at 20, at
+// 48 kHz -0.2 and -1.3 (see Oversampler in resample.h).
+//
 // For a diode-clipper pedal use clipper.h, which is the circuit; this is
 // the family of memoryless shapes.
 //
@@ -86,7 +90,7 @@ public:
    *  glide are set up for it, the tone held under 0.45 x the rate. Call it
    *  in prepare(). */
   void setSampleRate(float sr) {
-    sr_ = sr > 1.0f ? sr : 48000.0f;
+    sr_ = ::sonore::detail::usableSampleRate(sr);
     blocker_.setSampleRate(sr_);
     tone_.setSampleRate(sr_);
     driveGlide_.setSampleRate(sr_);
@@ -124,8 +128,10 @@ public:
   void setAutoGain(bool on) { autoGain_ = on; update(); }
   /** Silence: the oversampler, DC blocker, tone filter and dry delay cleared,
    *  and drive, makeup, bias and mix landed on their targets. The settings
-   *  stay. */
+   *  stay. The next process() starts from what the curve gives at rest, so
+   *  silence stays silent with a bias set too. */
   void reset() {
+    settled_ = false;
     os_.reset();
     blocker_.reset();
     tone_.reset();
@@ -144,6 +150,7 @@ public:
    *  makeup, tone, then the mix with the delayed dry. latencySamples() late.
    *  Allocation-free. */
   inline float process(float x) {
+    if (!settled_) settle();
     // The drive is applied BEFORE the oversampler, which is linear, so it
     // is the same gain the curve used to apply inside -- and out here it
     // can glide. Drive and makeup move together (see Glide): stepped in one
@@ -185,6 +192,20 @@ private:
       }
     }
   };
+
+  /** The oversampler and the DC blocker as if the bias had always been there.
+   *  Cleared, the first sample stepped them from nothing to the bias, a thump
+   *  of up to -4 dBFS on silence. On the first sample and not in reset(), so a
+   *  bias or curve set in between counts. The cascade forgets in twice its
+   *  latency; no allocation, and nothing to do where the curve rests on zero. */
+  void settle() {
+    settled_ = true;
+    const float bias = biasGlide_.target;
+    if (os_.shaper().shape(bias) == 0.0f) return;
+    float rest = 0.0f;
+    for (int i = 0; i <= 3 * kWetLatency; ++i) rest = os_.process(bias);
+    blocker_.prime(rest);
+  }
 
   void update() {
     // The curve itself runs at unity drive; process() applies the drive.
@@ -248,6 +269,7 @@ private:
   CompensatedDryWetMixer<1, (kWetLatency > 0 ? kWetLatency : 1)> mixer_;
   float sr_ = 48000.0f, driveDb_ = 0.0f, toneHz_ = 20000.0f, makeup_ = 1.0f;
   bool autoGain_ = true;
+  bool settled_ = false; // the oversampler and the blocker hold the bias
 };
 
 } // namespace sonore

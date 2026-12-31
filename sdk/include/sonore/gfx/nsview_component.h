@@ -46,9 +46,7 @@
 // that names it compiles everywhere, but setView() refuses and lastError()
 // says why. The placement arithmetic (detail::nativeEmbedPlacement) is
 // portable and tested on Windows by tests/mac_host_test.cpp; the Cocoa half
-// is COMPILED for macOS (tests/mac_syntax_mac_host.cpp) and has never run --
-// there is no Mac in this loop. tests/mac_host_selftest.cpp makes one with a
-// plain NSView and prints where it went.
+// is run on a Mac by the nsview_embed test.
 #pragma once
 
 #include <cstdio>
@@ -188,6 +186,7 @@ inline Class nsViewParentClass() {
     std::snprintf(name, sizeof(name), "SonoreNSViewParent_%llx",
                   (unsigned long long) (uintptr_t) (void*) &nsViewParentIsFlipped);
     if (Class existing = objc_getClass(name)) return existing;
+    apple::stayLoaded((const void*) &nsViewParentIsFlipped); // its methods are our code
     Class c = objc_allocateClassPair((Class) cocoa::cls("NSView"), name, 0);
     if (!c) return (Class) objc_getClass(name);
     class_addIvar(c, "sonoreOwner", sizeof(void*), 3, "^v");

@@ -18,11 +18,15 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <malloc.h>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // The heap this process holds, counted by the replaced operator new: what a
@@ -129,6 +133,8 @@ struct Outcome {
   std::vector<int> setIndices;
   /** Every captureKeys the page sent, 1 or 0, in order. */
   std::vector<int> captures;
+  /** What the page asked to be sent, and when it said it was ready. */
+  std::string asks;
   std::vector<WPARAM> hostKeys;
   int hostGot(WPARAM key) const {
     int n = 0;
@@ -179,7 +185,12 @@ static Outcome run(const std::string& html, int ms, double until,
   g_hostKeysDown.clear();
   win32::WebViewHost host;
   host.onMessage = [&out](const BridgeMessage& m) {
-    if (m.kind == BridgeMessage::Kind::Ready) ++out.readies;
+    if (m.kind == BridgeMessage::Kind::Ready) {
+      ++out.readies;
+      out.asks += "ready ";
+    }
+    if (m.kind == BridgeMessage::Kind::Spectrum) out.asks += m.index ? "spectrum+input " : "spectrum ";
+    if (m.kind == BridgeMessage::Kind::UserPreset) out.asks += m.mode + " ";
     if (m.kind == BridgeMessage::Kind::Set) {
       out.sets.push_back(m.value);
       out.setIndices.push_back(m.index);
@@ -231,9 +242,322 @@ static std::string page(const std::string& onReady, const std::string& padding =
          "});</script></body></html>";
 }
 
+// The view inside the host, for the one test that has to act as the browser's
+// user: what an explicit instantiation names is not subject to access.
+ICoreWebView2* viewOf(win32::WebViewHost& host);
+template <ICoreWebView2* win32::WebViewHost::*Member>
+struct ViewOf {
+  friend ICoreWebView2* viewOf(win32::WebViewHost& host) { return host.*Member; }
+};
+template struct ViewOf<&win32::WebViewHost::webview_>;
+
+/** Files dropped on a page, by the browser's own debugging protocol: a File
+ *  in the page like one from the Explorer's. */
+static void testDroppedFiles() {
+  wchar_t folder[MAX_PATH] = L"";
+  GetTempPathW(MAX_PATH, folder);
+  std::wstring paths[2] = {std::wstring(folder) + L"sonore d\u00e9p\u00f4t 1.wav",
+                           std::wstring(folder) + L"sonore d\u00e9p\u00f4t 2.wav"};
+  std::wstring files;
+  for (const std::wstring& p : paths) {
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    std::wstring json;
+    for (wchar_t c : p) json += c == L'\\' ? std::wstring(L"\\\\") : std::wstring(1, c);
+    files += (files.empty() ? L"\"" : L",\"") + json + L"\"";
+  }
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview drop test", WS_OVERLAPPEDWINDOW, 0, 0, 760, 520, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::vector<BridgeMessage> chosen;
+  double asked = -1.0;
+  bool ready = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Ready) ready = true;
+    if (m.kind == BridgeMessage::Kind::ChooseFile) chosen.push_back(m);
+    if (m.kind == BridgeMessage::Kind::Set) asked = m.value;
+  };
+  const std::string html = page(
+      "addEventListener('dragover',function(e){e.preventDefault()});"
+      "addEventListener('drop',function(e){sonore.set(0,sonore.loadDropped(e,['kick','snare','hat'])/10);"
+      "sonore.loadDropped({preventDefault:function(){},dataTransfer:{files:[new File(['x'],'made.wav')]}},'made')});");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
+    pump(200);
+    for (const wchar_t* type : {L"dragEnter", L"dragOver", L"drop"}) {
+      const std::wstring call = std::wstring(L"{\"type\":\"") + type +
+                                L"\",\"x\":50,\"y\":50,\"data\":{\"items\":[],\"files\":[" + files +
+                                L"],\"dragOperationsMask\":1}}";
+      if (ICoreWebView2* view = viewOf(host))
+        view->CallDevToolsProtocolMethod(L"Input.dispatchDragEvent", call.c_str(), nullptr);
+      pump(100);
+    }
+    for (int i = 0; i < 500 && chosen.size() < 2; ++i) pump(20);
+    pump(300);
+  }
+  check(asked > 0.19 && asked < 0.21, "two files dropped for three purposes are two files");
+  check(chosen.size() == 2 && chosen[0].purpose == "kick" && chosen[0].path == win32::narrow(paths[0].c_str()) &&
+            chosen[1].purpose == "snare" && chosen[1].path == win32::narrow(paths[1].c_str()),
+        "each reaches the plugin with its path, and one the page made up does not");
+  host.destroy();
+  DestroyWindow(parent);
+  for (const std::wstring& p : paths) DeleteFileW(p.c_str());
+}
+
+/** A page is as wide as its window's pixels over what the HOST says one of the
+ *  page's is worth, whatever this screen's own scale is. */
+static void testHostScale() {
+  // Shown, though off the screen and without taking the focus: a page in a
+  // window that never was hears of its second size late or not at all.
+  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"webview scale test", WS_POPUP, -4000,
+                                -4000, 1300, 900, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  win32::WebViewHost host;
+  std::vector<double> widths;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Set) widths.push_back(m.value * 10000.0);
+  };
+  const std::string html = page("setInterval(function(){sonore.set(0,(innerWidth+devicePixelRatio/10)/10000)},50);");
+  auto settles = [&](double width, double scale) {
+    const double wanted = width + scale / 10.0;
+    for (int i = 0; i < kPatience / 20; ++i) {
+      // The browser rounds a part of a pixel up to one.
+      const double off = widths.empty() ? 1.0e9 : widths.back() - wanted;
+      if (std::fabs(off) < 0.02 || std::fabs(off - 1.0) < 0.02) return true;
+      pump(20);
+    }
+    std::printf("  (the page is %.2f, not %.2f)\n", widths.empty() ? -1.0 : widths.back(), wanted);
+    return false;
+  };
+  host.setScale(1.75);
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(settles(400, 1.75), "a window the host made at 175% shows a page laid out at 400, not at 700");
+    host.setScale(2.5);
+    host.setSize(1000, 600);
+    check(settles(400, 2.5), "and moved to a screen at 250%, the same page, larger");
+    host.setScale(1.0);
+    host.setSize(400, 240);
+    check(settles(400, 1.0), "and in a host that says nothing of it, all of the page");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
+// The browser's own window inside an editor, and the webview's controller.
+ICoreWebView2Controller* controllerOf(win32::WebViewHost& host);
+template <ICoreWebView2Controller* win32::WebViewHost::*Member>
+struct ControllerOf {
+  friend ICoreWebView2Controller* controllerOf(win32::WebViewHost& host) { return host.*Member; }
+};
+template struct ControllerOf<&win32::WebViewHost::controller_>;
+static BOOL CALLBACK findBrowserWindow(HWND hwnd, LPARAM found) {
+  wchar_t name[64] = L"";
+  GetClassNameW(hwnd, name, 64);
+  if (std::wcscmp(name, L"Chrome_WidgetWin_1") != 0) return TRUE;
+  *(HWND*) found = hwnd;
+  return FALSE;
+}
+
+/** Keys as Windows brings them to the browser, to a page that uses one of them:
+ *  that one is the page's, the other the host's. The browser asks the program
+ *  first for a key with no character, and the page never saw one. */
+static void testKeysFromWindows() {
+  HWND parent = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"webview key test", WS_POPUP, -4000,
+                                -4000, 720, 460, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  ShowWindow(parent, SW_SHOWNOACTIVATE);
+  g_hostWindow = parent;
+  g_hostKeysDown.clear();
+  win32::WebViewHost host;
+  std::vector<int> pageHad;
+  bool ready = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::Ready) ready = true;
+    if (m.kind == BridgeMessage::Kind::CaptureKeys) host.captureKeys = m.value >= 0.5;
+    if (m.kind == BridgeMessage::Kind::Set) pageHad.push_back((int) (m.value * 1000.0 + 0.5));
+  };
+  const std::string html = page("addEventListener('keydown',function(e){sonore.set(0,e.keyCode/1000);"
+                                "if(e.key==='ArrowUp')e.preventDefault();});"
+                                "addEventListener('keyup',function(e){if(e.keyCode===90)sonore.set(0,0.9);});");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !ready; ++i) pump(20);
+    pump(300);
+    BOOL browserKeys = -1;
+    ICoreWebView2Settings* settings = nullptr;
+    ICoreWebView2Settings3* more = nullptr;
+    if (viewOf(host) && SUCCEEDED(viewOf(host)->get_Settings(&settings)) && settings) {
+      if (SUCCEEDED(settings->QueryInterface(IID_PPV_ARGS(&more))) && more) {
+        more->get_AreBrowserAcceleratorKeysEnabled(&browserKeys);
+        more->Release();
+      }
+      settings->Release();
+    }
+    check(browserKeys == FALSE, "F5, Ctrl+R and Ctrl+F are no browser's here: nothing reloads the page or opens a window over it");
+    if (ICoreWebView2Controller* c = controllerOf(host)) c->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    pump(200);
+    HWND browser = nullptr;
+    EnumChildWindows(parent, findBrowserWindow, (LPARAM) &browser);
+    const auto send = [browser](int key, bool down) {
+      const LPARAM scan = 1 | ((LPARAM) MapVirtualKeyW((UINT) key, 0) << 16) | (key == VK_UP || key == VK_DELETE ? 1 << 24 : 0);
+      PostMessageW(browser, down ? WM_KEYDOWN : WM_KEYUP, (WPARAM) key, down ? scan : scan | (LPARAM) 0xC0000000);
+    };
+    for (int key : {VK_UP, VK_DELETE, VK_F2}) {
+      send(key, true);
+      send(key, false);
+    }
+    for (int i = 0; i < 250 && g_hostKeysDown.size() < 2; ++i) pump(20);
+    pump(300);
+    check(pageHad == std::vector<int>{VK_UP, VK_DELETE, VK_F2}, "an arrow, Delete and an F key are given to the page");
+    check(g_hostKeysDown == std::vector<WPARAM>{VK_DELETE, VK_F2}, "...and the host has the two the page did not use, not the arrow it did");
+    // Ctrl+Z is the host's, Ctrl let go of first. That Z is up again, and the
+    // next is the page's to the end, with Ctrl held by then or not.
+    pageHad.clear();
+    const auto ctrl = [](bool held) {
+      BYTE keys[256];
+      GetKeyboardState(keys);
+      keys[VK_CONTROL] = keys[VK_LCONTROL] = held ? 0x80 : 0;
+      SetKeyboardState(keys);
+    };
+    ctrl(true);
+    send('Z', true);
+    for (int i = 0; i < 250 && g_hostKeysDown.size() < 3; ++i) pump(20);
+    ctrl(false);
+    const bool direct = pageHad.empty() && g_hostKeysDown.back() == 'Z';
+    send('Z', false);
+    for (int i = 0; i < 250 && pageHad.empty(); ++i) pump(20);
+    send('Z', true);
+    for (int i = 0; i < 250 && pageHad.size() < 2; ++i) pump(20);
+    ctrl(true);
+    send('Z', false);
+    for (int i = 0; i < 100 && pageHad.size() < 3; ++i) pump(20);
+    ctrl(false);
+    check(direct && pageHad == std::vector<int>{900, 'Z', 900}, "a key the page saw go down comes up there, after a Ctrl+Z that was the host's");
+  }
+  host.destroy();
+  g_hostWindow = nullptr;
+  DestroyWindow(parent);
+}
+
+/** Hidden with a key and a knob held, by a page that will not hear them come
+ *  up: hidden, it does not run. */
+static void testHiddenWhileHeld() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview hold test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  int ons = 0, offs = 0, begins = 0, ends = 0;
+  host.onMessage = [&](const BridgeMessage& m) {
+    ons += m.kind == BridgeMessage::Kind::NoteOn;
+    offs += m.kind == BridgeMessage::Kind::NoteOff && m.note == 60;
+    begins += m.kind == BridgeMessage::Kind::GestureBegin;
+    ends += m.kind == BridgeMessage::Kind::GestureEnd;
+  };
+  const std::string html = page("sonore.begin(0);sonore.noteOn(60,100);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    for (int i = 0; i < kPatience / 20 && !(ons && begins); ++i) pump(20);
+    check(ons == 1 && begins == 1 && offs == 0 && ends == 0, "a page holds a note and a knob");
+    host.setVisible(false);
+    check(offs == 1 && ends == 1, "and hidden, it holds neither");
+  }
+  host.destroy();
+  check(offs == 1 && ends == 1, "...let go of once");
+  DestroyWindow(parent);
+}
+
+/** A double click on a page's Load button. Each click opened a dialog, the
+ *  second as the first closed. */
+static void testAskedTwice() {
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview ask test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::string asked;
+  bool done = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::ChooseFile) asked += m.purpose + " ";
+    if (m.kind == BridgeMessage::Kind::Set) done = true;
+  };
+  const auto heard = [&] {
+    for (int i = 0; i < kPatience / 20 && !done; ++i) pump(20);
+    done = false;
+    return asked;
+  };
+  const std::string html = page("sonore.chooseFile('kick');sonore.chooseFile('kick');sonore.chooseFile('snare');"
+                                "sonore.set(0,0.5);");
+  if (host.create(parent, 700, 420, html, bridgeScript(probeDescriptor()), "sonore-page-test")) {
+    check(heard() == "kick snare ", "a file asked for twice in a moment is asked for once");
+    host.eval(fileAnswerScript("kick", ""));
+    host.eval("sonore.chooseFile('kick');sonore.set(0,0.6);");
+    check(heard() == "kick snare kick ", "and again as soon as it was answered");
+  }
+  host.destroy();
+  DestroyWindow(parent);
+}
+
+/** A slider pressed and let go of without a move, in each of the ways a pointer
+ *  lets go: the host hears the gesture end. On 'change' it did not, as that
+ *  never comes when the value is what it was. */
+static void testSliderLetGo(const std::string& html, const char* what) {
+  // Last in the page, so that its rows are there when this listener runs.
+  const std::string touch =
+      "<script>window.addEventListener('sonore:ready',function(){var s=document.querySelector('input[type=range]');"
+      "['pointerdown','pointerup','pointerdown','pointercancel'].forEach(function(t){"
+      "s.dispatchEvent(new PointerEvent(t,{pointerId:1,bubbles:true}));});sonore.set(0,0.5);});</script>";
+  const size_t end = html.rfind("</body>");
+  HWND parent = CreateWindowExW(0, L"STATIC", L"webview slider test", WS_OVERLAPPEDWINDOW, 0, 0, 720, 460, nullptr,
+                                nullptr, GetModuleHandleW(nullptr), nullptr);
+  win32::WebViewHost host;
+  std::string heard;
+  bool done = false;
+  host.onMessage = [&](const BridgeMessage& m) {
+    if (m.kind == BridgeMessage::Kind::GestureBegin) heard += "begin ";
+    if (m.kind == BridgeMessage::Kind::GestureEnd) heard += "end ";
+    if (m.kind == BridgeMessage::Kind::Set) done = true;
+  };
+  if (end != std::string::npos &&
+      host.create(parent, 700, 420, html.substr(0, end) + touch + html.substr(end), bridgeScript(probeDescriptor()),
+                  "sonore-page-test"))
+    for (int i = 0; i < kPatience / 20 && !done; ++i) pump(20);
+  if (heard != "begin end begin end ") std::printf("  (heard: %s)\n", heard.c_str());
+  check(heard == "begin end begin end ", what);
+  host.destroy();
+  DestroyWindow(parent);
+}
+
+/** The page the web editor guide starts a reader with. */
+static std::string guidePage() {
+  std::ifstream in(SONORE_WEB_EDITOR_GUIDE, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)), {});
+  const std::string open = "#define SONORE_UI_HTML R\"HTML(";
+  const size_t from = text.find(open), to = text.find(")HTML\"", from);
+  return from == std::string::npos || to == std::string::npos ? std::string()
+                                                              : text.substr(from + open.size(), to - from - open.size());
+}
+
+/** Instances made on several threads while others are removed, as a CLAP host
+ *  may. One count lost, and the window that keeps the browser was still there
+ *  when the plugin's module was gone. */
+static void testHostsOnManyThreads() {
+  using Hosts = win32::detail::BrowserKeepAlive;
+  const int before = Hosts::hosts();
+  win32::WebViewHost kept; // so that no thread but this one has the last
+  std::atomic<int> ready{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t)
+    threads.emplace_back([&ready] {
+      ++ready;
+      while (ready < 4) {
+      }
+      for (int i = 0; i < 50000; ++i) {
+        Hosts::hostCreated();
+        Hosts::hostDestroyed();
+      }
+    });
+  for (std::thread& t : threads) t.join();
+  check(Hosts::hosts() == before + 1, "instances made and removed on several threads are all counted");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("── a web editor's page ──\n");
+  testHostsOnManyThreads();
 
   // The runtime may be absent on a bare machine; the other GUI tests say so
   // and move on, and so does this one.
@@ -243,6 +567,14 @@ int main() {
     return 0;
   }
   check(probe.saw(0.5), "a page comes up and talks through the bridge");
+
+  testDroppedFiles();
+  testHostScale();
+  testKeysFromWindows();
+  testHiddenWhileHeld();
+  testAskedTwice();
+  testSliderLetGo(fallbackHtml(probeDescriptor()), "a slider of the generated panel is let go of, moved or not");
+  testSliderLetGo(guidePage(), "...and one of the guide's page");
 
   // A page that tries to leave. Cancelled, it is still there 1.5 s later to
   // say so; followed, its document would have been replaced by the error page
@@ -312,6 +644,51 @@ int main() {
                   "a key it left: %d, want 1; one it took on document: %d)",
                   o.hostGot('A'), o.hostGot('B'), o.hostGot('C'));
     check(o.saw(0.8) && o.hostGot('A') == 0 && o.hostGot('B') == 1 && o.hostGot('C') == 0, line);
+  }
+
+  // A key with no character is asked about the same way. The page's arrows
+  // move its slider, Tab and Enter do what they do on any page, and what a
+  // page has no use for goes on.
+  {
+    const std::string html =
+        "<!doctype html><html><body><input id=s type=range><input id=t type=text><script>"
+        "function press(id,k,c){var e=document.getElementById(id)||document.body;"
+        "var ev=new KeyboardEvent('keydown',{key:k,keyCode:c,bubbles:true,cancelable:true});"
+        "e.dispatchEvent(ev);return ev.defaultPrevented;}"
+        "addEventListener('keydown',function(e){if(e.key==='Home')e.preventDefault();});"
+        "addEventListener('sonore:ready',function(){press('','Delete',46);press('','ArrowLeft',37);press('','Home',36);"
+        "press('s','Escape',27);press('t','F2',113);"
+        "var left=!press('s','ArrowRight',39)&&!press('s','PageUp',33)&&!press('','Tab',9)&&!press('','Enter',13)&&"
+        "!press('','Shift',16);"
+        "setTimeout(function(){sonore.set(0,left?0.9:0.1);},300);});</script></body></html>";
+    const Outcome o = run(html, kPatience, kYes, probeDescriptor(), kNo);
+    check(o.hostKeys == std::vector<WPARAM>{VK_DELETE, VK_LEFT, VK_ESCAPE},
+          "Delete, an arrow and Escape go on to the host, and not one the page took or a text field's");
+    check(o.saw(kYes), "...and the arrows of a slider, Tab and Enter are left to the browser");
+  }
+
+  // Asked for by the page's own script, before anything is ready, as the
+  // guide's samples do. A page that is ready is a new page to the plugin,
+  // which forgets what the one before it asked for, and it forgot this.
+  {
+    const Outcome o = run("<!doctype html><html><body><script>sonore.onSpectrum(function(){},{input:true});"
+                          "sonore.onPresets(function(){});"
+                          "addEventListener('sonore:ready',function(){sonore.set(0,0.35);});</script></body></html>",
+                          kPatience, 0.35);
+    const size_t ready = o.asks.find("ready ");
+    const std::string after = ready == std::string::npos ? std::string() : o.asks.substr(ready);
+    check(after == "ready spectrum+input watch ",
+          "a spectrum and presets asked for as the page loads are asked for once it is ready");
+  }
+
+  // A page that had the keyboard and is loaded again does not have it. Nothing
+  // told the plugin, and the host never got another key.
+  {
+    const Outcome o = run(page("if(performance.getEntriesByType('navigation')[0].type==='reload'){sonore.set(0,0.85);}"
+                               "else{sonore.captureKeys(true);setTimeout(function(){location.reload();},100);}"),
+                          kPatience, 0.85);
+    check(o.saw(0.85) && o.captures.size() > 1 && o.captures[o.captures.size() - 2] == 1 && o.captures.back() == 0,
+          "a page that is loaded again gives the keyboard back");
   }
 
   // A text field keeps its keys; a slider does not type. The bridge took
@@ -401,6 +778,51 @@ int main() {
     std::snprintf(line, sizeof(line),
                   "the page prints a value as the host does (%s, which the host shows as \"%s\")",
                   value, text);
+    check(o.saw(kYes), line);
+  }
+
+  // And every other value: a quarter, a half, a step, one that rounds to
+  // nothing from below. JavaScript rounds a tie away from zero and C to the
+  // even digit, so 1.25 % was 1.3 on the page and 1.2 in the host.
+  {
+    static ParamInfo params[6];
+    params[0] = probeDescriptor().params[0];
+    const auto control = [](int i, const char* unit, float lo, float hi, int steps) {
+      static const char* const ids[] = {"", "mix", "freq", "gain", "width", "eighths"};
+      params[i].id = params[i].label = ids[i];
+      params[i].unit = unit;
+      params[i].minValue = lo;
+      params[i].maxValue = hi;
+      params[i].defaultValue = lo;
+      params[i].stepCount = steps;
+    };
+    control(1, "%", 0.0f, 100.0f, 0);
+    control(2, "Hz", 20.0f, 20000.0f, 0);
+    control(3, "dB", -60.0f, 12.0f, 0);
+    control(4, "", 0.0f, 2.0f, 0);
+    control(5, "", -1.0f, 1.0f, 17);
+    PluginDescriptor desc = probeDescriptor();
+    desc.params = params;
+    desc.numParams = 6;
+    std::string table;
+    int count = 0;
+    const auto add = [&](int i, float v) {
+      char value[40], text[64];
+      jsNumber(value, sizeof(value), (double) v);
+      formatParamValue(params[i], v, text, sizeof(text));
+      table += std::string(count++ ? ",[" : "[") + std::to_string(i) + "," + value + ",'" + escapeForJs(text) + "']";
+    };
+    const float steps[] = {0.0f, 0.25f, 12.5f, 0.125f, 0.005f, 0.0625f};
+    for (int i = 1; i < 6; ++i)
+      for (int k = 0; k < 1700 && params[i].minValue + (float) k * steps[i] <= params[i].maxValue; ++k)
+        add(i, params[i].minValue + (float) k * steps[i]);
+    for (float v : {-0.0004f, -0.00049f, -0.004f, 0.155f, -0.155f, 0.05f}) add(v < 0.0f ? 3 : 4, v);
+    const Outcome o = run(page("var t=[" + table + "],bad=0;t.forEach(function(r){var s=sonore.format(r[0],r[1]);"
+                               "if(s!==r[2])bad++;});sonore.set(0,0.5);sonore.set(0,bad?bad/10000:0.9);"),
+                          kPatience, kYes, desc, 0.5);
+    char line[200];
+    std::snprintf(line, sizeof(line), "...and so for %d values of five controls (%.0f differ)", count,
+                  o.saw(kYes) || o.sets.empty() ? 0.0 : o.sets.back() * 10000.0);
     check(o.saw(kYes), line);
   }
 
@@ -622,6 +1044,19 @@ int main() {
                                ".catch(function(){sonore.set(0,0.1);});"),
                           kPatience, kYes, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);
     check(o.saw(kYes), "a script is served as JavaScript, bytes as bytes, a query is ignored, and a missing file is a 404");
+  }
+  {
+    // As a player asks for a sound it jumps about in: a part, the end, and
+    // past the end. Always given all of it, <audio> could not be sought in.
+    const Outcome o = run(page("var ask=function(h){return fetch('data/bytes.bin',{headers:{Range:h}}).then(function(r){"
+                               "return r.arrayBuffer().then(function(b){var a=new Uint8Array(b);return r.status+' '+"
+                               "r.headers.get('content-range')+' '+a.length+' '+(a[0]||0)+' '+(a[a.length-1]||0);});});};"
+                               "Promise.all([ask('bytes=10-19'),ask('bytes=250-'),ask('bytes=-2'),ask('bytes=256-')])"
+                               ".then(function(r){sonore.set(0,r.join('|')==='206 bytes 10-19/256 10 10 19|"
+                               "206 bytes 250-255/256 6 250 255|206 bytes 254-255/256 2 254 255|"
+                               "416 bytes */256 0 0 0'?0.9:0.1);}).catch(function(){sonore.set(0,0.1);});"),
+                          kPatience, kYes, probeDescriptor(), kNo, nullptr, "sonore-page-test", &kFolder);
+    check(o.saw(kYes), "a part of a file is served when a part is asked for");
   }
   {
     const Outcome o = run(page("var w=new Worker('worker.js');w.onmessage=function(e){sonore.set(0,e.data);};"

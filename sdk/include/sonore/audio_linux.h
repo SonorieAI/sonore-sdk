@@ -97,6 +97,10 @@ public:
     return useJack_ ? jack_.deviceName() : alsa_.deviceName();
   }
 
+  /** What is open, as listDevices() has it. Not always what was asked for: JACK
+   *  with no server, and a card that is not there, play through ALSA's default. */
+  std::string listedName() const { return useJack_ ? "JACK" : "ALSA: " + alsa_.deviceName(); }
+
   /** The fallback's reason survives here even when the fallback SUCCEEDED --
    *  "it works but not the way you asked" is worth being able to read. */
   const std::string& error() const {
