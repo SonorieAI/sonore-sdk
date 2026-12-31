@@ -601,24 +601,22 @@ inline void announcePresetSelected(Unit* unit) {
 }
 
 // ── Parameters ───────────────────────────────────────────────────────────────
-// AU speaks PLAIN values, like ours: no normalisation, unlike VST3. The unit
-// enum is the only translation, and picking the wrong one makes a host display
-// "3.5 dB" for a frequency.
+// AU speaks PLAIN values, like ours: no normalisation, unlike VST3.
 
+/** What a host draws the parameter with. Never what it is measured in: the
+ *  text every value has ends in that already, as in the other formats, and a
+ *  host told it here writes it a second time. Logic's Controls view said
+ *  "292 Hz Hz", "30 % %" and "2 st st", and a second Hz after "1.02 kHz" is
+ *  wrong besides. */
 inline AudioUnitParameterUnit unitFor(const ParamInfo& p) {
-  if (!p.unit || !p.unit[0]) {
-    // An on and off a host draws as a box to tick, and sets to 0 or 1: only
-    // for a switch those are the two positions of.
-    if (p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f)
-      return kAudioUnitParameterUnit_Boolean;
-    return kAudioUnitParameterUnit_Generic;
-  }
-  if (std::strcmp(p.unit, "dB") == 0) return kAudioUnitParameterUnit_Decibels;
-  if (std::strcmp(p.unit, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
-  if (std::strcmp(p.unit, "%") == 0) return kAudioUnitParameterUnit_Percent;
-  if (std::strcmp(p.unit, "s") == 0) return kAudioUnitParameterUnit_Seconds;
-  if (std::strcmp(p.unit, "ms") == 0) return kAudioUnitParameterUnit_Milliseconds;
-  return kAudioUnitParameterUnit_CustomUnit;
+  // A named choice is Indexed, and its names come from ParameterValueStrings:
+  // a host draws it as a menu.
+  if (isNamedChoice(p)) return kAudioUnitParameterUnit_Indexed;
+  // An on and off a host draws as a box to tick, and sets to 0 or 1: only for
+  // a switch those are the two positions of.
+  if ((!p.unit || !p.unit[0]) && p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f)
+    return kAudioUnitParameterUnit_Boolean;
+  return kAudioUnitParameterUnit_Generic;
 }
 
 inline OSStatus getParameter(void* self, AudioUnitParameterID id, AudioUnitScope scope,
@@ -1184,11 +1182,6 @@ inline OSStatus getPropertyBody(void* self, AudioUnitPropertyID property, AudioU
       copyUtf8(info->name, sizeof(info->name), p.label);
       info->cfNameString = newString(p.label);
       info->unit = unitFor(p);
-      // A named choice is Indexed, and its names come from
-      // ParameterValueStrings: a host draws it as a menu.
-      if (isNamedChoice(p)) info->unit = kAudioUnitParameterUnit_Indexed;
-      if (info->unit == kAudioUnitParameterUnit_CustomUnit)
-        info->unitName = newString(p.unit);
       info->minValue = p.minValue;
       info->maxValue = p.maxValue;
       info->defaultValue = p.defaultValue;
@@ -2737,6 +2730,9 @@ extern "C" __attribute__((visibility("hidden"))) void* sonoreAuMakeView(void* au
                                                                         double height) {
   if (const sonore::au::ViewMaker maker = sonore::au::viewMaker()) return maker(audioUnit, width, height);
   return nullptr;
+}
+extern "C" __attribute__((visibility("hidden"))) const char* sonoreAuViewName() {
+  return kDesc.name;
 }
 
 /** The factory the bundle's Info.plist names. One per product. */

@@ -1014,6 +1014,8 @@ static void testHiddenWhileHeld(::Display* poster) {
   pump();
   postButton(poster, w, ButtonPress, Button1, 20, 20, 0, 1000);
   pump();
+  check(window.lastMousePosition().x == 20.0f && window.lastMousePosition().y == 20.0f,
+        "a press with no move before it says where the pointer is");
   window.setVisible(false);
   check(page.downs == 1 && page.ups == 1 && !page.inside, "the press is over, and is not a click");
   window.setVisible(true);

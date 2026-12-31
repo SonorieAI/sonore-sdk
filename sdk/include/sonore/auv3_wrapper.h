@@ -495,16 +495,9 @@ inline bool validIndex(uint32_t index) {
  *  (au_wrapper.h), restated because an iOS build has no AUv2 to borrow from. */
 inline AudioUnitParameterUnit unitFor(const ParamInfo& p) {
   if (isNamedChoice(p)) return kAudioUnitParameterUnit_Indexed;
-  if (!p.unit || !p.unit[0])
-    return p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f
-               ? kAudioUnitParameterUnit_Boolean
-               : kAudioUnitParameterUnit_Generic;
-  if (std::strcmp(p.unit, "dB") == 0) return kAudioUnitParameterUnit_Decibels;
-  if (std::strcmp(p.unit, "Hz") == 0) return kAudioUnitParameterUnit_Hertz;
-  if (std::strcmp(p.unit, "%") == 0) return kAudioUnitParameterUnit_Percent;
-  if (std::strcmp(p.unit, "s") == 0) return kAudioUnitParameterUnit_Seconds;
-  if (std::strcmp(p.unit, "ms") == 0) return kAudioUnitParameterUnit_Milliseconds;
-  return kAudioUnitParameterUnit_CustomUnit;
+  if ((!p.unit || !p.unit[0]) && p.stepCount == 2 && p.minValue == 0.0f && p.maxValue == 1.0f)
+    return kAudioUnitParameterUnit_Boolean;
+  return kAudioUnitParameterUnit_Generic;
 }
 
 /** AudioUnitParameterOptions, read as AUv2 reads ParamInfo (see au_wrapper.h
@@ -587,8 +580,6 @@ inline void buildParameterTree(Unit* unit) {
       for (int k = 0; k < p.stepCount && k < 256; ++k) names.push_back(string(p.valueNames[k]));
       valueStrings = array(names.data(), (ObjcUInteger) names.size());
     }
-    const AudioUnitParameterUnit u = unitFor(p);
-    id unitName = u == kAudioUnitParameterUnit_CustomUnit ? string(p.unit) : nil;
     // The identifier is what a host saves automation against, so it is the
     // descriptor's stable id, never the label a designer may rename.
     char identifier[64];
@@ -597,7 +588,7 @@ inline void buildParameterTree(Unit* unit) {
                         "createParameterWithIdentifier:name:address:min:max:unit:unitName:flags:"
                         "valueStrings:dependentParameters:",
                         string(identifier), string(p.label), (ParameterAddress) i, (Value) p.minValue,
-                        (Value) p.maxValue, u, unitName, flagsFor(p), valueStrings, (id) nil);
+                        (Value) p.maxValue, unitFor(p), (id) nil, flagsFor(p), valueStrings, (id) nil);
     if (!param) continue;
     send<void>(param, "setValue:", (Value) p.defaultValue);
     unit->published[i].store(p.defaultValue, std::memory_order_relaxed);

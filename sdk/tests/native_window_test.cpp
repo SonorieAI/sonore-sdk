@@ -19,6 +19,7 @@
 #include <sonore/gfx/window_win32.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 #include <atomic>
@@ -820,6 +821,8 @@ static void testKeyboardFocusInsideAHost() {
   };
 
   click(60.0f, 70.0f);
+  check(std::fabs(window.lastMousePosition().x - 60.0f) < 1.0f && std::fabs(window.lastMousePosition().y - 70.0f) < 1.0f,
+        "a press with no move before it says where the pointer is");
   check(GetFocus() == host, "a click on a slider leaves the keyboard with the host");
   click(60.0f, 20.0f);
   check(GetFocus() == hwnd, "a click in a text field brings it here");

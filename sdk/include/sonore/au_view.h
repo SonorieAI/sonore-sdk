@@ -331,6 +331,14 @@ inline Class registerViewFactory() {
     // AUCocoaUIBase also asks for an interface version.
     class_addMethod(c, sel_registerName("interfaceVersion"),
                     (IMP) +[](id, SEL) -> unsigned { return 0; }, "I@:");
+    // What a host's menu of views calls this one; NSObject's own answer is the
+    // class's name and an address.
+    class_addMethod(c, sel_registerName("description"),
+                    (IMP) +[](id, SEL) -> id {
+                      return cocoa::msg<id>(cocoa::cls("NSString"), sel_registerName("stringWithUTF8String:"),
+                                            kDesc.name);
+                    },
+                    "@@:");
     objc_registerClassPair(c);
     return c;
   }();

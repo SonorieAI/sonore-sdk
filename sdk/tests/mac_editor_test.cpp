@@ -299,7 +299,7 @@ static void testHosted(const std::string& folder) {
 
 /** The way Logic does it, all but the scan of the plug-ins folder. */
 static void testAudioUnit(const std::string& folder, const char* name, UInt32 type, UInt32 subtype,
-                          bool page, Extent designed) {
+                          bool page, Extent designed, const char* title) {
   std::printf("\n-- Audio Unit, %s --\n", page ? "a page" : "the native editor");
   const std::string binary =
       folder + "/" + name + ".component/Contents/MacOS/" + name;
@@ -341,6 +341,11 @@ static void testAudioUnit(const std::string& folder, const char* name, UInt32 ty
   for (int round = 0; round < 2; ++round) {
     HostWindow host;
     id maker = msg<id>(msg<id>((id) factoryClass, "alloc"), "init");
+    if (round == 0) {
+      // Logic's View menu shows this: it read "<SonoreAUView_...: 0x600000a23680>".
+      const char* called = msg<const char*>(msg<id>(maker, "description"), "UTF8String");
+      check(called && std::string(called) == title, "called by the plugin's name in a host's menu of views");
+    }
     id view = reinterpret_cast<id (*)(id, SEL, AudioUnit, Extent)>(objc_msgSend)(
         maker, sel_registerName("uiViewForAudioUnit:withSize:"), unit, Extent{400.0, 300.0});
     check(view != nullptr, round == 0 ? "a view comes back" : "and another, the next time");
@@ -425,8 +430,10 @@ int main(int argc, char** argv) {
   // which are the installed ones where there are any, and the second would meet
   // the same classes twice.
   if (argc < 3) testHosted(argv[1]);
-  else testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0});
-  if (argc >= 3) testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0});
+  else testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0},
+                     "Sonore Synth");
+  if (argc >= 3) testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0},
+                                "Sonore Saturator");
   msg<void>(pool, "drain");
   std::printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
   if (g_failures == 0) std::printf("SONORE MAC EDITOR TEST PASSED\n");

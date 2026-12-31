@@ -543,6 +543,7 @@ public:
 
   void handleMouseDown(Point p, int clickCount, bool shift, bool ctrl, bool alt,
                        bool rightButton = false) {
+    lastMouse_ = p; // no move comes first over a window that opened under the pointer
     const std::shared_ptr<WindowSession> session = session_;
     if (!session) return;
     if (isPopup_ && grabsMouse_) {

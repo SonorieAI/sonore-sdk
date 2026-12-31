@@ -295,6 +295,8 @@ int main() {
   at += kFrames;
 
   id level = auv3::send<id>(auv3::send<id>(host.unit, "parameterTree"), "parameterWithAddress:", (uint64_t) 2);
+  check(level && auv3::send<uint32_t>(level, "unit") == (uint32_t) kAudioUnitParameterUnit_Generic,
+        "a level's dB is in its text alone: a host given it here as well writes both");
   host.dsp().reading = 12.0f;
   host.render(main, at);
   at += kFrames;

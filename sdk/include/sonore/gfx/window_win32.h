@@ -1083,6 +1083,7 @@ private:
           }
         }
         SetCapture(hwnd);
+        self->lastMouse_ = self->pointOf(lp); // a press may come before any move
         // The mouse's MouseInputSource first, so a mouseDown asking it how
         // many clicks this is, or whether it is down, hears about this one.
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp));
@@ -1125,6 +1126,7 @@ private:
           if (const std::function<void()> dismissed = self->onDismissedOutside) dismissed();
           return 0;
         }
+        self->lastMouse_ = self->pointOf(lp);
         detail::noteWin32Mouse(PointerSample::Phase::Down, self->pointOf(lp), /*rightButton=*/true);
         router.mouseDown(self->pointOf(lp), 1, shiftHeld(), ctrlHeld(), altHeld(),
                                  /*rightButton=*/true);

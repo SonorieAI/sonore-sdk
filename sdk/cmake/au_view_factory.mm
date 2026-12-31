@@ -17,6 +17,7 @@
 // Both in au_wrapper.h, which is in the plugin's own source.
 extern "C" void sonoreAuCompiledViewIs(const char* className);
 extern "C" void* sonoreAuMakeView(void* audioUnit, double width, double height);
+extern "C" const char* sonoreAuViewName();
 
 #define SONORE_TEXT_OF(x) #x
 #define SONORE_TEXT(x) SONORE_TEXT_OF(x)
@@ -30,6 +31,12 @@ extern "C" void* sonoreAuMakeView(void* audioUnit, double width, double height);
 }
 - (NSView*)uiViewForAudioUnit:(AudioUnit)unit withSize:(NSSize)size {
   return (__bridge NSView*) sonoreAuMakeView(unit, size.width, size.height);
+}
+// What a host with a menu of views calls this one. Logic Pro listed it as
+// "<SonoreAUView_...: 0x600000a23680>", which is NSObject's own answer.
+- (NSString*)description {
+  NSString* name = [NSString stringWithUTF8String:sonoreAuViewName()];
+  return name ? name : [super description];
 }
 @end
 
