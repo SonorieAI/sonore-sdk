@@ -7,6 +7,8 @@ later major will remove. Each release has a section here, newest first, and
 
 ## Unreleased
 
+## 1.1.0 (2027-01-01)
+
 ### Highlights
 
 - Native editors have a new look, dark or light: the controls of sonore.dev. It is the default, so an editor that chose no look changes its appearance when it is rebuilt.

@@ -59,7 +59,8 @@ static const sonore::PluginDescriptor kDesc = {
 #define SONORE_UI_WIDTH 420
 #define SONORE_UI_HEIGHT 160
 #define SONORE_UI_HTML R"HTML(<!doctype html><html><head><meta charset="utf-8">
-<style>body{margin:0;padding:16px;font:13px system-ui,sans-serif;background:#16181c;color:#e6e6e6}
+<style>body{margin:0;font:13px system-ui,sans-serif;background:#16181c;color:#e6e6e6}
+#rows{padding:16px;box-sizing:border-box}
 label{display:flex;gap:12px;align-items:center;margin:8px 0}input{flex:1}</style></head>
 <body><div id="rows"></div><script>
 window.addEventListener('sonore:ready', function () {
@@ -96,6 +97,10 @@ window.addEventListener('sonore:ready', function () {
 
 #include <sonore/formats.h>
 ```
+
+In a plugin window the page reaches the frame: the SDK takes the margin and the
+padding off `html` and `body`. Put the space around your controls on an element
+inside the body, as `#rows` does here.
 
 The page starts work on the `sonore:ready` event, which fires once the bridge
 exists. A knob turned on the page sends the same parameter and gesture events a

@@ -1,6 +1,6 @@
 {
   "name": "sonore-sdk",
-  "version": "1.1.0-rc.1",
+  "version": "1.1.0",
   "description": "Write audio plugins on the Sonore SDK: its skill, and an MCP server that looks the API up in the version your project builds with.",
   "author": {
     "name": "Sonorie",

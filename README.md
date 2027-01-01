@@ -148,7 +148,7 @@ the plugin's code and how to load it into a DAW.
 include(FetchContent)
 FetchContent_Declare(sonore_sdk_source
   GIT_REPOSITORY https://github.com/SonorieAI/sonore-sdk.git
-  GIT_TAG        v1.0.0 # or any newer release
+  GIT_TAG        v1.1.0 # or any newer release
   GIT_SHALLOW    TRUE
   SOURCE_SUBDIR  sdk)
 FetchContent_MakeAvailable(sonore_sdk_source)

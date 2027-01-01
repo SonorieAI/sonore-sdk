@@ -14,7 +14,7 @@ affect an existing plugin's sound or a saved session, is in `sdk/CHANGELOG.md`.
 
 ## Releases, `main` and `develop`
 
-A release is a tag in the repository, `v1.0.0`, with its notes on the
+A release is a tag in the repository, `v1.1.0`, with its notes on the
 [releases page](https://github.com/SonorieAI/sonore-sdk/releases). A published
 tag never changes. Build a product against one. `main` is always the newest
 release, and new work lands on `develop`.
@@ -39,7 +39,7 @@ To have CMake fetch a release, name its tag:
 include(FetchContent)
 FetchContent_Declare(sonore_sdk_source
   GIT_REPOSITORY https://github.com/SonorieAI/sonore-sdk.git
-  GIT_TAG        v1.0.0
+  GIT_TAG        v1.1.0
   GIT_SHALLOW    TRUE
   SOURCE_SUBDIR  sdk)
 FetchContent_MakeAvailable(sonore_sdk_source)
