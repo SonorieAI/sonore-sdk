@@ -3,8 +3,9 @@
 //
 // Included by audio.h, so every plugin, tool and browser build sees it. The
 // numbers are the CMake project's (project(SonoreSDK VERSION ...) in
-// sdk/CMakeLists.txt) and package.json's: `npm run release:set` moves all
-// three, and `npm run verify:version` and sdk_tests fail when they disagree.
+// sdk/CMakeLists.txt), package.json's and the agent plugins': `npm run
+// release:set` moves them all, and `npm run verify:version` and sdk_tests fail
+// when they disagree.
 // CHANGELOG.md says what changed between versions; README's "Versions and
 // compatibility" says what a version number promises.
 //

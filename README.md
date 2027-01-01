@@ -67,9 +67,9 @@ which is the part that settles whether a class exists. Both are generated from
 the headers by `scripts/llms-txt.mjs`, so they cannot describe an API the code
 does not have, and `npm run verify:llms` fails if they have drifted.
 
-**An MCP server** lets an agent ask instead of guess. No dependencies, no
-install: it is plain JSON-RPC over stdio, speaks both MCP 2026-07-28 and the
-legacy `initialize` protocol, and every tool only reads the checkout.
+**An MCP server** lets an agent ask instead of guess. It has no dependencies, is
+plain JSON-RPC over stdio, speaks both MCP 2026-07-28 and the legacy
+`initialize` protocol, and every tool only reads.
 
 | Tool | What it answers |
 | --- | --- |
@@ -94,26 +94,34 @@ cannot drift either.
 
 ### Installing both for your agent
 
-The MCP server runs from a checkout, so clone the SDK first; `"$HOME"` reads the
-same in bash, zsh and PowerShell.
-
-```
-git clone https://github.com/SonorieAI/sonore-sdk "$HOME/sonore-sdk"
-```
+Claude Code and Codex take both as one plugin, which brings its own copy of the
+SDK and moves to each new release. The server needs [Node.js](https://nodejs.org).
 
 **Claude Code**
 
 ```
-npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a claude-code -g
-claude mcp add --scope user sonore-sdk -- node "$HOME/sonore-sdk/scripts/mcp-server.mjs"
+claude plugin marketplace add SonorieAI/sonore-sdk
+claude plugin install sonore-sdk@sonorie
 ```
 
-**Codex** (the CLI, the IDE extension and the ChatGPT desktop app share this)
+Claude Code updates a marketplace by itself only when told to: in a session, run
+`/plugin`, open **Marketplaces**, choose `sonorie` and turn auto-update on. By
+hand it is `claude plugin marketplace update sonorie`, then
+`claude plugin update sonore-sdk@sonorie`.
+
+**Codex**
 
 ```
-npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a codex -g
-codex mcp add sonore-sdk -- node "$HOME/sonore-sdk/scripts/mcp-server.mjs"
+codex plugin marketplace add SonorieAI/sonore-sdk
+codex plugin add sonore-sdk@sonorie
 ```
+
+Codex looks for a new release when it starts. By hand it is
+`codex plugin marketplace upgrade sonorie`.
+
+Installed them one by one before there was a plugin? Remove those, or the agent
+has everything twice: `npx skills remove sonore-sdk -g`, and
+`claude mcp remove --scope user sonore-sdk` or `codex mcp remove sonore-sdk`.
 
 **Cursor** and **Antigravity**: the skill with `-a cursor` or `-a antigravity`,
 
@@ -121,9 +129,9 @@ codex mcp add sonore-sdk -- node "$HOME/sonore-sdk/scripts/mcp-server.mjs"
 npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a cursor -g
 ```
 
-then the server in `~/.cursor/mcp.json` (Cursor) or
-`~/.gemini/config/mcp_config.json` (Antigravity), with the full path to your
-clone; JSON does not expand `$HOME`. Any other MCP client takes the same:
+and the server from a clone of the SDK, in `~/.cursor/mcp.json` (Cursor) or
+`~/.gemini/config/mcp_config.json` (Antigravity), with its full path; JSON does
+not expand `$HOME`. Any other MCP client takes the same:
 
 ```json
 {
@@ -136,9 +144,15 @@ clone; JSON does not expand `$HOME`. Any other MCP client takes the same:
 }
 ```
 
-Without the `skills` CLI, copy `skills/sonore-sdk` into `~/.claude/skills/`
-(Claude Code), `~/.agents/skills/` (Codex, Cursor) or
-`~/.gemini/config/skills/` (Antigravity).
+These two are updated by hand: `npx skills update sonore-sdk -g`, and `git pull`
+in the clone. Without the `skills` CLI, copy `skills/sonore-sdk` into
+`~/.agents/skills/` (Cursor) or `~/.gemini/config/skills/` (Antigravity).
+
+**The version it describes** is your project's. The server looks for the SDK your
+project builds with, in its CMake cache, its `CMakeLists.txt` and its folders,
+and answers from that copy, so a plugin newer than your project does not
+recommend a class your project lacks. Where it finds none it answers from its
+own. Every answer ends with the version and the folder it came from.
 
 ## Status
 
