@@ -258,9 +258,10 @@ int main() {
     app.instance.guiHeight = h;
     app.instance.guiScale = 1.0;
     char text[200];
+    const long tall = 2 * (300 + (long) shellHeight()); // the audio bar is over the editor
     std::snprintf(text, sizeof(text), "the window holds the editor at the display's scale "
-                  "(%ldx%ld, want 8800x600)", (long) client.right, (long) client.bottom);
-    check(window && client.right == 8800 && client.bottom == 600, text);
+                  "(%ldx%ld, want 8800x%ld)", (long) client.right, (long) client.bottom, tall);
+    check(window && client.right == 8800 && client.bottom == tall, text);
   }
 #endif
   // The MIDI picker's "None". It called startMidi(-1), and -1 there means

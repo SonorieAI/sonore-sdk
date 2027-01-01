@@ -29,6 +29,7 @@
 #include "temp_path.h"
 #include <sonore/gfx/alert.h>
 #include <sonore/gfx/audio_display.h>
+#include <sonore/gfx/level_meter.h>
 #include <sonore/gfx/backing.h>
 #include <sonore/gfx/concertina.h>
 #include <sonore/gfx/containers.h>
@@ -153,6 +154,8 @@ struct Room {
   MouseRouter router{root};
   Font font;
   AudioScopeBuffer scope;
+  LookAndFeel_Sonore daylight{LookAndFeel_Sonore::Light};
+  LookAndFeel classic;
   AudioThumbnail thumbnail;
   Bitmap picture{16, 16};
   double loading = 0.3;
@@ -375,6 +378,22 @@ struct Room {
     wave->onSelectionChange = [this](float a, float b) { expect(a >= 0.0f && b <= 1.0f && a <= b, "a selection of sound is the right way round"); busy(); };
     meddle.push_back([this, scopeView, wave] { scopeView->setBuffer(oneIn(3) ? nullptr : &scope); wave->setThumbnail(oneIn(3) ? nullptr : &thumbnail); wave->setPlayhead(number()); wave->setSelection(number(), number()); });
 
+    auto* meter = add<LevelMeter>(&root);
+    meddle.push_back([this, meter] {
+      switch (upTo(5)) {
+        case 0: meter->setNumChannels(upTo(20)); break;
+        case 1: meter->setVertical(oneIn(2)); break;
+        case 2: meter->setPeakHold(number()); break;
+        case 3: meter->setRange(number(), number()); break;
+        default: meter->setLevel(upTo(18), number()); meter->update(oneIn(5) ? number() : 0.03); break;
+      }
+    });
+
+    // And the whole window in another look, for a while.
+    meddle.push_back([this] {
+      if (oneIn(8)) root.setLookAndFeel(oneIn(3) ? nullptr : oneIn(2) ? (LookAndFeel*) &daylight : &classic);
+    });
+
     auto* alert = add<AlertOverlay>(&root);
     meddle.push_back([this, alert] {
       if (!oneIn(15)) return;
@@ -475,7 +494,7 @@ static void sameAsWhole(Backing& window, Component& root) {
   Bitmap whole(shown.width(), shown.height());
   {
     Graphics g(whole);
-    g.fillAll(palette::background());
+    g.fillAll(palette::ground());
     g.addTransform(Transform::scaling(window.scale(), window.scale()));
     root.paintTree(g);
   }

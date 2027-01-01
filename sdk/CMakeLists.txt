@@ -31,7 +31,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "The oldest macOS the plugins load on")
   endif()
 endif()
-project(SonoreSDK VERSION 1.0.0 LANGUAGES CXX)
+project(SonoreSDK VERSION 1.1.0 LANGUAGES CXX)
 # Threads::Threads rather than a literal -lpthread: on Android the threads
 # are in libc, and there is no libpthread to find.
 find_package(Threads REQUIRED)
@@ -399,7 +399,7 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   # start threads and processes, or talk to the OS, so they stay out of
   # sdk_tests. Each prints its checks and fails on any.
   find_package(Threads REQUIRED)
-  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl metal mac_input javascript app_infra app_windows mac_host standalone_shell)
+  foreach(_area dsp_maths dsp_options filter_design simd_types fft convolution precision spectrum level_meter midi_osc core_crypto audio_io core_data gui_widgets audio_sources gui_infra system modules opengl metal mac_input javascript app_infra app_windows mac_host standalone_shell)
     add_executable(${_area}_test tests/${_area}_test.cpp)
     target_link_libraries(${_area}_test PRIVATE sonore_sdk Threads::Threads)
     add_test(NAME ${_area} COMMAND ${_area}_test)
@@ -1602,11 +1602,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            --expect-native-editor --expect-sample-accurate)
   add_test(NAME vst3_sidechain COMMAND vst3_host_test $<TARGET_FILE:SonoreDuckerVST3>
                                        --expect-sidechain)
-  # Trim also carries the native-editor drag: its generic editor has no
-  # parameter groups, so its first slider is at a place a test can find.
   add_test(NAME vst3_channels COMMAND vst3_host_test $<TARGET_FILE:SonoreTrimVST3>
-                                      --expect-channels 1 8
-                                      --expect-native-editor --drag-native-editor)
+                                      --expect-channels 1 8 --expect-native-editor)
+  # The generic editor, which a plugin with none of its own opens, and a drag on
+  # it: a fixture, since every example draws its own.
+  sonore_add_vst3(SonoreGenericEditorFixture SOURCES tests/generic_editor_fixture.cpp)
+  set_target_properties(SonoreGenericEditorFixture PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  add_test(NAME vst3_generic_editor COMMAND vst3_host_test $<TARGET_FILE:SonoreGenericEditorFixture>
+                                            --expect-native-editor --drag-native-editor)
   add_test(NAME vst3_aux_outs COMMAND vst3_host_test $<TARGET_FILE:SonoreSplitterVST3>
                                       --expect-aux-outs 2)
   add_test(NAME vst3_midi_out COMMAND vst3_host_test $<TARGET_FILE:SonoreArpVST3>

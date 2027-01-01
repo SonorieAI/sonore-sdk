@@ -502,12 +502,8 @@ public:
     LookAndFeel& lf = lookAndFeel();
     const Rect area = localBounds();
     if (area.isEmpty()) return;
-    const int lo = lowestNote(), hi = highestNote();
-    for (int pass = 0; pass < 2; ++pass)
-      for (int note = lo; note <= hi; ++note)
-        if (isBlack(note) == (pass == 1))
-          lf.drawMidiKeyboardKey(g, boundsForNote(note), note, pass == 1, keyLit(note),
-                                 note == hoveredNote());
+    for (const bool black : {false, true})
+      paintKeys(g, lf, black, [this](int note) { return keyLit(note); });
     // Notes over the keys, oldest first so the newest is on top.
     for (int i = 0; i < numNotes_; ++i) drawNote(g, notes_[i], noteCircle(notes_[i]));
   }

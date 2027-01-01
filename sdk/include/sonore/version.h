@@ -3,8 +3,9 @@
 //
 // Included by audio.h, so every plugin, tool and browser build sees it. The
 // numbers are the CMake project's (project(SonoreSDK VERSION ...) in
-// sdk/CMakeLists.txt) and package.json's: `npm run release:set` moves all
-// three, and `npm run verify:version` and sdk_tests fail when they disagree.
+// sdk/CMakeLists.txt), package.json's and the agent plugins': `npm run
+// release:set` moves them all, and `npm run verify:version` and sdk_tests fail
+// when they disagree.
 // CHANGELOG.md says what changed between versions; README's "Versions and
 // compatibility" says what a version number promises.
 //
@@ -13,13 +14,13 @@
 #pragma once
 
 #define SONORE_SDK_VERSION_MAJOR 1
-#define SONORE_SDK_VERSION_MINOR 0
+#define SONORE_SDK_VERSION_MINOR 1
 #define SONORE_SDK_VERSION_PATCH 0
 /** "" in a release. "dev" on the way to one, which is what a copy of `develop`
  *  is, and "alpha.1", "beta.1" or "rc.1" in a release to try. */
 #define SONORE_SDK_VERSION_PRERELEASE ""
 /** The whole of it: "1.0.0", "1.0.0-rc.1", "1.0.0-dev". */
-#define SONORE_SDK_VERSION_STRING "1.0.0"
+#define SONORE_SDK_VERSION_STRING "1.1.0"
 /** One number to compare: major * 10000 + minor * 100 + patch. A pre-release
  *  has the number of the release it leads to. */
 #define SONORE_SDK_VERSION \

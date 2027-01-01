@@ -23084,10 +23084,13 @@ static void testGfxMidiKeyboard() {
     Bitmap bmp(240, 80);
     bmp.clear(Colour(0, 0, 0, 255));
     kb.setNoteHeld(62, true); // D lit, as if the DSP were sounding it
+    LookAndFeel classic; // ivory keys: the default look's are dark
+    kb.setLookAndFeel(&classic);
     {
       Graphics g(bmp);
       kb.paintTree(g);
     }
+    kb.setLookAndFeel(nullptr);
     // A white key really is white, a black key really is dark, and the lit one
     // is neither.
     const PremulColour white = bmp.pixelAt(15, 70);
@@ -28393,11 +28396,14 @@ static void testGfxRangeAndIcon() {
       }
       return face.pixelAt(16, 16);
     };
+    LookAndFeel classic; // text() and dimText() themselves, where the default look has shades
+    button.setLookAndFeel(&classic);
     const Colour text = button.lookAndFeel().text(), dim = button.lookAndFeel().dimText();
     const PremulColour enabled = centre();
     button.setEnabled(false);
     const PremulColour disabled = centre();
     button.setEnabled(true);
+    button.setLookAndFeel(nullptr);
     std::snprintf(msg, sizeof(msg), "a currentColor icon is drawn in the text colour (%d,%d,%d "
                   "for %d,%d,%d) and dimmed when disabled (%d,%d,%d)", enabled.r, enabled.g,
                   enabled.b, text.r, text.g, text.b, disabled.r, disabled.g, disabled.b);
@@ -34849,6 +34855,7 @@ static void testGfxSliderDepth() {
       bitmap.clear(Colour(0, 0, 0, 255));
       Graphics g(bitmap);
       Slider bar(Slider::Style::LinearBar);
+      bar.setLookAndFeel(&lf); // solid accent: the default look shades its fill
       bar.setBounds({10.0f, 10.0f, 100.0f, 20.0f});
       bar.setValue(v);
       Graphics::ScopedState scope(g);

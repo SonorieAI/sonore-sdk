@@ -62,9 +62,11 @@ jobs:
       - run: npm run verify:llms
       # The MCP server tells an agent "nothing matches" to stop it using a
       # name, so that answer is checked against every public type and every
-      # name the rules of a plugin use.
+      # name the rules of a plugin use, and tried on projects that build with
+      # another version of the SDK than its own.
       - run: npm run verify:mcp
-      # version.h, CMake, package.json and the changelog name one version.
+      # version.h, CMake, package.json, the agent plugins' manifests and the
+      # changelog name one version.
       - run: npm run verify:version
 
   # The API reference and the guides (sdk/docs), built with Doxygen. Fails on a

@@ -250,14 +250,8 @@ public:
 
     // Whites first, then blacks over them -- which is the drawing order AND
     // the physical arrangement.
-    for (int note = lowest_; note <= highest_; ++note)
-      if (!isBlack(note))
-        lf.drawMidiKeyboardKey(g, boundsForNote(note), note, false, isNoteHeld(note),
-                               note == hoverNote_);
-    for (int note = lowest_; note <= highest_; ++note)
-      if (isBlack(note))
-        lf.drawMidiKeyboardKey(g, boundsForNote(note), note, true, isNoteHeld(note),
-                               note == hoverNote_);
+    for (const bool black : {false, true})
+      paintKeys(g, lf, black, [this](int note) { return isNoteHeld(note); });
   }
 
   void mouseMove(const MouseEvent& e) override {
@@ -272,6 +266,21 @@ public:
   /** The velocity of a press at the very top of a key; one at the bottom
    *  gives 1. */
   static constexpr float kMinVelocity = 0.25f;
+
+protected:
+  /** The white keys or the black ones, `isLit` saying which are held: in
+   *  order, or the held ones last when the look asks for that. */
+  template <typename IsLit>
+  void paintKeys(Graphics& g, LookAndFeel& lf, bool black, const IsLit& isLit) const {
+    const bool heldLast = lf.drawsHeldMidiKeysLast();
+    for (int pass = 0; pass < (heldLast ? 2 : 1); ++pass)
+      for (int note = lowest_; note <= highest_; ++note) {
+        if (isBlack(note) != black) continue;
+        const bool lit = isLit(note);
+        if (heldLast && lit != (pass == 1)) continue;
+        lf.drawMidiKeyboardKey(g, boundsForNote(note), note, black, lit, note == hoverNote_);
+      }
+  }
 
 private:
   static int clampNote(int n) { return n < 0 ? 0 : (n > 127 ? 127 : n); }

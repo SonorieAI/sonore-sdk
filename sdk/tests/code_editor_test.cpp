@@ -1036,7 +1036,9 @@ void testRendering() {
   }
   CodeDocument doc;
   CPlusPlusCodeTokeniser cpp;
+  LookAndFeel classic; // the tokenisers' own colours, on white
   CodeEditorComponent ed(doc, &cpp);
+  ed.setLookAndFeel(&classic);
   ed.setFontSize(28.0f);
   ed.setBounds({0.0f, 0.0f, 640.0f, 160.0f});
   ed.loadContent("int x = 42; // hi\nfloat y;");

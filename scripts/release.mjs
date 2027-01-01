@@ -7,11 +7,13 @@
 //
 // CONTRIBUTING.md, "Making a release", is the order to run them in.
 //
-// A version is written in three places, because three different tools read it
+// A version is written in five places, because five different tools read it
 // before any of ours runs: sdk/include/sonore/version.h (the compiler),
-// sdk/CMakeLists.txt (find_package) and package.json (npm). They disagreed for
+// sdk/CMakeLists.txt (find_package), package.json (npm), and the plugin
+// manifests of Claude Code and Codex, which update an installed plugin when
+// the version in them changes and not before. The first three disagreed for
 // months -- 1.0.0, 1.0.0 and 0.1.0 -- so nobody edits them by hand: `set`
-// writes all three and `check` fails CI when they differ.
+// writes them all and `check` fails CI when they differ.
 //
 // Three kinds of version:
 //
@@ -31,6 +33,8 @@ export const FILES = {
   header: "sdk/include/sonore/version.h",
   cmake: "sdk/CMakeLists.txt",
   npm: "package.json",
+  claude: ".claude-plugin/plugin.json",
+  codex: ".codex-plugin/plugin.json",
   changelog: "sdk/CHANGELOG.md",
 };
 const REPO = "https://github.com/SonorieAI/sonore-sdk";
@@ -58,7 +62,7 @@ export function compareVersions(a, b) {
   return ka - kb || na - nb;
 }
 
-// ── The three places ─────────────────────────────────────────────────────────
+// ── The places ───────────────────────────────────────────────────────────────
 
 const HEADER = {
   MAJOR: /^(#define SONORE_SDK_VERSION_MAJOR )(\S+)$/m,
@@ -68,7 +72,8 @@ const HEADER = {
   STRING: /^(#define SONORE_SDK_VERSION_STRING )("[^"]*")$/m,
 };
 const CMAKE = /^(project\(SonoreSDK VERSION )([^\s)]+)/m;
-const NPM = /^(  "version": )("[^"]*")/m;
+const JSON_VERSION = /^(  "version": )("[^"]*")/m;
+const JSONS = ["npm", "claude", "codex"];
 
 function field(text, re, where) {
   const m = re.exec(text);
@@ -76,8 +81,8 @@ function field(text, re, where) {
   return m[2].replace(/"/g, "");
 }
 
-/** `files` is { header, cmake, npm, changelog }: their text, not their paths,
- *  so the tests can hand in their own. */
+/** `files` is { header, cmake, npm, claude, codex, changelog }: their text, not
+ *  their paths, so the tests can hand in their own. */
 export function versionIn(files) {
   return field(files.header, HEADER.STRING, FILES.header);
 }
@@ -95,7 +100,7 @@ export function withVersion(files, v) {
     ...files,
     header,
     cmake: to(files.cmake, CMAKE, numbers(v)), // find_package takes numbers alone
-    npm: to(files.npm, NPM, `"${v.text}"`),
+    ...Object.fromEntries(JSONS.map((k) => [k, to(files[k], JSON_VERSION, `"${v.text}"`)])),
   };
 }
 
@@ -141,8 +146,10 @@ export function problems(files, tag = "") {
     wrong.push(`${FILES.header}: the parts say ${got.MAJOR}.${got.MINOR}.${got.PATCH} "${got.PRERELEASE}", the string ${text}`);
   const cmake = field(files.cmake, CMAKE, FILES.cmake);
   if (cmake !== numbers(v)) wrong.push(`${FILES.cmake} says ${cmake}, version.h ${numbers(v)}`);
-  const npm = field(files.npm, NPM, FILES.npm);
-  if (npm !== text) wrong.push(`${FILES.npm} says ${npm}, version.h ${text}`);
+  for (const k of JSONS) {
+    const said = field(files[k], JSON_VERSION, FILES[k]);
+    if (said !== text) wrong.push(`${FILES[k]} says ${said}, version.h ${text}`);
+  }
 
   const all = sections(files.changelog);
   if (all[0]?.heading !== "Unreleased" || all.filter((s) => s.name === "Unreleased").length !== 1)
@@ -228,7 +235,7 @@ function main([command, ...args]) {
     if (args[0] === "--tag" && !tag) throw new Error("check --tag needs the tag");
     const wrong = problems(files, tag);
     for (const w of wrong) console.log(`  FAIL ${w}`);
-    console.log(wrong.length ? "\nVERSION CHECK FAILED" : `version: ${versionIn(files)}${tag ? `, tag ${tag}` : ""}; version.h, CMake, npm and the changelog agree`);
+    console.log(wrong.length ? "\nVERSION CHECK FAILED" : `version: ${versionIn(files)}${tag ? `, tag ${tag}` : ""}; version.h, CMake, npm, the plugin manifests and the changelog agree`);
     return wrong.length ? 1 : 0;
   }
   if (command === "set") {

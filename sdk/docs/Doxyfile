@@ -63,6 +63,8 @@ EXCLUDE_SYMBOLS        = detail \
                          *::detail::*
 USE_MDFILE_AS_MAINPAGE = $(SONORE_SDK_DIR)/docs/index.md
 
+IMAGE_PATH             = $(SONORE_SDK_DIR)/docs/images
+
 FULL_PATH_NAMES        = YES
 STRIP_FROM_PATH        = $(SONORE_SDK_DIR)/include \
                          $(SONORE_SDK_DIR)

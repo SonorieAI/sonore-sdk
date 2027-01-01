@@ -6,13 +6,18 @@
 // purpose: this example also proves the SDK-drawn native editor, which is
 // what a plugin without a page of its own gets.
 #define SONORE_NUM_PARAMS 5
+#define SONORE_UI_WIDTH 640
+#define SONORE_UI_HEIGHT 400
 
 #include <string>
 
 #include <sonore/dsp.h>
 #include <sonore/state_bag.h>
 
+#include "../feeds.h"
+
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   sonore::EnvFollower env;
   sonore::Smooth duckSm, outSm;
   float lastAttack = -1.0f, lastRelease = -1.0f;
@@ -39,6 +44,7 @@ struct SonoreDsp {
     lastAttack = lastRelease = -1.0f;
     arrived = false;
     reduction = 0.0f;
+    feeds.prepare(spec.sampleRate);
   }
 
   /** State this DSP owns beyond its parameters. A ducker barely needs one,
@@ -99,10 +105,16 @@ struct SonoreDsp {
     }
     // Silenced altogether is "all of it", which a meter shows as its end.
     reduction = deepest >= 1.0f ? 0.0f : deepest > 0.001f ? -sonore::gainToDb(deepest) : 60.0f;
+    feeds.push(io);
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"duck", "Duck", "%", 0.0f, 100.0f, 60.0f, 0},
@@ -128,5 +140,10 @@ static const sonore::PluginDescriptor kDesc = {
     0,
     "dynamics", // -> lv2:DynamicsPlugin and friends per format
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as

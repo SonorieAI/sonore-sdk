@@ -341,7 +341,7 @@ private:
   Component* content_ = nullptr;
   Bitmap bitmap_;
   std::vector<PixelRect> changed_;
-  Colour ground_ = palette::background();
+  Colour ground_ = palette::ground();
   float scale_ = 1.0f;
   int deviceWidth_ = 0;
   int deviceHeight_ = 0;

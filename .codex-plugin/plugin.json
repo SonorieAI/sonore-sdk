@@ -1,0 +1,21 @@
+{
+  "name": "sonore-sdk",
+  "version": "1.1.0",
+  "description": "Write audio plugins on the Sonore SDK: its skill, and an MCP server that looks the API up in the version your project builds with.",
+  "author": {
+    "name": "Sonorie",
+    "url": "https://sonore.dev"
+  },
+  "homepage": "https://sonore.dev",
+  "repository": "https://github.com/SonorieAI/sonore-sdk",
+  "license": "Apache-2.0",
+  "keywords": ["audio", "dsp", "audio-plugin", "vst3", "clap", "audio-unit", "lv2", "cpp17"],
+  "skills": "./skills/",
+  "mcpServers": {
+    "sonore-sdk": {
+      "command": "node",
+      "args": ["scripts/mcp-server.mjs", "--project-unknown"],
+      "cwd": "."
+    }
+  }
+}

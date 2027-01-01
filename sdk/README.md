@@ -15,6 +15,7 @@ Guides, short and task by task, whose code the test suite compiles and runs:
 - [The native editor](docs/guides/native-editor.md) and [the web editor](docs/guides/web-editor.md)
 - [MIDI and MPE](docs/guides/midi-and-mpe.md) and [hosting plugins](docs/guides/hosting.md)
 - [Testing your plugin](docs/guides/testing.md), [platforms and formats](docs/guides/platforms-and-formats.md), [versions and compatibility](docs/guides/versions.md)
+- [Coding agents](docs/guides/coding-agents.md): the plugin, the skill and the MCP server
 
 The API reference is generated from the headers' own comments, grouped by area
 ([docs/index.md](docs/index.md) lists the areas): `npm run docs` builds it into
@@ -999,7 +1000,7 @@ any parity claim, including one made in this file.
 
 The SDK follows [Semantic Versioning](https://semver.org) from 1.0.0, and the
 version a build has is `SONORE_SDK_VERSION` (`version.h`). A release is a tag,
-such as `v1.0.0`; `main` is the newest one. `develop` is on the way to the next,
+such as `v1.1.0`; `main` is the newest one. `develop` is on the way to the next,
 and its version ends in `-dev`. [Versions and compatibility](docs/guides/versions.md) says how to get
 one and where its documentation is. What a number promises:
 

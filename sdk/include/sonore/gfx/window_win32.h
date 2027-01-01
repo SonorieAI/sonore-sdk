@@ -697,7 +697,7 @@ private:
   /** The ground colour. Not from a LookAndFeel because the window is below
    *  the component tree and must have something to clear to before anything
    *  in the tree has painted. */
-  static Colour LookAndFeelBackground() { return palette::background(); }
+  static Colour LookAndFeelBackground() { return palette::ground(); }
 
   /** The most the blit's strip holds: a band of the window's rows -- 42 of
    *  them across a 1560-pixel window. See blit(). */

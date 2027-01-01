@@ -194,8 +194,8 @@ const RULES = [
 
   ["A meter or an analyzer shows what the plugin measured.",
    "A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the " +
-   "bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` " +
-   "that `process()` fills. Gain reduction comes from the DSP declaring " +
+   "bridge; a native editor reads a `LevelFeed`, an `AudioScopeBuffer` or a " +
+   "`SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring " +
    "`float gainReduction() const`, in positive dB. A display animated with " +
    "random numbers looks alive and tells the user nothing."],
 
@@ -416,7 +416,9 @@ method you have not seen in this SDK:
   \`sonore-sdk:sonore_declaration\` gives the exact declaration of any of them,
   \`sonore-sdk:sonore_header\` the include line, \`sonore-sdk:sonore_example\`
   a complete working plugin of a given kind, and \`sonore-sdk:sonore_rules\`
-  the rules below.
+  the rules below. Each answer ends with the SDK version and folder it
+  describes. When that is not the SDK the project builds with, pass the
+  project's folder as \`project\`.
 - **Without it**, read \`llms-full.txt\` at the SDK root for the classes and
   structs: every one in every header (${headers.length} headers, ${typeCount}
   types), so a class that is not in it does not exist. Functions, methods and
@@ -495,25 +497,27 @@ ${guides().join("\n")}
 
 ## Connecting the MCP server
 
-\`${MCP_SERVER}\` in the SDK checkout is plain JSON-RPC over stdio, with no
-dependencies and nothing to install. Register it as \`sonore-sdk\`, the name
-this skill uses for its tools (Claude Code lists them as
-\`mcp__sonore-sdk__sonore_search\` and so on), with the checkout's full path.
+Claude Code and Codex install this skill and the server together, as a plugin:
 
-- Claude Code: \`claude mcp add --scope user sonore-sdk -- node ${server}\`
-- Codex (CLI, IDE extension and the ChatGPT desktop app):
-  \`codex mcp add sonore-sdk -- node ${server}\`
-- Cursor, in \`~/.cursor/mcp.json\`, and Antigravity, in
-  \`~/.gemini/config/mcp_config.json\`; any other MCP client takes the same:
+- Claude Code: \`claude plugin marketplace add SonorieAI/sonore-sdk\`, then
+  \`claude plugin install sonore-sdk@sonorie\`
+- Codex: \`codex plugin marketplace add SonorieAI/sonore-sdk\`, then
+  \`codex plugin add sonore-sdk@sonorie\`
 
-  \`\`\`json
-  { "mcpServers": { "sonore-sdk": {
-      "command": "node", "args": ["${server}"] } } }
-  \`\`\`
+Anywhere else, \`${MCP_SERVER}\` in an SDK checkout is the server: plain
+JSON-RPC over stdio, on Node.js, with no dependencies. Register it as
+\`sonore-sdk\`, the name this skill uses for its tools, with the checkout's full
+path. Cursor reads \`~/.cursor/mcp.json\` and Antigravity
+\`~/.gemini/config/mcp_config.json\`; any other MCP client takes the same:
 
-This skill installs into any of them with
+\`\`\`json
+{ "mcpServers": { "sonore-sdk": {
+    "command": "node", "args": ["${server}"] } } }
+\`\`\`
+
+There the skill is installed with
 \`npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a <agent> -g\`, where
-\`<agent>\` is \`claude-code\`, \`codex\`, \`cursor\` or \`antigravity\`.
+\`<agent>\` is \`cursor\` or \`antigravity\`.
 `;
 }
 

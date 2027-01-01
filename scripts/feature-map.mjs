@@ -1811,6 +1811,15 @@ const MAP = [
   ["gui", "(the spectrum, measured for an interface)",
    "spectrum_feed.h: SpectrumFeed -- the audio thread writes a lock-free ring and does nothing " +
    "until a page or a view asks; the interface thread runs the transform", "class SpectrumFeed"],
+  ["gui", "(the reference has no level meter; its tutorials draw one by hand)",
+   "gfx/level_meter.h: LevelMeter -- one bar per channel, standing or lying, up at once and down " +
+   "at a fixed rate in dB per second, the highest level held, and a clip light that stays on " +
+   "until it is clicked. Drawn by LookAndFeel::drawLevelMeter, so every look has one",
+   "class LevelMeter"],
+  ["gui", "(the levels, measured for an interface)",
+   "level_feed.h: LevelFeed -- process() pushes each block, the meter takes the highest peak " +
+   "since it last looked, so a click between two frames is still shown. push() is measured at " +
+   "zero allocations", "class LevelFeed"],
 
   // ── graphics: the same audit ────────────────────────────────────────
   ["graphics", "ImageFileFormat (PNG)",
@@ -2894,6 +2903,13 @@ const MAP = [
    "inherit each look from a parent. RUN on Windows; platform-independent " +
    "drawing",
    "class LookAndFeel_V4"],
+  ["gui", "(Sonore's own look, the default)",
+   "gfx/lookandfeel_sonore.h: LookAndFeel_Sonore -- the controls on sonore.dev, in a dark scheme " +
+   "and a light one, lit from above, blue for values. What every control wears until it is given " +
+   "another look. Knobs, faders, bars, range sliders, segmented level meters, " +
+   "keyboards whose held keys light their neighbours, buttons, fields, the code editor, lists, " +
+   "tabs and menus. Recoloured by overriding accent() and glow()",
+   "class LookAndFeel_Sonore"],
   ["gui", "BubbleComponent",
    "gfx/alert.h: CallOutBox, which is the same thing -- content in a rounded " +
    "box with a tail pointing at whatever raised it. One name, because two " +
