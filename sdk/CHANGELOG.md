@@ -7,11 +7,21 @@ later major will remove. Each release has a section here, newest first, and
 
 ## Unreleased
 
-### Native editor
+### Highlights
+
+- Native editors have a new look, dark or light: the controls of sonore.dev. It is the default, so an editor that chose no look changes its appearance when it is rebuilt.
+- `LevelMeter`, a level meter for a native editor, and `LevelFeed`, which carries the level out of `process()`.
+- A guide to the native components, each with its picture and the code that draws it, and example plugins redrawn in the new look.
+- One plugin for Claude Code and Codex with the SDK's rules and a server that answers from the version your project builds with.
+
+### Changes that can affect an existing plugin
 
 - **Look:** Native editors have a new default look, `LookAndFeel_Sonore` (`gfx/lookandfeel_sonore.h`): the controls on sonore.dev, lit from above, with blue for values. It comes dark, which is the default, and light: `LookAndFeel_Sonore(LookAndFeel_Sonore::Light)`. An editor that sets a look of its own does not change. To keep the look 1.0 had, give the editor a plain `LookAndFeel` with `setLookAndFeel`. Override `accent()` and `glow()` for another colour.
 - **Look:** In the new look a `CodeEditorComponent` that was given no colours takes the look's, dark or light. It was a white page in every look.
 - **Look:** On a light look, the preset bar is a light strip instead of a grey one, and the reason a preset name was refused is a darker red that can be read there.
+
+### Native editor
+
 - `LookAndFeel::listBackground()` is the colour the rows of a `ListBox` lie on.
 - `LevelMeter` (`gfx/level_meter.h`), a level meter with one bar per channel: it rises at once, falls at a fixed rate, holds its highest level, and keeps a clip light on until it is clicked. `LevelFeed` (`level_feed.h`) carries the peaks from `process()`. Every look draws it.
 
