@@ -115,7 +115,8 @@ the same pull request.
 `develop` is where work lands, and its version ends in `-dev`. `main` is the newest release and
 nothing else, so whoever downloads the repository gets one. A release is a tag, `v1.2.3`, and is
 never moved: a mistake in one is fixed by the next. `scripts/release.mjs` writes the version in
-every place that has it, so nobody edits those by hand.
+every place that has it, so nobody edits those by hand. Two of them are the agent plugins
+(`.claude-plugin/`, `.codex-plugin/`): they are installed from `main`, and move when it does.
 
 1. **The changelog.** Read "Unreleased" as a user would. A minor or a major needs a `### Highlights`
    at its top, which becomes the release page.

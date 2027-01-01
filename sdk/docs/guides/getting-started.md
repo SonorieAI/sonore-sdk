@@ -200,35 +200,35 @@ speaks MCP:
   guessing: `sonore_search` (does this name exist, and where),
   `sonore_declaration` (its real declaration and comment), `sonore_header`,
   `sonore_headers`, `sonore_example` (a complete working plugin) and
-  `sonore_rules`. It runs from your SDK checkout, only ever reads it, and has
-  no dependencies.
+  `sonore_rules`. It runs on your computer, only ever reads, and has no
+  dependencies.
 
-Both need Node.js: the server runs on it, and the skill installs with `npx`.
-The commands below expect the SDK in `$HOME/sonore-sdk`, which reads the same in
-bash, zsh and PowerShell. To use the clone from the top of this guide instead,
-change that path.
+Both need Node.js: the server runs on it, and the skill installs with `npx`
+where there is no plugin for your agent.
 
-```
-git clone https://github.com/SonorieAI/sonore-sdk "$HOME/sonore-sdk"
-```
+The server answers from the SDK your project builds with when it finds it, and
+from its own copy otherwise. Each answer ends with the version it describes.
 
 ### Claude Code
 
+One plugin has the skill, the server and the headers it reads:
+
 ```
-npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a claude-code -g
-claude mcp add --scope user sonore-sdk -- node "$HOME/sonore-sdk/scripts/mcp-server.mjs"
+claude plugin marketplace add SonorieAI/sonore-sdk
+claude plugin install sonore-sdk@sonorie
 ```
 
-Both are installed for your user, so every project gets them. `claude mcp list`
-shows whether the server is connected.
+It is installed for your user, so every project gets it. To have it follow each
+release, run `/plugin` in a session, open **Marketplaces**, choose `sonorie` and
+turn auto-update on.
 
 ### Codex
 
-The Codex CLI, its IDE extension and the ChatGPT desktop app share this setup:
+The same plugin, which Codex updates when it starts:
 
 ```
-npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a codex -g
-codex mcp add sonore-sdk -- node "$HOME/sonore-sdk/scripts/mcp-server.mjs"
+codex plugin marketplace add SonorieAI/sonore-sdk
+codex plugin add sonore-sdk@sonorie
 ```
 
 `codex mcp list` shows the server.
@@ -243,8 +243,9 @@ npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a cursor -g
 
 Then add the server to `~/.cursor/mcp.json` (Cursor) or
 `~/.gemini/config/mcp_config.json` (Antigravity), merged with anything already
-there, and restart the editor. Write the full path to your clone: JSON does not
-expand `$HOME`. Any other MCP client takes the same entry:
+there, and restart the editor. Write the full path to the clone from the top of
+this guide: JSON does not expand `$HOME`. Any other MCP client takes the same
+entry:
 
 ```json
 {
@@ -256,6 +257,9 @@ expand `$HOME`. Any other MCP client takes the same entry:
   }
 }
 ```
+
+After a release, `npx skills update sonore-sdk -g` updates the skill and
+`git pull` in the clone the server.
 
 ### Try it
 

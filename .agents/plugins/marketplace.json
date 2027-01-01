@@ -1,0 +1,20 @@
+{
+  "name": "sonorie",
+  "interface": {
+    "displayName": "Sonorie"
+  },
+  "plugins": [
+    {
+      "name": "sonore-sdk",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

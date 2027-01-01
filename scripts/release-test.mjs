@@ -9,12 +9,15 @@ import { compareVersions, moved, notes, parseVersion, problems, sections, versio
 
 const files = (version, changelog) => {
   const v = parseVersion(version);
+  const json = `{\n  "name": "sonore-sdk",\n  "version": "${version}",\n  "private": true\n}\n`;
   return {
     header: `#define SONORE_SDK_VERSION_MAJOR ${v.major}\n#define SONORE_SDK_VERSION_MINOR ${v.minor}\n` +
             `#define SONORE_SDK_VERSION_PATCH ${v.patch}\n#define SONORE_SDK_VERSION_PRERELEASE "${v.pre}"\n` +
             `#define SONORE_SDK_VERSION_STRING "${version}"\n`,
     cmake: `# project(SonoreSDK VERSION in a comment)\nproject(SonoreSDK VERSION ${v.major}.${v.minor}.${v.patch} LANGUAGES CXX)\n`,
-    npm: `{\n  "name": "sonore-sdk",\n  "version": "${version}",\n  "private": true\n}\n`,
+    npm: json,
+    claude: json,
+    codex: json,
     changelog,
   };
 };
@@ -49,7 +52,7 @@ test("a whole cycle: dev, candidate, dev again, release, next dev", () => {
   assert.deepEqual(problems(f), []);
   assert.equal(versionIn(f), "1.1.0-dev");
   assert.match(f.cmake, /VERSION 1\.1\.0 /);
-  assert.match(f.npm, /"version": "1\.1\.0-dev"/);
+  for (const k of ["npm", "claude", "codex"]) assert.match(f[k], /"version": "1\.1\.0-dev"/, k);
 });
 
 test("what set refuses", () => {
@@ -71,6 +74,8 @@ test("what check finds", () => {
   const finds = (f, why, tag) => assert.match(problems(f, tag).join("\n"), why);
   const f = files("1.0.0-dev", open);
   finds({ ...f, npm: f.npm.replace("1.0.0-dev", "0.1.0") }, /package\.json says 0\.1\.0/);
+  finds({ ...f, claude: f.claude.replace("1.0.0-dev", "0.1.0") }, /\.claude-plugin\/plugin\.json says 0\.1\.0/);
+  finds({ ...f, codex: f.codex.replace("1.0.0-dev", "0.1.0") }, /\.codex-plugin\/plugin\.json says 0\.1\.0/);
   finds({ ...f, cmake: f.cmake.replace("VERSION 1.0.0", "VERSION 1.0.1") }, /CMakeLists\.txt says 1\.0\.1/);
   finds({ ...f, header: f.header.replace("MINOR 0", "MINOR 3") }, /the parts say 1\.3\.0/);
   finds({ ...f, header: f.header.replace('PRERELEASE "dev"', 'PRERELEASE ""') }, /the parts say/);

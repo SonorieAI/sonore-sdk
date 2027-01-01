@@ -47,6 +47,6 @@
     "llms": "node scripts/llms-txt.mjs",
     "verify:llms": "node scripts/llms-txt.mjs --check",
     "mcp": "node scripts/mcp-server.mjs",
-    "verify:mcp": "node scripts/mcp-server.mjs --check"
+    "verify:mcp": "node --test scripts/mcp-server-test.mjs && node scripts/mcp-server.mjs --check"
   }
 }

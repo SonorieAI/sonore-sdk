@@ -25,7 +25,16 @@
 // strange first exception. It is plain JSON-RPC 2.0 over stdio, which is all the
 // stdio transport is.
 //
-// Register it with any MCP client, for example in Claude Code:
+// WHOSE SDK. The project an agent works on may build with an older SDK than the
+// one this file came with, above all when it came in a plugin that updates
+// itself: a class added since would be recommended to a project that does not
+// have it. So the server reads the copy the project builds with when it finds
+// one (findProjectSdk), its own otherwise, and every answer ends by saying
+// which version it describes.
+//
+// Claude Code and Codex install it, with the skill, as a plugin: the manifests
+// are .claude-plugin/ and .codex-plugin/. Or register it with any MCP client,
+// for example in Claude Code:
 //   claude mcp add --scope user sonore-sdk -- node /path/to/sonore-sdk/scripts/mcp-server.mjs
 //
 // Or by hand, in a client's config:
@@ -33,21 +42,11 @@
 //       "command": "node",
 //       "args": ["/path/to/sonore-sdk/scripts/mcp-server.mjs"] } } }
 
-import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
-import { join, relative, dirname, sep } from "node:path";
+import { readFileSync, readdirSync, statSync, lstatSync, existsSync } from "node:fs";
+import { join, relative, dirname, sep, resolve, isAbsolute, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const INC = join(ROOT, "sdk", "include", "sonore");
-const EXAMPLES = join(ROOT, "sdk", "examples");
-
-// The SDK's own version, from the one place it is written.
-const VERSION = (() => {
-  try {
-    return readFileSync(join(ROOT, "sdk", "CMakeLists.txt"), "utf8").match(/project\(SonoreSDK VERSION ([\d.]+)/)?.[1] ?? "0.0.0";
-  } catch { return "0.0.0"; }
-})();
-const SERVER_INFO = { name: "sonore-sdk", title: "Sonore SDK", version: VERSION };
 
 // Newest first. Modern versions are per-request; legacy ones are negotiated
 // once, by `initialize`.
@@ -56,13 +55,15 @@ const LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 const META_VERSION = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
 
-// ── The index, built once at startup ────────────────────────────────────────
+// ── The index, built once for each SDK it is asked about ────────────────────
 
+// By the entry's own type, which does not follow a link: a project's folder is
+// not ours, and a link back to its parent would be walked for ever.
 function walk(dir, out = []) {
-  for (const name of readdirSync(dir).sort()) {
-    const full = join(dir, name);
-    if (statSync(full).isDirectory()) walk(full, out);
-    else if (name.endsWith(".h")) out.push(full);
+  for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) walk(full, out);
+    else if (e.isFile() && e.name.endsWith(".h")) out.push(full);
   }
   return out;
 }
@@ -117,11 +118,11 @@ const DECLARATIONS = [
   ["macro", /^\s*#\s*define\s+([A-Za-z_]\w*)/],
 ];
 
-const HEADERS = walk(INC).map((file) => {
-  const text = readFileSync(file, "utf8");
+const readHeaders = ({ root, headers }) => walk(headers).map((file) => {
+  const text = readFileSync(file, "utf8").replace(/\r\n/g, "\n");
   return {
     file,
-    rel: relative(ROOT, file).split(sep).join("/"),
+    rel: relative(root, file).split(sep).join("/"),
     name: file.split(sep).pop(),
     purpose: purposeOf(text),
     types: publicTypes(text),
@@ -134,31 +135,163 @@ const HEADERS = walk(INC).map((file) => {
 // macros. The first declaration of each name in each header, which is the one
 // that carries the comment. Only at namespace or class scope: the headers hold
 // function bodies, and a local variable is not part of the API.
-const DECLS = [];
-for (const h of HEADERS) {
-  const seen = new Set();
-  const scopes = [];
-  h.code.forEach((line, i) => {
-    const inBody = scopes.includes("block");
-    let opened = false;
-    for (const ch of line) {
-      if (ch === "{") {
-        scopes.push(opened ? "block" : /\bnamespace\b/.test(line) ? "ns" : /\b(class|struct|union|enum)\b/.test(line) ? "class" : "block");
-        opened = true;
-      } else if (ch === "}") scopes.pop();
-    }
-    if (inBody) return;
-    for (const [kind, re] of DECLARATIONS) {
-      const name = line.match(re)?.[1];
-      if (!name || NOT_A_NAME.has(name) || seen.has(name) || h.types.includes(name)) continue;
-      seen.add(name);
-      DECLS.push({ name, kind, h, line: i });
-      break;
-    }
-  });
+function readDeclarations(headers) {
+  const decls = [];
+  for (const h of headers) {
+    const seen = new Set();
+    const scopes = [];
+    h.code.forEach((line, i) => {
+      const inBody = scopes.includes("block");
+      let opened = false;
+      for (const ch of line) {
+        if (ch === "{") {
+          scopes.push(opened ? "block" : /\bnamespace\b/.test(line) ? "ns" : /\b(class|struct|union|enum)\b/.test(line) ? "class" : "block");
+          opened = true;
+        } else if (ch === "}") scopes.pop();
+      }
+      if (inBody) return;
+      for (const [kind, re] of DECLARATIONS) {
+        const name = line.match(re)?.[1];
+        if (!name || NOT_A_NAME.has(name) || seen.has(name) || h.types.includes(name)) continue;
+        seen.add(name);
+        decls.push({ name, kind, h, line: i });
+        break;
+      }
+    });
+  }
+  return decls;
 }
 
-const ALL_NAMES = [...new Set([...HEADERS.flatMap((h) => h.types), ...DECLS.map((d) => d.name)])];
+// ── Which SDK ───────────────────────────────────────────────────────────────
+
+/** The SDK in `dir`, or null: a checkout, its sdk/ folder, or an install's
+ *  prefix (which has the headers and no examples or llms.txt). */
+function sdkAt(dir) {
+  const has = (...parts) => existsSync(join(...parts, "sonore", "audio.h"));
+  if (has(dir, "sdk", "include")) return { root: dir, headers: join(dir, "sdk", "include", "sonore") };
+  if (!has(dir, "include")) return null;
+  const up = dirname(dir);
+  return { root: basename(dir) === "sdk" && existsSync(join(up, "llms.txt")) ? up : dir, headers: join(dir, "include", "sonore") };
+}
+
+/** The version as version.h writes it, "-dev" included. Before 1.0.0 there was
+ *  no such header, and the CMake project is what says it. */
+function versionOf({ root, headers }) {
+  const read = (file, re) => { try { return readFileSync(file, "utf8").match(re)?.[1]; } catch { return undefined; } };
+  return read(join(headers, "version.h"), /^#define SONORE_SDK_VERSION_STRING "([^"]+)"/m) ??
+    read(join(root, "sdk", "CMakeLists.txt"), /project\(SonoreSDK VERSION ([\d.]+)/) ?? "of unknown version";
+}
+
+// Folders that hold a project's tools and history, never its SDK.
+const SKIP = new Set(["node_modules", "CMakeFiles", "__pycache__"]);
+
+/** `dir` and the folders under it, nearest first, to a depth and a number that
+ *  keep a server started in somebody's home folder from reading all of it. */
+function foldersUnder(dir, depth = 3, limit = 1500) {
+  const out = [dir];
+  let level = [dir];
+  for (let d = 0; d < depth && out.length < limit; d++) {
+    const next = [];
+    for (const parent of level) {
+      let entries = [];
+      try { entries = readdirSync(parent, { withFileTypes: true }); } catch { /* not ours to read */ }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith(".") || SKIP.has(e.name)) continue;
+        next.push(join(parent, e.name));
+      }
+    }
+    out.push(...next);
+    level = next;
+  }
+  return out.slice(0, limit);
+}
+
+/** The SDK the project in `dir` builds with, or null. In order: the SDK it is
+ *  in; what CMake last configured it with, which is what it really compiles
+ *  against; what its CMakeLists.txt names; a copy lying in its folders. */
+function findProjectSdk(dir) {
+  for (let d = dir; ; d = dirname(d)) {
+    const here = sdkAt(d);
+    if (here) return here;
+    if (dirname(d) === d) break;
+  }
+  const folders = foldersUnder(dir);
+  const read = (file) => { try { return readFileSync(file, "utf8"); } catch { return ""; } };
+  const age = (file) => { try { return statSync(file).mtimeMs; } catch { return 0; } };
+
+  const caches = folders.map((f) => join(f, "CMakeCache.txt")).filter(existsSync).sort((a, b) => age(b) - age(a));
+  for (const cache of caches) {
+    const text = read(cache);
+    // add_subdirectory and FetchContent: project(SonoreSDK) writes its folder.
+    const source = text.match(/^SonoreSDK_SOURCE_DIR:\w+=(.+?)\r?$/m)?.[1];
+    const found = source && sdkAt(source);
+    if (found) return found;
+    // find_package: <prefix>/lib/cmake/SonoreSDK, so the prefix is above it.
+    let d = text.match(/^SonoreSDK_DIR:\w+=(.+?)\r?$/m)?.[1];
+    for (let i = 0; d && isAbsolute(d) && i < 5; i++, d = dirname(d)) {
+      const prefix = sdkAt(d);
+      if (prefix) return prefix;
+    }
+  }
+  for (const folder of folders.slice(0, 200)) {
+    const text = read(join(folder, "CMakeLists.txt")).replace(/#.*$/gm, "");
+    for (const m of text.matchAll(/\b(?:set\s*\(\s*SONORE_SDK_SOURCE|add_subdirectory\s*\()\s*(?:"([^"]+)"|([^\s)"]+))/g)) {
+      const named = (m[1] ?? m[2]).replace(/\$\{(?:CMAKE_CURRENT_SOURCE_DIR|CMAKE_CURRENT_LIST_DIR|CMAKE_SOURCE_DIR|PROJECT_SOURCE_DIR)\}/g, () => folder);
+      if (named.includes("$")) continue; // a variable of the project's own
+      const found = sdkAt(resolve(folder, named));
+      if (found) return found;
+    }
+  }
+  for (const folder of folders) {
+    const found = sdkAt(folder);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** An SDK with its index, kept until its version changes: a checkout that is
+ *  pulled while the server runs is read again. */
+const loaded = new Map();
+function load(at) {
+  const version = versionOf(at);
+  const known = loaded.get(at.headers);
+  if (known?.version === version) return known;
+  const headers = readHeaders(at);
+  const decls = readDeclarations(headers);
+  const sdk = { ...at, version, headers, decls, names: [...new Set([...headers.flatMap((h) => h.types), ...decls.map((d) => d.name)])] };
+  loaded.set(at.headers, sdk);
+  return sdk;
+}
+
+const OWN = load(sdkAt(ROOT));
+const SERVER_INFO = { name: "sonore-sdk", title: "Sonore SDK", version: OWN.version };
+
+// Where the agent is working. Claude Code says so in the environment, and most
+// clients start a server in the project's folder. Codex starts a plugin's in
+// the plugin's folder and says nothing, so its manifest passes this flag and
+// the answers ask for the "project" argument instead.
+const PROJECT = process.argv.includes("--project-unknown") ? null : process.env.CLAUDE_PROJECT_DIR || process.cwd();
+
+// Looked for again after a while and not on every call: the project may be
+// configured, or its SDK updated, while the server runs.
+const LOOK_AGAIN_MS = 20_000;
+const looked = new Map();
+
+/** The SDK to answer from, and the line that says which it is. */
+function sdkFor(project) {
+  const dir = project || PROJECT;
+  const own = `Sonore SDK ${OWN.version}, the copy this server came with`;
+  if (!dir) return { sdk: OWN, note: `${own}. Your project may build with another version: pass its folder as "project" to be answered from that one.` };
+  let hit = looked.get(dir);
+  if (!hit || Date.now() - hit.at > LOOK_AGAIN_MS) {
+    hit = { at: Date.now(), found: findProjectSdk(dir) };
+    looked.set(dir, hit);
+  }
+  if (!hit.found) return { sdk: OWN, note: `${own}: no SDK was found in ${dir}` };
+  if (resolve(hit.found.root) === resolve(ROOT)) return { sdk: load(hit.found), note: `Sonore SDK ${load(hit.found).version}, in ${ROOT}` };
+  const sdk = load(hit.found);
+  return { sdk, note: `Sonore SDK ${sdk.version}, the copy this project builds with, in ${sdk.root}` };
+}
 
 // ── Matching ────────────────────────────────────────────────────────────────
 
@@ -193,10 +326,10 @@ function distance(a, b) {
 }
 
 /** Names a typo away from the query, for "did you mean". */
-function nearMisses(query) {
+function nearMisses(query, { names }) {
   const q = String(query).trim().split("::").pop().toLowerCase();
   if (q.length < 3) return [];
-  return ALL_NAMES
+  return names
     .map((n) => [n, distance(q, n.toLowerCase())])
     .filter(([, d]) => d > 0 && d <= Math.max(1, Math.floor(q.length / 4)))
     .sort((a, b) => a[1] - b[1])
@@ -229,7 +362,8 @@ function text(args, key, { required = false, max = 200 } = {}) {
 
 // ── Tool implementations ────────────────────────────────────────────────────
 
-function toolSearch(args) {
+function toolSearch(args, sdk) {
+  const { headers: HEADERS, decls: DECLS } = sdk;
   const query = text(args, "query", { required: true });
   const words = wordsOf(query);
   if (!words.length) throw new UsageError(`"query" has no letters or digits: give a name, words or a concept.`);
@@ -279,7 +413,7 @@ function toolSearch(args) {
     return `The SDK declares nothing called "${query}"; its comments mention it, so it is a concept here, not a name to call:\n\n` +
       inComments.slice(0, max).join("\n");
   }
-  const near = nearMisses(query);
+  const near = nearMisses(query, sdk);
   return `Nothing in the SDK matches "${query}".\n\n` +
     (near.length ? `Did you mean: ${near.join(", ")}?\n\n` : "") +
     `That is an answer, not a failure: the SDK does not have it, so do not write code ` +
@@ -305,7 +439,8 @@ function declarationBlock(h, start, { body }) {
   return h.lines.slice(from, end + 1).join("\n");
 }
 
-function toolDeclaration(args) {
+function toolDeclaration(args, sdk) {
+  const { headers: HEADERS, decls: DECLS } = sdk;
   const want = text(args, "name", { required: true }).split("::").pop();
   if (!/^[A-Za-z_]\w*$/.test(want)) throw new UsageError(`"name" must be one C++ identifier, e.g. LadderFilter; for words, use sonore_search.`);
   for (const h of HEADERS) {
@@ -325,13 +460,13 @@ function toolDeclaration(args) {
       return `${where(d.h, d.line)}  (${d.kind})\n\n${clip(block, 4000)}${more}`;
     }).join("\n\n---\n\n");
   }
-  const near = nearMisses(want);
+  const near = nearMisses(want, sdk);
   return `Nothing public is called "${want}".` +
     (near.length ? ` Did you mean: ${near.join(", ")}?` : ` Use sonore_search to find the real name;`) +
     ` Inventing a name is the most common way code fails to compile here.`;
 }
 
-function toolHeader(args) {
+function toolHeader(args, { headers: HEADERS }) {
   const want = text(args, "name", { required: true }).replace(/^<|>$/g, "").replace(/^sonore\//, "");
   const h = HEADERS.find((x) => x.name === want || x.rel.endsWith(`/${want}`));
   if (!h) throw new UsageError(`No header called "${want}". sonore_headers lists them all.`);
@@ -340,7 +475,7 @@ function toolHeader(args) {
     `Include as: #include <sonore/${h.rel.split("include/sonore/")[1]}>`;
 }
 
-function toolHeaders(args) {
+function toolHeaders(args, { headers: HEADERS }) {
   const filter = text(args, "filter");
   const words = wordsOf(filter);
   const rows = HEADERS
@@ -359,13 +494,16 @@ const EXAMPLE_KINDS = {
 
 /** An example's main source, and the local headers it pulls in (generated
  *  data headers are listed but marked, never printed). */
-function exampleFiles(dir) {
-  const folder = join(EXAMPLES, dir);
+function exampleFiles(root, dir) {
+  const folder = join(root, "sdk", "examples", dir);
   const main = ["plugin.cpp", "main.cpp"].find((f) => existsSync(join(folder, f)));
   if (!main) return null;
   const files = [];
   const visit = (file) => {
-    if (files.some((f) => f.file === file) || !existsSync(join(folder, file))) return;
+    // only what is in the example's folder: the copy read here may be one a
+    // project brought along, and its includes are not trusted to stay in it
+    if (relative(folder, resolve(folder, file)).startsWith("..") || isAbsolute(file)) return;
+    if (files.some((f) => f.file === file) || !existsSync(join(folder, file)) || !lstatSync(join(folder, file)).isFile()) return;
     const body = readFileSync(join(folder, file), "utf8");
     const generated = /^\/\/.*\bGenerated by\b/m.test(body.split("\n").slice(0, 3).join("\n"));
     files.push({ file, body, generated });
@@ -377,16 +515,23 @@ function exampleFiles(dir) {
   const ui = join(folder, "ui");
   if (existsSync(ui)) {
     for (const name of readdirSync(ui).sort()) {
-      if (statSync(join(ui, name)).isFile()) files.push({ file: `ui/${name}`, body: readFileSync(join(ui, name), "utf8"), generated: false });
+      if (lstatSync(join(ui, name)).isFile()) files.push({ file: `ui/${name}`, body: readFileSync(join(ui, name), "utf8"), generated: false });
     }
   }
   return files;
 }
 
-function toolExample(args) {
+/** An installed SDK has the headers alone: its examples and rules are read
+ *  from the server's own copy, and the answer says so. */
+const withFile = (sdk, ...parts) => existsSync(join(sdk.root, ...parts))
+  ? { root: sdk.root, from: "" }
+  : { root: ROOT, from: `(Not in the SDK named below, which is an install; this is from ${OWN.version}.)\n\n` };
+
+function toolExample(args, sdk) {
+  const { root, from } = withFile(sdk, "sdk", "examples");
   const kind = text(args, "kind") || "effect";
   const dir = Object.hasOwn(EXAMPLE_KINDS, kind) ? EXAMPLE_KINDS[kind] : kind;
-  const files = /^[\w-]+$/.test(dir) ? exampleFiles(dir) : null;
+  const files = /^[\w-]+$/.test(dir) ? exampleFiles(root, dir) : null;
   if (!files) throw new UsageError(`No example for "${kind}". Kinds: ${Object.keys(EXAMPLE_KINDS).join(", ")}.`);
   // One file per call, so a large example never floods the context: the main
   // source by default, any of its local headers by name.
@@ -396,24 +541,28 @@ function toolExample(args) {
   if (f.generated) return `sdk/examples/${dir}/${f.file} is generated data (${f.body.length} characters), not source to read.`;
   const others = files.filter((x) => x !== f)
     .map((x) => `${x.file} (${Math.round(x.body.length / 1024)} KB${x.generated ? ", generated data" : ""})`);
-  return `sdk/examples/${dir}/${f.file}\n\n${clip(f.body, 40000)}` +
+  return `${from}sdk/examples/${dir}/${f.file}\n\n${clip(f.body, 40000)}` +
     (others.length ? `\n\nAlso part of this example: ${others.join(", ")}. Ask again with "file" to read one.` : "");
 }
 
-function toolRules() {
-  const path = join(ROOT, "llms.txt");
+function toolRules(args, sdk) {
+  const { root, from: note } = withFile(sdk, "llms.txt");
+  const path = join(root, "llms.txt");
   if (!existsSync(path)) return "llms.txt is missing. Run: node scripts/llms-txt.mjs";
-  const all = readFileSync(path, "utf8");
+  const all = readFileSync(path, "utf8").replace(/\r\n/g, "\n");
   const from = all.indexOf("## The shape of a plugin");
   const to = all.indexOf("## Headers");
-  return from < 0 ? all : all.slice(from, to > from ? to : undefined);
+  return note + (from < 0 ? all : all.slice(from, to > from ? to : undefined)).trimEnd();
 }
 
 // Every tool only reads the checkout: hosts that honour the hints can call
 // them without asking each time.
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const PROJECT_ARGUMENT = { type: "string", maxLength: 1000, description:
+  "Full path of the folder of the project you are working on. Needed only when an answer does not already " +
+  "say it describes the copy your project builds with." };
 const schema = (properties, required = []) =>
-  ({ type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false });
+  ({ type: "object", properties: { ...properties, project: PROJECT_ARGUMENT }, ...(required.length ? { required } : {}), additionalProperties: false });
 
 const TOOLS = [
   { name: "sonore_search", alias: "search", title: "Search the SDK",
@@ -476,7 +625,9 @@ const INSTRUCTIONS =
   "The Sonore SDK, looked up instead of guessed. Before writing plugin code, call sonore_rules once " +
   "for the shape of a plugin. Before naming any class, function or method you have not seen in this " +
   "SDK, call sonore_search: an empty result means it does not exist. Use sonore_declaration for exact " +
-  "signatures and sonore_example for a complete plugin of the kind you are writing.";
+  "signatures and sonore_example for a complete plugin of the kind you are writing. Each answer ends with " +
+  "the SDK version it describes: that should be the copy your project builds with, and when it is not, " +
+  "pass the project's folder as \"project\".";
 
 const listedTools = () => TOOLS.map(({ name, title, description, inputSchema }) =>
   ({ name, title, description, inputSchema, annotations: { title, ...READ_ONLY } }));
@@ -501,7 +652,13 @@ function callTool(params) {
   }
   recent.push(now);
   try {
-    return { result: { content: [{ type: "text", text: String(tool.run(params.arguments ?? {})) }] } };
+    const args = params.arguments ?? {};
+    const project = text(args, "project", { max: 1000 });
+    if (project && !(isAbsolute(project) && existsSync(project) && statSync(project).isDirectory())) {
+      throw new UsageError(`"project" must be the full path of a folder that exists, not "${project}".`);
+    }
+    const { sdk, note } = sdkFor(project);
+    return { result: { content: [{ type: "text", text: `${tool.run(args, sdk)}\n\n[${note}]` }] } };
   } catch (err) {
     const message = err instanceof UsageError ? err.message : `Tool failed: ${err?.message ?? err}`;
     return { result: { content: [{ type: "text", text: message }], isError: true } };
@@ -611,12 +768,13 @@ if (process.argv.includes("--check")) {
   // the check calls every tool hundreds of times; the limit is for clients
   RATE.calls = Infinity;
   const failures = [];
-  const call = (name, args) => callTool({ name, arguments: args }).result;
+  const { headers: HEADERS } = OWN;
+  const call = (name, args) => callTool({ name, arguments: { project: ROOT, ...args } }).result;
   const textOf = (r) => r?.content?.[0]?.text ?? "";
   for (const h of HEADERS) {
     for (const t of h.types) if (/^Nothing public/.test(textOf(call("sonore_declaration", { name: t })))) failures.push(`sonore_declaration ${t} (${h.rel})`);
   }
-  const rules = toolRules();
+  const rules = toolRules({}, OWN);
   const used = new Set([
     ...[...rules.matchAll(/\bsonore::([A-Za-z_]\w*)/g)].map((m) => m[1]),
     ...[...rules.matchAll(/\.([a-z]\w*)\(/g)].map((m) => m[1]),

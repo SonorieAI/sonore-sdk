@@ -7,6 +7,11 @@ later major will remove. Each release has a section here, newest first, and
 
 ## Unreleased
 
+### Coding agents
+
+- The skill and the MCP server install together, as one plugin for Claude Code and Codex that can update itself to each release: `claude plugin marketplace add SonorieAI/sonore-sdk`, then `claude plugin install sonore-sdk@sonorie`, or the same with `codex plugin marketplace add` and `codex plugin add`. README's "Installing both for your agent" has the rest.
+- The MCP server answers from the SDK your project builds with, found through its CMake cache, its `CMakeLists.txt` or its folders, and ends each answer with the version and folder it describes. Before, it answered from the clone it ran from, whatever the project used. The tools take an optional `project` folder for agents that do not say where they are working.
+
 ## 1.0.0 (2026-12-31)
 
 ### Highlights
