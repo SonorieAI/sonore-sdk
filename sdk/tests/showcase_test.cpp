@@ -319,7 +319,7 @@ int main(int argc, char** argv) {
 
     Bitmap dark = renderEditor(*editor);
     if (!bmpPrefix.empty()) writeBmp(dark, bmpPrefix + "_dark.bmp");
-    const Colour accent = Colour::fromARGB(0xff42a2c8);
+    const Colour accent = Colour::fromARGB(showcase::kDefaultAccent);
     check(similar(pixel(dark, 34.0f, 42.0f), accent, 40),
           "the SVG logo's badge is drawn in the accent");
     check(count(dark, Rect(80.0f, 44.0f, 170.0f, 18.0f), accent, 60) > 60 || !text,
@@ -335,9 +335,9 @@ int main(int argc, char** argv) {
     // ── The View menu, through the menu bar, as a click would choose it ──
     editor->menuBar().showMenu(2);
     check(editor->menuBar().isMenuOpen(), "the View menu opens in the editor");
-    editor->menuBar().menuOverlay().dismiss(showcase::ShowcaseEditor::kSchemeBase + 3);
-    check(dsp.scheme == 3 && editor->look().background().brightness() > 0.5f,
-          "choosing Light switches the LookAndFeel_V4 scheme");
+    editor->menuBar().menuOverlay().dismiss(showcase::ShowcaseEditor::kLight);
+    check(dsp.scheme == showcase::kLightScheme && editor->look().background().brightness() > 0.5f,
+          "choosing Light switches the look to its light scheme");
 
     // ── The accent, from the ColourSelector ──
     editor->accentSelector().setCurrentColour(Colour::fromRGB(0xe0457b));

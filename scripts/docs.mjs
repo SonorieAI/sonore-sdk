@@ -115,7 +115,7 @@ const AREAS = [
     id: "gui_native",
     title: "Native GUI",
     brief: "The SDK-drawn interface: components, widgets, LookAndFeel, text, images, windows, the plugin editor.",
-    guides: ["native-editor.md"],
+    guides: ["native-editor.md", "components.md"],
     headers: [], // everything under gfx/ not in GFX_ELSEWHERE
   },
   {

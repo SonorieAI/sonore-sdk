@@ -1,5 +1,13 @@
 ![Sonore SDK](.github/images/banner.jpg)
 
+<p align="center">
+  <a href="https://github.com/SonorieAI/sonore-sdk/actions/workflows/sdk.yml"><img src="https://github.com/SonorieAI/sonore-sdk/actions/workflows/sdk.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/SonorieAI/sonore-sdk/releases/latest"><img src="https://img.shields.io/github/v/release/SonorieAI/sonore-sdk?color=6e8bff" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache%202.0-6e8bff" alt="Licence: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/C%2B%2B-17-6e8bff" alt="C++17">
+  <a href="https://discord.gg/4bvsn8r8CG"><img src="https://img.shields.io/badge/chat-Discord-6e8bff" alt="Chat on Discord"></a>
+</p>
+
 Sonore SDK is an open-source, header-only C++17 framework for audio plugins and
 the applications around them. One source file builds CLAP, VST3, Audio Unit,
 AUv3, LV2 and AAX plugins and a standalone application, on Windows, macOS,
@@ -13,6 +21,67 @@ products under the [Apache License 2.0](LICENSE).
 [Changelog](sdk/CHANGELOG.md) ·
 [Discord](https://discord.gg/4bvsn8r8CG)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="sdk/docs/images/nightfall-light.png">
+    <img src="sdk/docs/images/nightfall-dark.png" width="720" alt="A synthesiser's editor: a spectrum, a level meter, knobs, a fader and a keyboard holding a chord">
+  </picture><br>
+  <em>A synthesiser in 220 lines, window included. <a href="sdk/docs/guides/components.md#a-whole-editor">Here is its code.</a></em>
+</p>
+
+## A plugin in one file
+
+This is a whole plugin. It builds in every format, with automation, presets,
+saved sessions and undo in the host, and a window for its parameters:
+
+<!-- test-run -->
+```cpp
+#define SONORE_NUM_PARAMS 2
+#include <sonore/dsp.h>
+
+struct SonoreDsp {
+  sonore::Smooth drive, level;
+
+  void prepare(const sonore::ProcessSpec& spec) {
+    drive.setup((float) spec.sampleRate, 20.0f);
+    level.setup((float) spec.sampleRate, 20.0f);
+  }
+
+  // p[] holds the parameters, in the order of the table below.
+  void process(sonore::AudioBlock<float>& io, const float* p) {
+    const float push = sonore::dbToGain(p[0]), out = sonore::dbToGain(p[1]);
+    for (size_t i = 0; i < io.getNumSamples(); ++i) {
+      const float d = drive.next(push), g = level.next(out);
+      for (size_t c = 0; c < io.getNumChannels(); ++c) {
+        float& x = io.getChannelPointer(c)[i];
+        x = std::tanh(x * d) * g;
+      }
+    }
+  }
+};
+
+#include <sonore/plugin.h>
+
+static const sonore::ParamInfo kParams[] = {
+    {"drive", "Drive", "dB", 0.0f, 36.0f, 12.0f, 0},
+    {"level", "Level", "dB", -24.0f, 12.0f, -3.0f, 0},
+};
+
+static const sonore::PluginDescriptor kDesc = {
+    "com.mycompany.warmth", "Warmth", "My Company", "1.0.0",
+    "A soft clipper.", "https://mycompany.com", false, kParams, 2,
+};
+
+#include <sonore/formats.h>
+```
+
+<p align="center">
+  <img src="sdk/docs/images/generic.png" width="520" alt="The window it opens: a slider for Drive and one for Level">
+</p>
+
+Define `createEditor()` and the window is yours, drawn with the
+[components](#components) below, or give it a web page instead.
+
 ## Features
 
 - **Plugin formats**: CLAP, VST3, AU, AUv3, LV2 and AAX from one source, with
@@ -21,18 +90,28 @@ products under the [Apache License 2.0](LICENSE).
 - **DSP**: filters, dynamics, equalisers, reverbs, delays, distortion, analogue
   circuit models, oversampling, convolution, FFT, metering, synthesis and
   sampling.
-- **User interface**: native widgets with look-and-feel themes, text shaping and
-  accessibility, or a web page as the plugin's editor.
+- **User interface**: native components with a dark and a light look, text
+  shaping and accessibility, or a web page as the plugin's editor.
 - **MIDI**: MPE, per-note expression, MIDI 2.0 and MIDI files.
 - **Applications**: audio and MIDI devices, plugin hosting, audio graphs, audio
   files and networking.
 - **Coding agents**: a plugin for Claude Code and Codex that lets them look the
   API up instead of guessing it.
 
-<p align="center">
-  <img src=".github/images/showcase.png" width="700" alt="The showcase example's native editor"><br>
-  <em>The <a href="sdk/examples/showcase">showcase example</a>, drawn with the SDK's own widgets.</em>
-</p>
+## Components
+
+The native toolkit draws its own controls, so they look the same on every system
+and in every format. They come in a dark and a light look, and a subclass
+gives them your own colours or your own drawing.
+
+![Knobs, sliders, faders, a range slider, a progress bar and a level meter](sdk/docs/images/values.png)
+![A waveform, a scope and a spectrum with an equaliser's response](sdk/docs/images/audio.png)
+![A piano keyboard and an MPE keyboard](sdk/docs/images/keyboards.png)
+
+There are also buttons, menus, toolbars, text and code editors, a colour
+selector, lists, tables, trees, tabs, dialogs, a preset bar and a file browser.
+The [components guide](sdk/docs/guides/components.md) shows each one with the
+code that draws it.
 
 ## Getting Started
 
@@ -93,16 +172,18 @@ cmake --build sdk/build --config Release --target SonoreShowcaseApp
 `SonoreShowcaseApp` runs the showcase without a DAW. Leave `--target` out to
 build every example, in every format.
 
-| Example | What it shows |
-| --- | --- |
-| [showcase](sdk/examples/showcase) | a waveshaper with a native editor, menus and presets |
-| [saturator](sdk/examples/saturator) | an effect with a web page as its editor |
-| [three](sdk/examples/three) | an editor that is a three.js scene |
-| [synth](sdk/examples/synth), [sampler](sdk/examples/sampler) | instruments |
-| [arp](sdk/examples/arp) | MIDI output |
-| [ducker](sdk/examples/ducker), [splitter](sdk/examples/splitter) | a sidechain input, and auxiliary outputs |
-| [reverb](sdk/examples/reverb), [trim](sdk/examples/trim) | convolution, and flexible channel layouts |
-| [player](sdk/examples/player) | a desktop application rather than a plugin |
+| | |
+| :---: | :---: |
+| <img src="sdk/docs/images/example-showcase.png" width="400" alt="The showcase example"><br>[**showcase**](sdk/examples/showcase): a waveshaper whose curve you type, with menus and presets | <img src="sdk/docs/images/example-synth.png" width="400" alt="The synth example"><br>[**synth**](sdk/examples/synth): eight voices, a modulation matrix and MPE |
+| <img src="sdk/docs/images/example-ducker.png" width="400" alt="The ducker example"><br>[**ducker**](sdk/examples/ducker): a sidechain input | <img src="sdk/docs/images/example-reverb.png" width="400" alt="The reverb example"><br>[**reverb**](sdk/examples/reverb): convolution |
+| <img src="sdk/docs/images/example-saturator.png" width="400" alt="The saturator example"><br>[**saturator**](sdk/examples/saturator): a web page as the editor | <img src="sdk/docs/images/example-three.png" width="400" alt="The three example"><br>[**three**](sdk/examples/three): an editor that is a three.js scene |
+
+And [sampler](sdk/examples/sampler), an instrument that remembers its file;
+[arp](sdk/examples/arp), which sends MIDI; [splitter](sdk/examples/splitter), with
+auxiliary outputs; [trim](sdk/examples/trim), from mono to 7.1; and
+[player](sdk/examples/player), a desktop application rather than a plugin. Most of
+them share one editor, [`panel.h`](sdk/examples/panel.h), which lays out any
+parameter table and is there to be copied.
 
 ## Documentation
 
@@ -112,7 +193,8 @@ where each minor version keeps its own. The same guides are in this repository:
 - [Getting started](sdk/docs/guides/getting-started.md)
 - [Parameters and state](sdk/docs/guides/parameters-and-state.md) and
   [presets](sdk/docs/guides/presets.md)
-- [The native editor](sdk/docs/guides/native-editor.md) and
+- [The native editor](sdk/docs/guides/native-editor.md),
+  [its components](sdk/docs/guides/components.md) and
   [the web editor](sdk/docs/guides/web-editor.md)
 - [MIDI and MPE](sdk/docs/guides/midi-and-mpe.md)
 - [Hosting plugins](sdk/docs/guides/hosting.md)

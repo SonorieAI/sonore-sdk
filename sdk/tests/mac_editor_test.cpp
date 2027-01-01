@@ -430,7 +430,7 @@ int main(int argc, char** argv) {
   // which are the installed ones where there are any, and the second would meet
   // the same classes twice.
   if (argc < 3) testHosted(argv[1]);
-  else testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{700.0, 640.0},
+  else testAudioUnit(argv[1], "SonoreSynthAU", kAudioUnitType_MusicDevice, 'Tst1', false, Extent{900.0, 680.0},
                      "Sonore Synth");
   if (argc >= 3) testAudioUnit(argv[1], "SonoreSaturatorAU", kAudioUnitType_Effect, 'Tst2', true, Extent{620.0, 300.0},
                                 "Sonore Saturator");

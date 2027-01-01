@@ -44,7 +44,8 @@
 #include <sonore/gfx/code_editor.h>
 #include <sonore/gfx/colour_selector.h>
 #include <sonore/gfx/image.h>
-#include <sonore/gfx/lookandfeel_versions.h>
+#include <sonore/gfx/level_meter.h>
+#include <sonore/gfx/lookandfeel_sonore.h>
 #include <sonore/gfx/menu_bar.h>
 #include <sonore/gfx/preset_bar.h>
 #include <sonore/gfx/svg.h>
@@ -76,16 +77,31 @@ static const char* const kLogoSvg = R"SVG(<svg xmlns="http://www.w3.org/2000/svg
         letter-spacing="2" fill="#8d99a3">SONORE SDK - WAVESHAPER</text>
 </svg>)SVG";
 
-static const char* const kSchemeNames[4] = {"Dark", "Midnight", "Grey", "Light"};
+/** The SDK's own look in the user's colour. Everything that shows a value --
+ *  the arcs, the held button, the meter, the code's numbers -- asks accent()
+ *  and glow() for it, so a colour of your own is these two overrides. */
+class ShowcaseLook : public gfx::LookAndFeel_Sonore {
+public:
+  /** One nobody chose stays the look's own, which its light scheme darkens. */
+  void setAccent(gfx::Colour colour) { accent_ = colour; }
 
-inline gfx::LookAndFeel_V4::ColourScheme schemeAt(int index) {
-  switch (index) {
-    case 1: return gfx::LookAndFeel_V4::getMidnightColourScheme();
-    case 2: return gfx::LookAndFeel_V4::getGreyColourScheme();
-    case 3: return gfx::LookAndFeel_V4::getLightColourScheme();
-    default: return gfx::LookAndFeel_V4::getDarkColourScheme();
+  gfx::Colour accent() const override { return isDefault() ? LookAndFeel_Sonore::accent() : accent_; }
+  gfx::Colour glow() const override {
+    return isDefault() ? LookAndFeel_Sonore::glow() : accent_.interpolatedTo(gfx::Colour::fromRGB(0xffffff), 0.25f);
   }
-}
+
+  /** The strip the preset bar beside it is drawn on, so the two are one. */
+  void drawMenuBarBackground(gfx::Graphics& g, const gfx::Rect& area) override {
+    g.setColour(panel().darkened(scheme() == Dark ? 0.15f : 0.03f));
+    g.fillRect(area);
+    g.setColour(outline());
+    g.drawLine(area.x, area.bottom() - 0.5f, area.right(), area.bottom() - 0.5f, 1.0f);
+  }
+
+private:
+  bool isDefault() const { return accent_.toARGB() == kDefaultAccent; }
+  gfx::Colour accent_ = gfx::Colour::fromARGB(kDefaultAccent);
+};
 
 /** Curves worth hearing, for the Presets menu: each one is only text. */
 struct ExampleCurve {
@@ -100,6 +116,14 @@ static const ExampleCurve kExampleCurves[] = {
     {"Wavefold", "sin(x * pi / 2)"},
 };
 static const int kNumExampleCurves = (int) (sizeof(kExampleCurves) / sizeof(kExampleCurves[0]));
+
+/** What everything sits on: a surface a shade off the backdrop, and its edge. */
+inline void drawCard(gfx::Graphics& g, const gfx::LookAndFeel& look, const gfx::Rect& area) {
+  g.setColour(look.panel().withMultipliedAlpha(0.72f));
+  g.fillRoundedRect(area, 12.0f);
+  g.setColour(look.outline().withMultipliedAlpha(0.6f));
+  g.drawRoundedRect(area.reduced(0.5f), 11.5f, 1.0f);
+}
 
 /**
  * The curve the selected shape plays, drawn over the range a driven signal
@@ -117,8 +141,7 @@ public:
   void paint(gfx::Graphics& g) override {
     gfx::LookAndFeel& look = lookAndFeel();
     const gfx::Rect r = localBounds();
-    g.setColour(look.panel().withMultipliedAlpha(0.8f));
-    g.fillRoundedRect(r, 10.0f);
+    drawCard(g, look, r);
     const gfx::Rect plot(r.x + 12.0f, r.y + 12.0f, r.w - 24.0f, r.h - 24.0f);
     auto px = [&](float x) { return plot.x + (x / kViewX * 0.5f + 0.5f) * plot.w; };
     auto py = [&](float y) { return plot.y + (0.5f - y / kViewY * 0.5f) * plot.h; };
@@ -256,6 +279,9 @@ public:
 
     seenSerial_ = dsp_.stateSerial;
     curveView_.curve = &dsp_.displayCurve(currentShape());
+    meter_.setFeed(&dsp_.outputLevel);
+    meter_.setTooltip("The level that leaves the plugin");
+    addChild(&meter_);
     applyLook();
     setSize(780.0f, 500.0f); // what the wrapper replaces with the host's size
   }
@@ -271,7 +297,9 @@ public:
 
   // ── A frame ─────────────────────────────────────────────────────────────
 
-  void editorTick(double) override {
+  void editorTick(double now) override {
+    meter_.update(lastTick_ > 0.0 ? now - lastTick_ : 0.0);
+    lastTick_ = now;
     state_.syncFromHost();
     presetBar_.tick();
     // A session the host loaded while the editor was open: its curve and
@@ -307,14 +335,13 @@ public:
     const gfx::Rect r = localBounds();
     g.fillAll(look_.background());
     if (background_) g.drawImage(*background_, r);
-    // The backdrop under a wash of the scheme's own window colour, so a light
-    // scheme is light and the photograph is only texture.
-    g.fillAll(look_.background().withMultipliedAlpha(isDark() ? 0.35f : 0.82f));
+    // The backdrop under a wash of the look's own ground, so Light is light
+    // and the photograph is only texture.
+    g.fillAll(look_.background().withMultipliedAlpha(isDark() ? 0.55f : 0.9f));
 
-    g.setColour(look_.panel().withMultipliedAlpha(0.72f));
-    g.fillRoundedRect(knobPanel_, 10.0f);
-    g.fillRoundedRect(exprPanel_, 10.0f);
-    g.fillRoundedRect(sidePanel_, 10.0f);
+    drawCard(g, look_, knobPanel_);
+    drawCard(g, look_, exprPanel_);
+    drawCard(g, look_, sidePanel_);
 
     if (!logo_.isEmpty()) logo_.draw(g, logoArea_, look_.accent());
 
@@ -378,7 +405,8 @@ public:
     statusArea_ = gfx::Rect(exprPanel_.x + 12.0f, exprPanel_.bottom() - 28.0f, exprPanel_.w - 24.0f, 20.0f);
 
     const float rx = pad * 2.0f + leftW, rw = r.w - rx - pad;
-    curveView_.setBounds({rx, bodyTop, rw, knobPanel_.h});
+    curveView_.setBounds({rx, bodyTop, rw - 36.0f, knobPanel_.h});
+    meter_.setBounds({r.w - pad - 24.0f, bodyTop, 24.0f, knobPanel_.h});
     sidePanel_ = gfx::Rect(rx, exprPanel_.y, rw, exprPanel_.h);
     accentLabel_.setBounds({rx + 12.0f, sidePanel_.y + 8.0f, rw - 24.0f, 18.0f});
     accent_.setBounds({rx + 8.0f, sidePanel_.y + 28.0f, rw - 16.0f, sidePanel_.h - 36.0f});
@@ -392,8 +420,9 @@ public:
     kCurveBase = 200,
     kUndo = 300,
     kRedo,
-    kSchemeBase = 400,
-    kResetAccent = 410,
+    kDark = 400,
+    kLight,
+    kResetAccent,
     kAbout = 500,
   };
 
@@ -420,7 +449,8 @@ public:
       menu.addItem(kUndo, state_.canUndo() ? "Undo " + undo->undoLabel() : std::string("Undo"), state_.canUndo());
       menu.addItem(kRedo, state_.canRedo() ? "Redo " + undo->redoLabel() : std::string("Redo"), state_.canRedo());
     } else if (index == 2) {
-      for (int i = 0; i < 4; ++i) menu.addItem(kSchemeBase + i, kSchemeNames[i], true, dsp_.scheme == i);
+      menu.addItem(kDark, "Dark", true, dsp_.scheme != kLightScheme);
+      menu.addItem(kLight, "Light", true, dsp_.scheme == kLightScheme);
       menu.addSeparator();
       menu.addItem(kResetAccent, "Reset accent colour");
     } else {
@@ -435,11 +465,11 @@ public:
     else if (id >= kCurveBase && id < kCurveBase + kNumExampleCurves) loadCurve(kExampleCurves[id - kCurveBase].text);
     else if (id == kUndo) state_.undo();
     else if (id == kRedo) state_.redo();
-    else if (id >= kSchemeBase && id < kSchemeBase + 4) {
-      dsp_.scheme = id - kSchemeBase;
+    else if (id == kDark || id == kLight) {
+      dsp_.scheme = id == kLight ? kLightScheme : 0;
       applyLook();
     } else if (id == kResetAccent) {
-      dsp_.accent = 0xff42a2c8;
+      dsp_.accent = kDefaultAccent;
       accent_.setCurrentColour(gfx::Colour::fromARGB(dsp_.accent), false);
       applyLook();
     } else if (id == kAbout) {
@@ -458,7 +488,7 @@ public:
   gfx::CodeEditorComponent& codeEditor() { return code_; }
   gfx::ColourSelector& accentSelector() { return accent_; }
   CurveView& curveView() { return curveView_; }
-  const gfx::LookAndFeel_V4& look() const { return look_; }
+  const gfx::LookAndFeel& look() const { return look_; }
   bool statusIsOk() const { return statusOk_; }
   /** What the line under the code editor says. */
   std::string statusText() const {
@@ -478,35 +508,11 @@ private:
     return shapeValue_ ? (int) std::lround(shapeValue_->load(std::memory_order_relaxed)) : 0;
   }
 
-  /** The scheme from the View menu with the accent from the selector, and
-   *  the code editor -- which has colours of its own -- told to match. */
+  /** The scheme from the View menu with the accent from the selector. The
+   *  code editor included: it has colours of its own only if it is given some. */
   void applyLook() {
-    using Scheme = gfx::LookAndFeel_V4::ColourScheme;
-    Scheme scheme = schemeAt(dsp_.scheme);
-    const gfx::Colour accent = gfx::Colour::fromARGB(dsp_.accent);
-    scheme.setUIColour(Scheme::defaultFill, accent);
-    scheme.setUIColour(Scheme::highlightedFill, accent.darkened(0.2f));
-    look_.setColourScheme(scheme);
-
-    const gfx::Colour text = scheme.getUIColour(Scheme::defaultText);
-    gfx::CodeEditorComponent::Colours colours;
-    // A shade off the panel it sits on, so the place to type can be found.
-    const gfx::Colour field = scheme.getUIColour(Scheme::widgetBackground);
-    colours.background = isDark() ? field.interpolatedTo(gfx::Colour::fromRGB(0x000000), 0.3f) : field;
-    colours.defaultText = text;
-    colours.highlight = accent.withMultipliedAlpha(0.35f);
-    colours.caret = accent;
-    code_.setColours(colours);
-    gfx::CodeEditorComponent::ColourScheme tokens = tokeniser_.getDefaultColourScheme();
-    const gfx::Colour quiet = text.withMultipliedAlpha(0.6f);
-    tokens.set("Identifier", text);
-    tokens.set("Integer", accent);
-    tokens.set("Float", accent);
-    tokens.set("Operator", quiet);
-    tokens.set("Bracket", quiet);
-    tokens.set("Punctuation", quiet);
-    tokens.set("Error", gfx::Colour::fromRGB(0xff6b6b));
-    code_.setColourScheme(tokens);
+    look_.setScheme(dsp_.scheme == kLightScheme ? gfx::LookAndFeel_Sonore::Light : gfx::LookAndFeel_Sonore::Dark);
+    look_.setAccent(gfx::Colour::fromARGB(dsp_.accent));
     repaint();
   }
 
@@ -545,7 +551,7 @@ private:
   SonoreDsp& dsp_;
   APVTS& state_;
   std::atomic<float>* shapeValue_ = nullptr;
-  gfx::LookAndFeel_V4 look_;
+  ShowcaseLook look_;
   gfx::ImageCache::Image background_;
   gfx::Drawable logo_;
   gfx::Font statusFont_;
@@ -560,6 +566,7 @@ private:
   gfx::CPlusPlusCodeTokeniser tokeniser_; // numbers, names, operators: arithmetic is C
   gfx::CodeEditorComponent code_{document_, &tokeniser_};
   CurveView curveView_;
+  gfx::LevelMeter meter_;
   gfx::ColourSelector accent_{gfx::ColourSelector::showColourAtTop | gfx::ColourSelector::editableColour |
                               gfx::ColourSelector::showColourspace};
   gfx::AlertOverlay about_;
@@ -574,6 +581,7 @@ private:
   bool statusOk_ = true;
   bool loading_ = false;
   int seenSerial_ = 0;
+  double lastTick_ = 0.0;
 };
 
 } // namespace showcase

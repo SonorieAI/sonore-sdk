@@ -1602,11 +1602,16 @@ elseif(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
            --expect-native-editor --expect-sample-accurate)
   add_test(NAME vst3_sidechain COMMAND vst3_host_test $<TARGET_FILE:SonoreDuckerVST3>
                                        --expect-sidechain)
-  # Trim also carries the native-editor drag: its generic editor has no
-  # parameter groups, so its first slider is at a place a test can find.
   add_test(NAME vst3_channels COMMAND vst3_host_test $<TARGET_FILE:SonoreTrimVST3>
-                                      --expect-channels 1 8
-                                      --expect-native-editor --drag-native-editor)
+                                      --expect-channels 1 8 --expect-native-editor)
+  # The generic editor, which a plugin with none of its own opens, and a drag on
+  # it: a fixture, since every example draws its own.
+  sonore_add_vst3(SonoreGenericEditorFixture SOURCES tests/generic_editor_fixture.cpp)
+  set_target_properties(SonoreGenericEditorFixture PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+  add_test(NAME vst3_generic_editor COMMAND vst3_host_test $<TARGET_FILE:SonoreGenericEditorFixture>
+                                            --expect-native-editor --drag-native-editor)
   add_test(NAME vst3_aux_outs COMMAND vst3_host_test $<TARGET_FILE:SonoreSplitterVST3>
                                       --expect-aux-outs 2)
   add_test(NAME vst3_midi_out COMMAND vst3_host_test $<TARGET_FILE:SonoreArpVST3>

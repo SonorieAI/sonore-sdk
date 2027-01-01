@@ -41,7 +41,7 @@
 #include <sonore/thumbnail_cache.h>
 #include <sonore/gfx/audio_display.h>
 #include <sonore/gfx/document_window.h>
-#include <sonore/gfx/lookandfeel_versions.h>
+#include <sonore/gfx/lookandfeel_sonore.h>
 #include <sonore/gfx/message_box.h>
 #include <sonore/gfx/system_font.h>
 #include <sonore/gfx/widgets.h>
@@ -440,9 +440,8 @@ private:
 class MainWindow : public gfx::DocumentWindow {
 public:
   MainWindow(PlayerView& view, bool onDesktop)
-      : DocumentWindow("Sonore Player", scheme().getUIColour(Scheme::windowBackground), allButtons, onDesktop),
+      : DocumentWindow("Sonore Player", gfx::LookAndFeel_Sonore().background(), allButtons, onDesktop),
         view_(view) {
-    setLookAndFeel(&look_);
     if (auto face = gfx::systemTypeface()) setFont(gfx::Font(face, 14.0f));
     setMenuBar(&view_);
     setContentNonOwned(&view_, false);
@@ -458,10 +457,6 @@ public:
   void windowTick(double elapsedMs) override { view_.tick(elapsedMs); }
 
 private:
-  using Scheme = gfx::LookAndFeel_V4::ColourScheme;
-  static Scheme scheme() { return gfx::LookAndFeel_V4::getDarkColourScheme(); }
-
-  gfx::LookAndFeel_V4 look_{scheme()};
   PlayerView& view_;
 };
 

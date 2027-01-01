@@ -15,9 +15,15 @@ later major will remove. Each release has a section here, newest first, and
 - `LookAndFeel::listBackground()` is the colour the rows of a `ListBox` lie on.
 - `LevelMeter` (`gfx/level_meter.h`), a level meter with one bar per channel: it rises at once, falls at a fixed rate, holds its highest level, and keeps a clip light on until it is clicked. `LevelFeed` (`level_feed.h`) carries the peaks from `process()`. Every look draws it.
 
+### Examples and documentation
+
+- The guide [Components](docs/guides/components.md): every native control, with a picture and the code that draws it, and a complete synthesiser with its editor.
+- The example plugins wear the new look. `arp`, `ducker`, `reverb`, `sampler`, `splitter`, `synth` and `trim` open an editor they share, `examples/panel.h`: it lays out any parameter table in cards, with the output's spectrum and level and an instrument's keyboard, dark or light. `showcase` keeps its accent colour and has a level meter; its View menu offers Dark and Light, and a session saved with Midnight or Grey opens dark. The pages of `saturator` and `three` match, and `saturator`'s knobs answer to the keyboard.
+
 ### Coding agents
 
 - The skill and the MCP server install together, as one plugin for Claude Code and Codex that can update itself to each release: `claude plugin marketplace add SonorieAI/sonore-sdk`, then `claude plugin install sonore-sdk@sonorie`, or the same with `codex plugin marketplace add` and `codex plugin add`. The guide "Coding agents" has the rest.
+- `sonore_example` can read the headers the examples share.
 - The MCP server answers from the SDK your project builds with, found through its CMake cache, its `CMakeLists.txt` or its folders, and ends each answer with the version and folder it describes. Before, it answered from the clone it ran from, whatever the project used. The tools take an optional `project` folder for agents that do not say where they are working.
 
 ## 1.0.0 (2026-12-31)

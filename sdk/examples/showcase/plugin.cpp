@@ -15,9 +15,9 @@
 //   curve.h     sonore::Expression, sampled into a lookup table and handed
 //               to the audio thread without a lock.
 //   editor.h    a NATIVE editor built from the SDK's widgets: APVTS
-//               attachments, a menu bar, a LookAndFeel_V4 scheme switch, a
-//               ColourSelector for the accent, an SVG logo whose text the SDK
-//               draws, a JPEG backdrop through ImageCache, a code editor for
+//               attachments, a menu bar, the SDK's look dark or light, a
+//               ColourSelector for its accent, a level meter, an SVG logo
+//               whose text the SDK draws, a JPEG backdrop through ImageCache, a code editor for
 //               the curve, tooltips.
 //
 // The DSP reads its parameters from p[], the block-consistent copy every
@@ -33,10 +33,12 @@
 #define SONORE_NUM_PARAMS 6
 
 #include <sonore/dsp.h>
+#include <sonore/level_feed.h>
 #include <sonore/state_bag.h>
 #include <sonore/value_tree_state.h>
 #include <sonore/gfx/plugin_editor.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -98,6 +100,10 @@ inline const CurveTable* builtInCurves() {
   return tables.table;
 }
 
+/** What a session saves for the light look, and for the accent nobody chose. */
+static constexpr int kLightScheme = 3; // 0 to 2 are dark: once it had three of those
+static constexpr uint32_t kDefaultAccent = 0xff6e8bff;
+
 /** Every curve an instance can play: the three fixed ones, the exchange that
  *  carries the typed one to the audio thread, and the message thread's own
  *  copy of it for the editor to draw. On the heap, once: 33 kB of tables is
@@ -150,8 +156,8 @@ struct SonoreDsp {
   // The editor's choices, saved with the session so the plugin reopens the
   // way the user left it. Not parameters: nobody automates a colour scheme.
   std::string expression;
-  int scheme = 0;                // LookAndFeel_V4: dark, midnight, grey, light
-  uint32_t accent = 0xff42a2c8;  // ARGB
+  int scheme = 0; // dark, or showcase::kLightScheme
+  uint32_t accent = showcase::kDefaultAccent;
   /** Bumped by loadState, so an open editor sees a session it did not make. */
   int stateSerial = 0;
 
@@ -164,7 +170,7 @@ struct SonoreDsp {
     if (!setExpression(bag.getString("expression", showcase::kDefaultExpression)))
       setExpression(showcase::kDefaultExpression);
     scheme = (int) bag.getInt("scheme", 0);
-    accent = (uint32_t) bag.getInt("accent", (int64_t) 0xff42a2c8);
+    accent = (uint32_t) bag.getInt("accent", (int64_t) showcase::kDefaultAccent);
     ++stateSerial;
   }
 
@@ -189,6 +195,7 @@ struct SonoreDsp {
   /** The loudest DRIVEN sample since the editor last looked: where on the
    *  curve the signal is sitting. Written here, read and cleared by the UI. */
   std::atomic<float> drivenPeak{0.0f};
+  sonore::LevelFeed outputLevel; // what the editor's meter shows
 
   void prepare(const sonore::ProcessSpec& spec) {
     sampleRate = (float) spec.sampleRate;
@@ -275,6 +282,8 @@ struct SonoreDsp {
       R[i] = mixer.process(1, dryR, wetR) * makeup;
     }
     if (peak > drivenPeak.load(std::memory_order_relaxed)) drivenPeak.store(peak, std::memory_order_relaxed);
+    const float* out[2] = {L, R};
+    outputLevel.push(out, (uint32_t) (std::min)(io.getNumChannels(), (size_t) 2), (uint32_t) n);
   }
 };
 

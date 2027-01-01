@@ -32,6 +32,12 @@
 # would split the code at every one of them.
 
 file(GLOB_RECURSE _sonore_doc_pages CONFIGURE_DEPENDS "${SONORE_SDK_DIR}/docs/*.md")
+# The repository's README too, where the SDK is in its repository: an installed
+# or copied one has none. Its block is marked by a comment before it, which the
+# page does not show.
+if(EXISTS "${SONORE_SDK_DIR}/../README.md" AND EXISTS "${SONORE_SDK_DIR}/../scripts/docs.mjs")
+  list(APPEND _sonore_doc_pages "${SONORE_SDK_DIR}/../README.md")
+endif()
 set(_sonore_doc_dir "${CMAKE_CURRENT_BINARY_DIR}/doc_snippets")
 file(MAKE_DIRECTORY "${_sonore_doc_dir}")
 find_package(Threads REQUIRED)
@@ -41,6 +47,7 @@ foreach(_page IN LISTS _sonore_doc_pages)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_page}")
   file(READ "${_page}" _text)
   string(REPLACE "\r\n" "\n" _text "${_text}")
+  string(REPLACE "<!-- test-run -->\n```cpp\n" "```cpp\n// test-run\n" _text "${_text}")
   get_filename_component(_stem "${_page}" NAME_WE)
   string(MAKE_C_IDENTIFIER "${_stem}" _stem)
   set(_n 0)

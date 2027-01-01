@@ -71,7 +71,6 @@ loads.
 #define SONORE_UI_WIDTH 360 // the window a host opens
 #define SONORE_UI_HEIGHT 240
 #include <sonore/dsp.h>
-#include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/plugin_editor.h>
 #include <sonore/gfx/preset_bar.h>
 
@@ -116,10 +115,6 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
 class TrimEditor : public gfx::AudioProcessorEditor {
 public:
   explicit TrimEditor(const gfx::EditorHost& host) : presets_(host.presets) {
-    // Set once here, inherited by every child: a scheme change is one call.
-    look_.setColourScheme(gfx::LookAndFeel_V4::getMidnightColourScheme());
-    setLookAndFeel(&look_);
-
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
       Knob& k = knobs_[i];
       k.name.setText(kParamTable[i].label);
@@ -168,8 +163,6 @@ private:
     gfx::Slider slider{gfx::Slider::Style::Rotary};
     std::unique_ptr<gfx::SliderAttachment> binding;
   };
-  // Declared first, destroyed last: the children draw with it.
-  gfx::LookAndFeel_V4 look_;
   gfx::PresetBar presets_;
   Knob knobs_[SONORE_NUM_PARAMS];
 };
@@ -188,6 +181,9 @@ static const sonore::PluginDescriptor kDesc = {
 ```
 
 ## Widgets
+
+[Components](components.md) shows every control with its picture and the code that
+makes it, and ends with the editor of a whole synthesiser.
 
 `gfx/widgets.h` has the basics: `sonore::gfx::Slider` (rotary, linear and bar
 styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
@@ -429,12 +425,14 @@ context ends with it, and an embedded window is handed back.
 ## LookAndFeel
 
 Appearance lives in a `sonore::gfx::LookAndFeel`, separately from behaviour.
-`setLookAndFeel()` on a widget applies to it and everything inside it.
-`sonore::gfx::LookAndFeel_V4` draws from nine colours, with four built-in
-schemes: `getDarkColourScheme()`, `getMidnightColourScheme()`,
-`getGreyColourScheme()` and `getLightColourScheme()`. For a look of your own,
-derive from `LookAndFeel` and override the `draw...` methods you want, such as
+`setLookAndFeel()` on a widget applies to it and everything inside it. For a look
+of your own, derive from `sonore::gfx::LookAndFeel_Sonore`, or from `LookAndFeel`
+to start from less, and override the `draw...` methods you want, such as
 `drawRotarySlider`, `drawButton` and `drawLinearSlider`.
+
+Of the classic looks, `sonore::gfx::LookAndFeel_V4` draws from nine colours, with
+four built-in schemes: `getDarkColourScheme()`, `getMidnightColourScheme()`,
+`getGreyColourScheme()` and `getLightColourScheme()`.
 
 ## The preset bar
 

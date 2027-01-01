@@ -83,6 +83,9 @@ static void idle(sonore::host::HostedPlugin& plugin, int ms) {
   }
 }
 
+// The host's window, which holds the synth's editor and what it is enlarged by.
+static constexpr int kParentW = 1000, kParentH = 760;
+
 int main(int argc, char** argv) {
   std::printf("── hosted editors on x11 ──\n");
   if (argc < 2) return 2;
@@ -108,7 +111,7 @@ int main(int argc, char** argv) {
     uint32_t keptW = 0, keptH = 0;
     for (int round = 0; round < 3; ++round) {
       if (round == 2) check(plugin->setEditorScale(2.0), "told of a display at 200%");
-      const Window parent = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 900, 700, 0, 0, 0);
+      const Window parent = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, kParentW, kParentH, 0, 0, 0);
       XMapWindow(d, parent);
       XSync(d, 0);
       const bool opened = plugin->openEditor((void*) (uintptr_t) parent);
@@ -129,7 +132,7 @@ int main(int argc, char** argv) {
                (uint32_t) a.height == height;
       };
       std::printf("  ---- %ux%u ----\n", width, height);
-      check(sized && width > 100 && height > 100 && (round == 2 || (width <= 900 && height <= 700)) && drawn(),
+      check(sized && width > 100 && height > 100 && (round == 2 || (width <= kParentW && height <= kParentH)) && drawn(),
             "and says how big it is, which is how big its window is");
       if (round > 0)
         check(width == keptW * (uint32_t) round && height == keptH * (uint32_t) round,
@@ -140,7 +143,7 @@ int main(int argc, char** argv) {
         plugin->drainParameterEdits(edits);
         edits.clear();
         // Time, with the mouse still: a parameter the HOST moved is redrawn.
-        const auto before = picture(d, parent, 900, 700);
+        const auto before = picture(d, parent, kParentW, kParentH);
         plugin->setParameterValue(0, plugin->parameter(0).maxValue);
         std::vector<float> l(64), r(64);
         float* out[2] = {l.data(), r.data()};
@@ -148,9 +151,9 @@ int main(int argc, char** argv) {
         sonore::AudioBlock<float> block(out, 2, 64);
         plugin->process(block);
         idle(*plugin, 200);
-        check(!before.empty() && picture(d, parent, 900, 700) != before,
+        check(!before.empty() && picture(d, parent, kParentW, kParentH) != before,
               "a knob follows the host with the mouse still");
-        // Input, wherever the last slider is: that is the layout's business.
+        // Input, wherever a slider is: that is the layout's business.
         // From the bottom up and in small steps, which meets it before the
         // heading over it. A press on a heading folds what is under it, and a
         // sweep from the top on a slow machine folded everything away and then
@@ -164,13 +167,13 @@ int main(int argc, char** argv) {
           for (const auto& e : edits)
             if (e.kind == sonore::host::ParamEdit::Kind::kValue) moved = true;
         };
-        const int x = (int) width / 2;
-        for (int y = (int) height - 10; !moved && y > 20; y -= 8) {
-          mouse(d, child, ButtonPress, x, y);
-          for (int i = 1; i <= 4; ++i) mouse(d, child, MotionNotify, x + i * 5, y - i * 5);
-          mouse(d, child, ButtonRelease, x + 20, y - 20);
-          heard(15);
-        }
+        for (const int x : {(int) width / 2, (int) width / 4, (int) width * 3 / 4})
+          for (int y = (int) height - 10; !moved && y > 20; y -= 8) {
+            mouse(d, child, ButtonPress, x, y);
+            for (int i = 1; i <= 4; ++i) mouse(d, child, MotionNotify, x + i * 5, y - i * 5);
+            mouse(d, child, ButtonRelease, x + 20, y - 20);
+            heard(15);
+          }
         // A CLAP plugin that was playing a moment ago is asked a little later.
         for (int i = 0; !moved && i < 20; ++i) heard(50);
         check(moved, "and the host hears a drag");

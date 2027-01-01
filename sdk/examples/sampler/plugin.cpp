@@ -18,6 +18,8 @@
 // at all: an instrument whose demo requires the user to find a WAV first is an
 // instrument nobody evaluates.
 #define SONORE_NUM_PARAMS 4
+#define SONORE_UI_WIDTH 700
+#define SONORE_UI_HEIGHT 480
 
 #include <atomic>
 #include <memory>
@@ -31,6 +33,8 @@
 #include <sonore/sampler.h>
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
+
+#include "../feeds.h"
 
 namespace {
 
@@ -116,6 +120,7 @@ private:
 } // namespace
 
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   /** A sample and the memory behind it, owned as ONE object, so that handing
    *  the audio thread a different one is a single pointer swap.
    *
@@ -211,6 +216,7 @@ struct SonoreDsp {
     levelArrived = false; // it lands on the control in the next block
     lastAttack = lastRelease = -1.0f;
     lastTune = -1000.0f;
+    feeds.prepare(spec.sampleRate);
   }
 
   /** The built-in demo: a harmonic tone with an attack, a SUSTAIN LOOP and a
@@ -484,10 +490,17 @@ struct SonoreDsp {
       L[i] = left * gain;
       R[i] = right * gain;
     }
+    feeds.watch(ctx.midi);
+    feeds.push(io);
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"attack", "Attack", "s", 0.001f, 2.0f, 0.005f, 0, "Envelope"},
@@ -522,6 +535,11 @@ static const sonore::PluginDescriptor kDesc = {
 // drives this struct from two threads to prove the sample handover -- and it
 // says so with this macro. A real build never defines it.
 #if !defined(SONORE_EXAMPLE_DSP_ONLY)
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as
 

@@ -135,60 +135,83 @@ static const sonore::PluginDescriptor kDesc = {
     "distortion", // -> lv2:DistortionPlugin and friends per format
 };
 
-// The faceplate. This is the shape a GENERATED plugin ships: one self-contained
-// HTML document, bound to the parameters through `window.sonore`: the same
-// bridge, the same markup, as the studio preview.
+// The faceplate, as a web page rather than native controls: one self-contained
+// HTML document, bound to the parameters through `window.sonore`, the same
+// bridge and the same markup as the studio preview. It is drawn to match the
+// SDK's own look (gfx/lookandfeel_sonore.h), dark and light; the colours are
+// the variables at the top.
 #define SONORE_UI_WIDTH 620
 #define SONORE_UI_HEIGHT 300
 #define SONORE_UI_HTML                                                                     \
-  R"HTML(<!doctype html><html><head><meta charset="utf-8"><style>
-  :root{--bg:#12100c;--panel:#1c1913;--edge:#2e2a20;--ink:#e8dcc4;--dim:#9c8f76;--hot:#d8a24a}
+  R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+  :root{--bg:#050507;--card:#0d0d11;--line:#212127;--ink:#fff;--dim:#a1a1aa;--accent:#6e8bff;--glow:#56c2ff;
+        --rest:rgba(255,255,255,.09);--top:#26262c;--low:#111115;--rim:rgba(255,255,255,.2);--shade:rgba(0,0,0,.7)}
+  .light{--bg:#f4f4f7;--card:#fbfbfd;--line:#dcdce3;--ink:#1c1c1f;--dim:#62626b;--accent:#4f6bf0;--glow:#1e9beb;
+         --rest:rgba(0,0,0,.1);--top:#fff;--low:#e9e9ee;--rim:#b4b4be;--shade:rgba(20,20,40,.18)}
   *{box-sizing:border-box}
-  body{margin:0;height:100vh;background:radial-gradient(120% 100% at 50% 0%,#1e1a13,#0b0a08);
-       color:var(--ink);font:13px/1.4 "Segoe UI",system-ui,sans-serif;
-       display:flex;align-items:center;justify-content:center;user-select:none}
-  .unit{width:100%;max-width:600px;background:linear-gradient(180deg,#221e17,#15120d);
-        border:1px solid var(--edge);border-radius:10px;padding:18px 22px;
-        box-shadow:0 18px 40px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.05)}
-  header{display:flex;align-items:baseline;justify-content:space-between;
-         border-bottom:1px solid var(--edge);padding-bottom:10px;margin-bottom:16px}
-  h1{margin:0;font-size:17px;letter-spacing:.14em;text-transform:uppercase;color:var(--hot)}
-  .sub{font-size:10px;letter-spacing:.2em;color:var(--dim);text-transform:uppercase}
-  .row{display:flex;gap:18px;align-items:flex-end}
+  body{margin:0;height:100vh;padding:14px 18px 18px;display:flex;flex-direction:column;gap:12px;overflow:hidden;
+       background:var(--bg);color:var(--ink);font:13px/1.4 "Segoe UI",system-ui,sans-serif;user-select:none}
+  header{display:flex;align-items:center;justify-content:space-between}
+  h1{margin:0;font-size:18px;font-weight:400}
+  button{height:26px;width:72px;border:1px solid var(--line);border-radius:7px;font:inherit;color:inherit;
+         background:linear-gradient(var(--top),var(--low));box-shadow:0 1px 3px var(--shade)}
+  .light button{border-color:var(--accent)}
+  .card{flex:1;display:flex;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px}
   .knob{flex:1;text-align:center}
-  .dial{width:64px;height:64px;margin:0 auto;border-radius:50%;position:relative;cursor:ns-resize;
-        background:conic-gradient(from 220deg,#3a3125,#0f0d0a 60%);
-        border:1px solid #3d3629;box-shadow:0 4px 10px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.07)}
-  .dial i{position:absolute;left:50%;top:6px;width:2px;height:22px;background:var(--hot);
-          transform-origin:50% 26px;border-radius:1px;margin-left:-1px}
-  .name{margin-top:9px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
-  .val{font-size:12px;font-variant-numeric:tabular-nums;color:var(--ink);margin-top:2px}
-  .meter{width:64px;height:6px;margin:0 auto;background:#0d0b08;border:1px solid #322c22;
-         border-radius:3px;overflow:hidden}
-  .meter>span{display:block;height:100%;width:0%;background:linear-gradient(90deg,#6a8f4a,#d8a24a,#c04b32)}
+  .dial{position:relative;width:84px;height:84px;margin:6px auto;border-radius:50%;cursor:ns-resize;touch-action:none}
+  .dial svg{position:absolute;inset:0}
+  .dial path{fill:none;stroke:var(--rest);stroke-width:3;stroke-linecap:round}
+  .dial path+path{stroke:var(--accent)}
+  .cap{position:absolute;inset:10px;border-radius:50%;border:1px solid var(--rim);
+       background:radial-gradient(circle at 50% 35%,var(--top),var(--low));box-shadow:0 2px 5px var(--shade)}
+  .cap i{position:absolute;left:50%;top:8px;width:2.5px;height:15px;margin-left:-1.25px;border-radius:2px;
+         background:var(--ink);transform-origin:50% 23px}
+  :focus{outline:none} :focus-visible{outline:1.5px solid var(--accent);outline-offset:2px}
+  .meter{height:14px;position:relative;
+         background:linear-gradient(90deg,var(--accent) 35%,var(--glow) 75%,var(--ink))}
+  .meter span{position:absolute;inset:0 0 0 auto;width:100%;background:var(--bg)}
+  .meter span::before{content:"";position:absolute;inset:0;background:var(--rest)}
+  .meter::after{content:"";position:absolute;inset:0;
+                background:repeating-linear-gradient(90deg,transparent 0 3px,var(--bg) 3px 4px)}
   </style></head><body>
-  <div class="unit">
-    <header><h1>Saturator</h1><span class="sub">Sonorie &middot; oversampled</span></header>
-    <div class="row" id="row"></div>
-    <div style="margin-top:16px"><div class="meter"><span id="lvl"></span></div></div>
-  </div>
+  <header><h1>Sonore Saturator</h1><button id="light" aria-pressed="false">Light</button></header>
+  <div class="card" id="row"></div>
+  <div class="meter" aria-hidden="true"><span id="off"></span></div>
   <script>
+  document.getElementById('light').onclick = function () {
+    this.setAttribute('aria-pressed', document.documentElement.classList.toggle('light'));
+  };
   window.addEventListener('sonore:ready', function () {
     var row = document.getElementById('row');
+    // Three quarters of a circle, as long as 100 to the dash pattern below.
+    var arc = '<path pathLength="100" d="M14.4 69.6A39 39 0 1 1 69.6 69.6"/>';
     sonore.params.forEach(function (p, i) {
       var wrap = document.createElement('div'); wrap.className = 'knob';
-      var dial = document.createElement('div'); dial.className = 'dial';
-      var pointer = document.createElement('i'); dial.appendChild(pointer);
-      var name = document.createElement('div'); name.className = 'name'; name.textContent = p.label;
-      var val = document.createElement('div'); val.className = 'val';
-      wrap.appendChild(dial); wrap.appendChild(name); wrap.appendChild(val);
+      wrap.innerHTML = '<div class="name"></div><div class="dial" tabindex="0" role="slider"><svg viewBox="0 0 84 84">' +
+                       arc + arc + '</svg><div class="cap"><i></i></div></div><div class="val"></div>';
       row.appendChild(wrap);
+      var dial = wrap.querySelector('.dial'), value = wrap.querySelectorAll('path')[1];
+      var pointer = wrap.querySelector('i'), val = wrap.querySelector('.val');
+      wrap.querySelector('.name').textContent = p.label;
+      dial.setAttribute('aria-label', p.label);
+      dial.setAttribute('aria-valuemin', p.min);
+      dial.setAttribute('aria-valuemax', p.max);
 
-      var norm = function (v) { return (v - p.min) / (p.max - p.min); };
       var show = function (v) {
-        pointer.style.transform = 'rotate(' + (-140 + norm(v) * 280) + 'deg)';
+        var at = (v - p.min) / (p.max - p.min);
+        pointer.style.transform = 'rotate(' + (-135 + at * 270) + 'deg)';
+        value.style.strokeDasharray = at * 100 + ' 200';
+        value.style.visibility = at > 0 ? 'visible' : 'hidden'; // a round cap is a dot at nothing
         val.textContent = sonore.format(i, v); // same text the host shows
+        dial.setAttribute('aria-valuenow', v);
+        dial.setAttribute('aria-valuetext', val.textContent);
       };
+      var put = function (v) {
+        v = Math.max(p.min, Math.min(p.max, v));
+        sonore.set(i, v); show(v);
+      };
+      // One edit of its own, which the host records as one: a key, a reset.
+      var step = function (v) { sonore.begin(i); put(v); sonore.end(i); };
       show(p.value);
 
       // Vertical drag, the hardware convention. Shift = fine.
@@ -199,11 +222,9 @@ static const sonore::PluginDescriptor kDesc = {
       });
       dial.addEventListener('pointermove', function (e) {
         if (!dragging) return;
-        var span = p.max - p.min;
-        var step = span / (e.shiftKey ? 900 : 180);
-        var next = Math.max(p.min, Math.min(p.max, sonore.get(i) + (lastY - e.clientY) * step));
+        var travel = (p.max - p.min) / (e.shiftKey ? 900 : 180);
+        put(sonore.get(i) + (lastY - e.clientY) * travel);
         lastY = e.clientY;
-        sonore.set(i, next); show(next);
       });
       var release = function (e) {
         if (!dragging) return;
@@ -212,7 +233,13 @@ static const sonore::PluginDescriptor kDesc = {
       };
       dial.addEventListener('pointerup', release);
       dial.addEventListener('pointercancel', release);
-      dial.addEventListener('dblclick', function () { sonore.set(i, p.default); show(p.default); });
+      dial.addEventListener('dblclick', function () { step(p.default); });
+      dial.addEventListener('keydown', function (e) {
+        var way = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.key];
+        if (!way) return;
+        e.preventDefault();
+        step(sonore.get(i) + way * (p.max - p.min) / 100);
+      });
 
       // (values, index, value), as the bridge calls it. Read as (index,
       // value), j was the values object and never i: no knob here moved when
@@ -220,8 +247,8 @@ static const sonore::PluginDescriptor kDesc = {
       sonore.on(function (values, j, v) { if (j === i) show(v); });
     });
 
-    var lvl = document.getElementById('lvl');
-    sonore.onLevel(function (level) { lvl.style.width = Math.min(100, level * 100) + '%'; });
+    var off = document.getElementById('off');
+    sonore.onLevel(function (level) { off.style.width = 100 - Math.min(100, level * 100) + '%'; });
   });
   </script></body></html>)HTML"
 

@@ -196,6 +196,7 @@ Compiling is not finished. Before calling a plugin done:
 
 - `sdk/README.md`: the full documentation.
 - `sdk/docs/guides/coding-agents.md`: Coding agents
+- `sdk/docs/guides/components.md`: Components
 - `sdk/docs/guides/getting-started.md`: Getting started
 - `sdk/docs/guides/hosting.md`: Hosting plugins
 - `sdk/docs/guides/midi-and-mpe.md`: MIDI and MPE
