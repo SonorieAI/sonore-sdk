@@ -201,6 +201,7 @@ styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
   modulation wheel's too),
 - images: PNG, JPEG, GIF, and SVG through `sonore::gfx::Drawable`,
 - layout helpers: `sonore::gfx::FlexBox` and `sonore::gfx::Grid`,
+- a level meter, `sonore::gfx::LevelMeter` in `gfx/level_meter.h`,
 - audio displays in `gfx/audio_display.h`: `sonore::gfx::AudioVisualiser` (a
   scope), `sonore::gfx::WaveformView` (a recording with a playhead) and
   `sonore::gfx::SpectrumView` (an analyzer).
@@ -211,6 +212,55 @@ Each header's comment says what it is for, and the
 A `ComboBox` opens its list through the editor: set
 `box.onOpenMenu = [this](gfx::ComboBox& b) { openComboMenu(b); };`, and the
 window drops it down as a real menu.
+
+## Choosing a look
+
+Every control is drawn by a `LookAndFeel`, and everything inside a component
+inherits the one set on it. Until you set one, that is `LookAndFeel_Sonore`, the
+look of the controls on sonore.dev, in its dark scheme. For the light one:
+
+```cpp
+// In the editor: a member, declared before the controls that use it.
+gfx::LookAndFeel_Sonore look_{gfx::LookAndFeel_Sonore::Light};
+
+// In its constructor:
+setLookAndFeel(&look_);
+```
+
+`look_.setScheme(...)` switches it while the editor is open; repaint the editor
+after. Paint the editor's ground with `lookAndFeel().background()` and it
+follows.
+
+For your own colour, subclass it and override `accent()` and `glow()`. For your
+own knob, override `drawRotarySlider`. The same goes for every other control.
+`LookAndFeel_V1` to `LookAndFeel_V4` are four classic looks, and a plain
+`LookAndFeel` is the one 1.0 had.
+
+## Showing the level
+
+`LevelMeter` draws one bar per channel from the peaks a `sonore::LevelFeed`
+carries out of `process()`:
+
+```cpp
+// In SonoreDsp: a member, and the end of process() feeds it.
+sonore::LevelFeed level;
+// ...
+const float* ch[2] = {io.getChannelPointer(0),
+                      io.getNumChannels() > 1 ? io.getChannelPointer(1) : nullptr};
+level.push(ch, 2, (uint32_t) io.getNumSamples());
+
+// In the editor: gfx::LevelMeter meter_; then, in the constructor:
+meter_.setFeed(&dsp.level);
+addChild(&meter_);
+
+// And in editorTick(double now):
+meter_.update(now - last_);  // double last_ = 0.0; is a member
+last_ = now;
+```
+
+A bar rises at once and falls 24 dB a second (`setFallRate`), its highest level
+stays marked (`setPeakHold`), and a channel that reached full scale keeps its
+clip light on until the meter is clicked. Each meter needs a feed of its own.
 
 ## Showing the spectrum
 

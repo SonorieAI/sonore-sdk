@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 300 headers, 854 public types.
+not have. 303 headers, 857 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -73,7 +73,7 @@ static const sonore::PluginDescriptor kDesc = {
 - **Rebuild filter coefficients only when a control moved.** Recomputing a biquad or a ladder every block costs more than the filter does. Keep the last value and compare, as the examples do.
 - **Big objects are members, never locals.** `FdnReverb<>` is about 1.1 MB, `StereoDelay<>` about 1.5 MB, `Convolver<256,32>` about 140 KB. Emscripten's default stack is 64 KB, so one of these as a local variable crashes the browser build while the native one looks fine.
 - **Parameters are plain values, in the order of the table.** `p[0]` is the first row of `kParamTable`. Not normalised: if the row says -24 to 12 dB, `p[0]` is decibels. The wrappers convert to and from each format's own convention.
-- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
+- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads a `LevelFeed`, an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
 - **A page's files ship in a folder compiled into the plugin.** `sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and `UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own origin on every backend, so `import * as THREE from "./three.module.js"` and a loader fetching `studio.hdr` work by relative URL. A file the folder lacks is a 404. Put everything the page needs in it: a script from a CDN does load, fails when the user is offline, and runs with the plugin's controls in its hands. The page itself can be the folder's too; a page in `SONORE_UI_HTML` has to be cut into several adjacent raw strings past 16 KB for MSVC.
 
 ## Building
@@ -178,6 +178,7 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [ladspa_abi.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/ladspa_abi.h): the LADSPA binary interface, declared from the specification
 - [lame_encoder.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/lame_encoder.h): MP3 out, through the user's own LAME
 - [leak_detector.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/leak_detector.h): a count of live objects per class, reported at exit if any
+- [level_feed.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/level_feed.h): The level of each channel, handed from the audio thread to a meter
 - [license.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/license.h): dependency-free offline licence verification
 - [license_runtime.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/license_runtime.h): Sonorie licensing RUNTIME -- the platform half of license.h
 - [limiting.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/limiting.h): the true-peak limiter
@@ -329,8 +330,10 @@ built binaries as a host, and compiles the same DSP to WebAssembly.
 - [jpeg.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/jpeg.h): JPEG, into the same premultiplied RGBA a Bitmap holds -- and back out
 - [key_mapping_editor.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/key_mapping_editor.h): KeyMappingEditorComponent: letting the user choose the keys
 - [layout.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/layout.h): FlexBox and Grid: two ways to place things without arithmetic in resized()
+- [level_meter.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/level_meter.h): A level meter: one bar per channel, in decibels
 - [line_break.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/line_break.h): Where a line of text may end: the Unicode Line Breaking Algorithm (UAX #14)
 - [lookandfeel.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/lookandfeel.h): LookAndFeel: where a widget's appearance lives, separately from what it does
+- [lookandfeel_sonore.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/lookandfeel_sonore.h): The Sonore look: the controls on sonore.dev, and what a control looks like
 - [lookandfeel_versions.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/lookandfeel_versions.h): LookAndFeel_V1, V2, V3 and V4: the reference's four generations of default
 - [maths3d.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/maths3d.h): Three-dimensional vectors, 4x4 matrices, quaternions, and an arcball that
 - [menu_bar.h](https://github.com/SonorieAI/sonore-sdk/blob/main/sdk/include/sonore/gfx/menu_bar.h): A menu bar, and the same menus as a list for a narrow editor

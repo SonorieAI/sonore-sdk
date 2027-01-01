@@ -7,7 +7,7 @@
 
 This file exists for language models and coding agents. It is generated from the
 headers by `scripts/llms-txt.mjs`, so it cannot describe an API the code does
-not have. 300 headers, 854 public types.
+not have. 303 headers, 857 public types.
 
 Two things are worth knowing before writing any code against it. Every claim in
 this repository has a measurement behind it in `sdk/tests`, so if you are
@@ -73,7 +73,7 @@ static const sonore::PluginDescriptor kDesc = {
 - **Rebuild filter coefficients only when a control moved.** Recomputing a biquad or a ladder every block costs more than the filter does. Keep the last value and compare, as the examples do.
 - **Big objects are members, never locals.** `FdnReverb<>` is about 1.1 MB, `StereoDelay<>` about 1.5 MB, `Convolver<256,32>` about 140 KB. Emscripten's default stack is 64 KB, so one of these as a local variable crashes the browser build while the native one looks fine.
 - **Parameters are plain values, in the order of the table.** `p[0]` is the first row of `kParamTable`. Not normalised: if the row says -24 to 12 dB, `p[0]` is decibels. The wrappers convert to and from each format's own convention.
-- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
+- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads a `LevelFeed`, an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
 - **A page's files ship in a folder compiled into the plugin.** `sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and `UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own origin on every backend, so `import * as THREE from "./three.module.js"` and a loader fetching `studio.hdr` work by relative URL. A file the folder lacks is a 404. Put everything the page needs in it: a script from a CDN does load, fails when the user is offline, and runs with the plugin's controls in its hands. The page itself can be the folder's too; a page in `SONORE_UI_HTML` has to be cut into several adjacent raw strings past 16 KB for MSVC.
 
 ## Building
@@ -1010,6 +1010,14 @@ FlexBox and Grid: two ways to place things without arithmetic in resized()
 
 Margin, FlexItem, FlexBox, TrackSize, GridItem, Grid
 
+### level_meter.h
+
+A level meter: one bar per channel, in decibels
+
+`sdk/include/sonore/gfx/level_meter.h`
+
+LevelMeter
+
 ### line_break.h
 
 Where a line of text may end: the Unicode Line Breaking Algorithm (UAX #14)
@@ -1025,6 +1033,14 @@ LookAndFeel: where a widget's appearance lives, separately from what it does
 `sdk/include/sonore/gfx/lookandfeel.h`
 
 WidgetState, LookAndFeel
+
+### lookandfeel_sonore.h
+
+The Sonore look: the controls on sonore.dev, and what a control looks like
+
+`sdk/include/sonore/gfx/lookandfeel_sonore.h`
+
+LookAndFeel_Sonore
 
 ### lookandfeel_versions.h
 
@@ -1657,6 +1673,14 @@ a count of live objects per class, reported at exit if any
 `sdk/include/sonore/leak_detector.h`
 
 LeakedObjectDetector
+
+### level_feed.h
+
+The level of each channel, handed from the audio thread to a meter
+
+`sdk/include/sonore/level_feed.h`
+
+LevelFeed
 
 ### license.h
 

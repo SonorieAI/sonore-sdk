@@ -7,6 +7,14 @@ later major will remove. Each release has a section here, newest first, and
 
 ## Unreleased
 
+### Native editor
+
+- **Look:** Native editors have a new default look, `LookAndFeel_Sonore` (`gfx/lookandfeel_sonore.h`): the controls on sonore.dev, lit from above, with blue for values. It comes dark, which is the default, and light: `LookAndFeel_Sonore(LookAndFeel_Sonore::Light)`. An editor that sets a look of its own does not change. To keep the look 1.0 had, give the editor a plain `LookAndFeel` with `setLookAndFeel`. Override `accent()` and `glow()` for another colour.
+- **Look:** In the new look a `CodeEditorComponent` that was given no colours takes the look's, dark or light. It was a white page in every look.
+- **Look:** On a light look, the preset bar is a light strip instead of a grey one, and the reason a preset name was refused is a darker red that can be read there.
+- `LookAndFeel::listBackground()` is the colour the rows of a `ListBox` lie on.
+- `LevelMeter` (`gfx/level_meter.h`), a level meter with one bar per channel: it rises at once, falls at a fixed rate, holds its highest level, and keeps a clip light on until it is clicked. `LevelFeed` (`level_feed.h`) carries the peaks from `process()`. Every look draws it.
+
 ### Coding agents
 
 - The skill and the MCP server install together, as one plugin for Claude Code and Codex that can update itself to each release: `claude plugin marketplace add SonorieAI/sonore-sdk`, then `claude plugin install sonore-sdk@sonorie`, or the same with `codex plugin marketplace add` and `codex plugin add`. The guide "Coding agents" has the rest.

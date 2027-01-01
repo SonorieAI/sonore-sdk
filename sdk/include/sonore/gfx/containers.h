@@ -185,7 +185,7 @@ public:
   void paint(Graphics& g) override {
     LookAndFeel& lf = lookAndFeel();
     const Rect area = localBounds();
-    g.setColour(lf.background().darkened(0.02f));
+    g.setColour(lf.listBackground());
     g.fillRect(area);
     if (!drawRow) return;
     // A model that shrank under a scrolled list left the scroll past its end,

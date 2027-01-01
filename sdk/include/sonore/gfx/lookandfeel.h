@@ -17,9 +17,14 @@
 //
 // ── The defaults are meant to be shipped, not replaced ──────────────────────
 //
-// A generated plugin whose author says nothing about appearance gets this,
-// and it has to look deliberate. A default that looked like a placeholder
-// would mean every plugin needed a designer before it could be released.
+// A plugin whose author says nothing about appearance gets the Sonore look
+// (lookandfeel_sonore.h, which this header brings in), and it has to look
+// deliberate. A default that looked like a placeholder would mean every plugin
+// needed a designer before it could be released.
+//
+// The class below draws a plainer one, the default of 1.0. It is what a look
+// of your own starts from, and a plain LookAndFeel handed to setLookAndFeel
+// keeps a 1.0 editor as it was.
 #pragma once
 
 #include <string>
@@ -53,7 +58,8 @@ struct WidgetState {
  * it. Widgets keep a raw pointer and do not own it, so it must outlive every
  * widget it was given to (a member of the editor, declared before its
  * widgets, is the usual place). The draw calls run during paint, on the
- * message thread. Without one, a widget uses defaultLookAndFeel().
+ * message thread. Without one, a widget uses defaultLookAndFeel(), which is
+ * LookAndFeel_Sonore.
  */
 class LookAndFeel {
 public:
@@ -74,6 +80,8 @@ public:
   /** The colour of the value and of attention: a knob's arc and a slider's
    *  fill, a toggled button, the focus ring, the caret, selections. */
   virtual Colour accent() const { return palette::accent(); }
+  /** What the rows of a ListBox lie on. */
+  virtual Colour listBackground() const { return background().darkened(0.02f); }
 
   /**
    * The ring around whatever has the keyboard.
@@ -379,6 +387,42 @@ public:
       g.setColour(Colour::fromRGB(0x8A94A0));
       const float w = key.w * 0.34f;
       g.fillRect(Rect(key.centre().x - w * 0.5f, key.bottom() - 5.0f, w, 2.0f));
+    }
+  }
+
+  /** Whether a keyboard paints its held keys after the others of their colour.
+   *  False unless a look lights a held key past its own edges: drawn in order,
+   *  the next key would cover half of that light. */
+  virtual bool drawsHeldMidiKeysLast() const { return false; }
+
+  /**
+   * One bar of a level meter. `level` and `held`, its marked peak, are 0..1
+   * along the bar -- from the bottom when `vertical`, else from the left --
+   * and a `held` of 0 marks nothing. `clipped` is the light that stays on
+   * after an over.
+   */
+  virtual void drawLevelMeter(Graphics& g, const Rect& area, float level, float held, bool clipped,
+                              bool vertical, const WidgetState& st) {
+    if (area.isEmpty()) return;
+    const float v = clamp01(level), h = clamp01(held);
+    g.setColour(outline().withMultipliedAlpha(0.6f));
+    g.fillRect(area);
+    const float length = vertical ? area.h : area.w;
+    const auto part = [&](float from, float size) {
+      return vertical ? Rect(area.x, area.bottom() - from - size, area.w, size)
+                      : Rect(area.x + from, area.y, size, area.h);
+    };
+    if (v > 0.0f) {
+      g.setColour(st.enabled ? accent() : dimText());
+      g.fillRect(part(0.0f, length * v));
+    }
+    if (h > 0.0f) {
+      g.setColour(text());
+      g.fillRect(part((std::max)(0.0f, length * h - 1.5f), 1.5f));
+    }
+    if (clipped) {
+      g.setColour(palette::warning());
+      g.fillRect(part((std::max)(0.0f, length - 4.0f), (std::min)(4.0f, length)));
     }
   }
 
@@ -979,11 +1023,13 @@ public:
     g.strokePath(chevron, StrokeStyle{1.6f, LineJoin::Round, LineCap::Round});
   }
 
-  /** The one instance a component uses when nobody gave it another. */
-  static LookAndFeel& defaultLookAndFeel() {
-    static LookAndFeel instance;
-    return instance;
-  }
+  /** Whether a CodeEditorComponent that was given no colours takes this look's
+   *  instead of its own white page. */
+  virtual bool coloursCodeEditors() const { return false; }
+
+  /** The one instance a component uses when nobody gave it another: a dark
+   *  LookAndFeel_Sonore. */
+  static LookAndFeel& defaultLookAndFeel(); // in lookandfeel_sonore.h
 
 protected:
   /** `v` held to 0..1. */
@@ -995,3 +1041,7 @@ protected:
 
 } // namespace gfx
 } // namespace sonore
+
+// Last, because it derives from the class above: the look defaultLookAndFeel()
+// hands out.
+#include "lookandfeel_sonore.h"

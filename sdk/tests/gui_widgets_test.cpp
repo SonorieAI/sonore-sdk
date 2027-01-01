@@ -1018,7 +1018,7 @@ void testSidePanel() {
     Bitmap bmp = render(root, Colour(200, 200, 200));
     const Colour dim = pixel(bmp, {450.0f, 300.0f});
     check(std::abs((int) dim.r - (200 * 155 / 255)) <= 3, "fully open, the editor is dimmed by 100/255");
-    check(sameColour(pixel(bmp, {100.0f, 15.0f}), palette::panel(), 6), "the title bar is drawn");
+    check(sameColour(pixel(bmp, {100.0f, 15.0f}), side.lookAndFeel().panel(), 6), "the title bar is drawn");
   }
   check(!side.tick(10.3), "a still drawer reports no movement");
 
