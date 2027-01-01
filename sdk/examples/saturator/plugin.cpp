@@ -149,7 +149,8 @@ static const sonore::PluginDescriptor kDesc = {
   .light{--bg:#f4f4f7;--card:#fbfbfd;--line:#dcdce3;--ink:#1c1c1f;--dim:#62626b;--accent:#4f6bf0;--glow:#1e9beb;
          --rest:rgba(0,0,0,.1);--top:#fff;--low:#e9e9ee;--rim:#b4b4be;--shade:rgba(20,20,40,.18)}
   *{box-sizing:border-box}
-  body{margin:0;height:100vh;padding:14px 18px 18px;display:flex;flex-direction:column;gap:12px;overflow:hidden;
+  /* A border and not padding: in a plugin window the page reaches the frame, so the body's padding is taken off. */
+  body{margin:0;height:100vh;border:solid var(--bg);border-width:14px 18px 18px;display:flex;flex-direction:column;gap:12px;overflow:hidden;
        background:var(--bg);color:var(--ink);font:13px/1.4 "Segoe UI",system-ui,sans-serif;user-select:none}
   header{display:flex;align-items:center;justify-content:space-between}
   h1{margin:0;font-size:18px;font-weight:400}
