@@ -25,7 +25,9 @@ API reference generated from the headers' own comments.
    validators, a real DAW.
 9. [Platforms and formats](guides/platforms-and-formats.md) -- what runs where,
    and what is not available.
-10. [Versions and compatibility](guides/versions.md) -- what a version number
+10. [Coding agents](guides/coding-agents.md) -- the plugin, the skill and the MCP
+    server that let an agent look the API up.
+11. [Versions and compatibility](guides/versions.md) -- what a version number
     promises.
 
 The SDK's [README](../README.md) is the long version: what is in it, building,
