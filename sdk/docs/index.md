@@ -13,21 +13,23 @@ API reference generated from the headers' own comments.
    `StateBag`, the APVTS shape, and keeping old sessions loading.
 3. [The native editor](guides/native-editor.md) -- `createEditor`, widgets and
    attachments, `LookAndFeel`, the preset bar.
-4. [The web editor](guides/web-editor.md) -- a page as the plugin's face, and
+4. [Components](guides/components.md) -- every control: what it looks like and
+   the code that makes it.
+5. [The web editor](guides/web-editor.md) -- a page as the plugin's face, and
    the `window.sonore` bridge.
-5. [Presets](guides/presets.md) -- factory presets in the binary, the user's
+6. [Presets](guides/presets.md) -- factory presets in the binary, the user's
    own in a folder.
-6. [MIDI and MPE](guides/midi-and-mpe.md) -- instruments, voices, per-note
+7. [MIDI and MPE](guides/midi-and-mpe.md) -- instruments, voices, per-note
    expression, MIDI out.
-7. [Hosting plugins](guides/hosting.md) -- scanning, the scan cache, loading
+8. [Hosting plugins](guides/hosting.md) -- scanning, the scan cache, loading
    and running other people's plugins.
-8. [Testing your plugin](guides/testing.md) -- the self-checks, unit tests, the
+9. [Testing your plugin](guides/testing.md) -- the self-checks, unit tests, the
    validators, a real DAW.
-9. [Platforms and formats](guides/platforms-and-formats.md) -- what runs where,
-   and what is not available.
-10. [Coding agents](guides/coding-agents.md) -- the plugin, the skill and the MCP
+10. [Platforms and formats](guides/platforms-and-formats.md) -- what runs where,
+    and what is not available.
+11. [Coding agents](guides/coding-agents.md) -- the plugin, the skill and the MCP
     server that let an agent look the API up.
-11. [Versions and compatibility](guides/versions.md) -- what a version number
+12. [Versions and compatibility](guides/versions.md) -- what a version number
     promises.
 
 The SDK's [README](../README.md) is the long version: what is in it, building,
@@ -71,8 +73,9 @@ HTML as an artifact.
 ## The code in the guides is compiled
 
 Every C++ block in a guide that starts with `// test-run` or `// test-compile`
-is extracted by `sdk/tests/doc_snippets.cmake` and built with the SDK's tests.
-A block that is a plugin is built as a CLAP and as a standalone application, and
-`// test-run` runs the standalone's `--verify` on it; a block with a main
-function is built as a program, and `// test-run` runs it. So a guide whose code stops
-compiling fails the build, not the reader.
+is extracted by `sdk/tests/doc_snippets.cmake` and built with the SDK's tests, and
+so is the plugin in the repository's README. A block that is a plugin is built as
+a CLAP and as a standalone application, and `// test-run` runs the standalone's
+`--verify` on it; a block with a main function is built as a program, and
+`// test-run` runs it. So a guide whose code stops compiling fails the build, not
+the reader.

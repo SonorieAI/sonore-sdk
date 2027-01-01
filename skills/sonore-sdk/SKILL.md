@@ -54,7 +54,7 @@ method you have not seen in this SDK:
   describes. When that is not the SDK the project builds with, pass the
   project's folder as `project`.
 - **Without it**, read `llms-full.txt` at the SDK root for the classes and
-  structs: every one in every header (300 headers, 854
+  structs: every one in every header (303 headers, 857
   types), so a class that is not in it does not exist. Functions, methods and
   aliases of anything but a listed class are not listed there; search the
   headers for those before deciding one is missing.
@@ -134,7 +134,7 @@ static const sonore::PluginDescriptor kDesc = {
 - **Rebuild filter coefficients only when a control moved.** Recomputing a biquad or a ladder every block costs more than the filter does. Keep the last value and compare, as the examples do.
 - **Big objects are members, never locals.** `FdnReverb<>` is about 1.1 MB, `StereoDelay<>` about 1.5 MB, `Convolver<256,32>` about 140 KB. Emscripten's default stack is 64 KB, so one of these as a local variable crashes the browser build while the native one looks fine.
 - **Parameters are plain values, in the order of the table.** `p[0]` is the first row of `kParamTable`. Not normalised: if the row says -24 to 12 dB, `p[0]` is decibels. The wrappers convert to and from each format's own convention.
-- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
+- **A meter or an analyzer shows what the plugin measured.** A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the bridge; a native editor reads a `LevelFeed`, an `AudioScopeBuffer` or a `SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring `float gainReduction() const`, in positive dB. A display animated with random numbers looks alive and tells the user nothing.
 - **A page's files ship in a folder compiled into the plugin.** `sonore_add_ui(target DIR ui ENTRY index.html)` (or `UI_DIR` and `UI_ENTRY` on `sonore_add_plugin`) serves the folder at the page's own origin on every backend, so `import * as THREE from "./three.module.js"` and a loader fetching `studio.hdr` work by relative URL. A file the folder lacks is a 404. Put everything the page needs in it: a script from a CDN does load, fails when the user is offline, and runs with the plugin's controls in its hands. The page itself can be the folder's too; a page in `SONORE_UI_HTML` has to be cut into several adjacent raw strings past 16 KB for MSVC.
 
 ## Building
@@ -196,6 +196,7 @@ Compiling is not finished. Before calling a plugin done:
 
 - `sdk/README.md`: the full documentation.
 - `sdk/docs/guides/coding-agents.md`: Coding agents
+- `sdk/docs/guides/components.md`: Components
 - `sdk/docs/guides/getting-started.md`: Getting started
 - `sdk/docs/guides/hosting.md`: Hosting plugins
 - `sdk/docs/guides/midi-and-mpe.md`: MIDI and MPE

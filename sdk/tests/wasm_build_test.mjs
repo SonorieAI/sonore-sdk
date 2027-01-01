@@ -95,6 +95,7 @@ function buildWasm(name, sourcePath, extraFlags = []) {
       "-sSTANDALONE_WASM=1", "-sERROR_ON_UNDEFINED_SYMBOLS=1",
       "-sEXPORTED_FUNCTIONS=" + exports.join(","),
       `-I${join(sdk, "include")}`,
+      `-I${dirname(sourcePath)}`, // the copy above is not beside what it includes
       "-fno-exceptions", "-fno-rtti",
       ...extraFlags,
     ],

@@ -530,7 +530,9 @@ int main(int argc, char** argv) {
 
       // Automation. The value must be there on the NEXT block, not this one:
       // the host queues it as an event, which is the only race-free way.
-      const double target = p.minValue + (p.maxValue - p.minValue) * 0.75;
+      // A switch or a choice has no value between two steps, and goes to one.
+      double target = p.minValue + (p.maxValue - p.minValue) * 0.75;
+      if (p.stepped) target = std::round(target);
       plugin->setParameterValue(0, target);
       sonore::AudioBlock<float> io(channels, 2, 256);
       plugin->process(io, nullptr);

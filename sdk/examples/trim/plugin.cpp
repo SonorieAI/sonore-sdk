@@ -6,10 +6,15 @@
 // speaker arrangements, AU via SupportedNumChannels. The DSP loops over
 // block.getNumChannels() instead of assuming two; that is the whole contract.
 #define SONORE_NUM_PARAMS 2
+#define SONORE_UI_WIDTH 520
+#define SONORE_UI_HEIGHT 360
 
 #include <sonore/dsp.h>
 
+#include "../feeds.h"
+
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   sonore::Smooth gainSm;
   // Put on the controls in the first block after a (re)start, rather than
   // gliding to them from unity: a host prepares or resets at every start of
@@ -20,6 +25,7 @@ struct SonoreDsp {
     gainSm.setup((float) spec.sampleRate, 10.0f);
     gainSm.snap(1.0f);
     arrived = false;
+    feeds.prepare(spec.sampleRate);
   }
 
   // Written over the SAMPLE TYPE, which is all it takes to earn genuine
@@ -41,10 +47,16 @@ struct SonoreDsp {
       const Sample g = (Sample) (gainSm.next(gainTarget)) * phase;
       for (size_t c = 0; c < nch; ++c) io.getChannelPointer(c)[i] *= g;
     }
+    feeds.push(io);
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"gain", "Gain", "dB", -60.0f, 12.0f, 0.0f, 0},
@@ -69,5 +81,10 @@ static const sonore::PluginDescriptor kDesc = {
     1,         // minChannels: happily mono
     8,         // maxChannels: up to 7.1
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as

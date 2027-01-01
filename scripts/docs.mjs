@@ -90,7 +90,7 @@ const AREAS = [
       "dynamic_eq.h", "limiting.h", "plate.h", "screamer.h", "filter_design.h", "random.h", "simd.h",
       "aligned_block.h", "fast_math.h", "denormals.h", "interpolation.h", "phase.h", "polynomial.h", "matrix.h",
       "special.h", "statistics.h", "channel_matrix.h", "sampler.h", "impulse.h", "convolution.h", "scope_buffer.h",
-      "spectrum_feed.h", "load.h",
+      "spectrum_feed.h", "level_feed.h", "load.h",
     ],
   },
   {
@@ -115,7 +115,7 @@ const AREAS = [
     id: "gui_native",
     title: "Native GUI",
     brief: "The SDK-drawn interface: components, widgets, LookAndFeel, text, images, windows, the plugin editor.",
-    guides: ["native-editor.md"],
+    guides: ["native-editor.md", "components.md"],
     headers: [], // everything under gfx/ not in GFX_ELSEWHERE
   },
   {

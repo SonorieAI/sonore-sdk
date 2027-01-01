@@ -36,8 +36,9 @@ const sdk = (name, version, { installed = false } = {}) => {
     [`${inc}/only.h`]: `// Sonore SDK: this version's own.\r\nnamespace sonore {\r\nclass Only${version.replace(/\W/g, "_")} {\r\n};\r\n}\r\n`,
     ...(installed ? { "lib/cmake/SonoreSDK/SonoreSDKConfig.cmake": "" } : {
       "llms.txt": `# x\n\n## The shape of a plugin\n\nAs in ${version}.\n\n## Headers\n`,
-      "sdk/examples/saturator/plugin.cpp": '#include "../../../secret.h"\n#include "knob.h"\n// saturates\n',
+      "sdk/examples/saturator/plugin.cpp": '#include "../../../secret.h"\n#include "../shared.h"\n#include "knob.h"\n// saturates\n',
       "sdk/examples/saturator/knob.h": "// a knob\n",
+      "sdk/examples/shared.h": "// what the examples share\n",
       "secret.h": "// not part of the example\n",
     }),
   });
@@ -138,11 +139,13 @@ test("a project without an SDK is answered from the server's own, and told so", 
 
 test("an example never reads outside its folder", async () => {
   const dir = sdk("example", "7.7.0");
-  const [main, knob, secret] = await ask(
-    [["sonore_example", {}], ["sonore_example", { file: "knob.h" }], ["sonore_example", { file: "../../../secret.h" }]], { cwd: dir });
+  const [main, knob, secret, shared] = await ask(
+    [["sonore_example", {}], ["sonore_example", { file: "knob.h" }], ["sonore_example", { file: "../../../secret.h" }],
+     ["sonore_example", { file: "../shared.h" }]], { cwd: dir });
   assert.match(textOf(main), /saturates/);
   assert.match(textOf(knob), /a knob/);
   assert.equal(secret.isError, true);
   assert.doesNotMatch(textOf(secret), /not part of the example/);
+  assert.match(textOf(shared), /what the examples share/);
 });
 });

@@ -18,14 +18,14 @@
 //                       pressure or the mod wheel to cutoff, pitch, pan or
 //                       level, per voice
 #define SONORE_NUM_PARAMS 22
-// The generic editor's first groups in view and the rest a scroll away; the
-// keyboard is docked along the window's foot, so it is never below the fold
-// however far the controls scroll -- a keyboard out of sight is one a player
-// does not know is there.
-#define SONORE_UI_WIDTH 700
-#define SONORE_UI_HEIGHT 640
+// Every control in view. In a shorter window they scroll, and the keyboard
+// stays along the foot: one out of sight is one a player does not know is there.
+#define SONORE_UI_WIDTH 900
+#define SONORE_UI_HEIGHT 680
 
 #include <sonore/dsp.h>
+
+#include "../feeds.h"
 
 namespace {
 
@@ -325,6 +325,7 @@ public:
 } // namespace
 
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   sonore::VoiceManager<Voice, 8> voices;
   /** The patch's three routes, read by every voice's matrix. */
   sonore::ModRouting<kRoutes> routing;
@@ -377,6 +378,7 @@ struct SonoreDsp {
     levelArrived = false; // it lands on the control in the next block
     lastCutoff = lastRes = lastAttack = lastRelease = lastGlide = lastSpread = -1.0f;
     lastVoices = lastMode = -1;
+    feeds.prepare(spec.sampleRate);
   }
 
   void process(sonore::ProcessContext& ctx, const float* p) {
@@ -469,10 +471,17 @@ struct SonoreDsp {
       L[i] *= g;
       if (R) R[i] *= g;
     }
+    feeds.watch(ctx.midi);
+    feeds.push(io);
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const char* const kModeNames[] = {"Poly", "Mono", "Legato"};
 static const char* const kShapeNames[] = {"Sine", "Triangle", "Saw", "Square", "S&H", "Drift"};
@@ -563,5 +572,10 @@ static const sonore::PluginDescriptor kDesc = {
     // whatever the buffer size, rather than at the top of the block.
     16,
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as

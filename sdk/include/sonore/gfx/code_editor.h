@@ -3383,6 +3383,7 @@ public:
   /** The token colours, by type number, in place of the tokeniser's
    *  default; setTokeniser puts its default back. */
   void setColourScheme(const ColourScheme& scheme) {
+    ownColours_ = true;
     scheme_ = scheme;
     repaint();
   }
@@ -3397,10 +3398,13 @@ public:
   /** The colours that are not a token's: the background, plain text, the
    *  selection, the gutter and the caret. */
   void setColours(const Colours& colours) {
+    ownColours_ = true;
     colours_ = colours;
     repaint();
   }
-  /** The reference's light defaults unless set. */
+  /** What setColours() set, and the reference's light defaults until then. An
+   *  editor given neither colours nor a scheme is drawn in its look's when the
+   *  look asks for it (LookAndFeel::coloursCodeEditors), whatever this says. */
   const Colours& getColours() const { return colours_; }
 
   /** Another tokeniser, or none; the colour scheme becomes its default. */
@@ -3635,7 +3639,8 @@ public:
     const Geometry gm = geometry();
     const Font& f = font();
     const float lh = lineHeight(), cw = charWidth();
-    g.setColour(colours_.background);
+    const Colours page = drawnColours();
+    g.setColour(page.background);
     g.fillRect(localBounds());
 
     const int count = document_.getNumLines();
@@ -3644,11 +3649,11 @@ public:
     const float baseline = (lh - (ascent_ + descent_)) * 0.5f + ascent_;
 
     if (showLineNumbers_ && gm.gutter.w > 0.0f) {
-      g.setColour(colours_.lineNumberBackground);
+      g.setColour(page.lineNumberBackground);
       g.fillRect(gm.gutter);
       Graphics::ScopedState clip(g);
       g.clipTo(gm.gutter);
-      g.setColour(colours_.lineNumberText);
+      g.setColour(page.lineNumberText);
       for (int k = first; k < last && f.isValid(); ++k) {
         const std::string number = std::to_string(k + 1);
         const float w = monospaced_ ? (float) number.size() * cw : f.stringWidth(number);
@@ -3663,7 +3668,7 @@ public:
 
     if (hasSelection()) {
       const CodeDocument::Position s = getSelectionStart(), e = getSelectionEnd();
-      g.setColour(colours_.highlight);
+      g.setColour(page.highlight);
       for (int k = (std::max)(first, s.getLineNumber()); k <= (std::min)(last - 1, e.getLineNumber()); ++k) {
         const int from = k == s.getLineNumber() ? s.getIndexInLine() : 0;
         const int to = k == e.getLineNumber() ? e.getIndexInLine() : document_.getLineLength(k);
@@ -3676,17 +3681,50 @@ public:
 
     if (f.isValid()) {
       if (tokeniser_) ensureStates(last - 1);
-      for (int k = first; k < last; ++k) drawLine(g, f, gm, k, originX, lineTop(gm, k) + baseline);
+      for (int k = first; k < last; ++k) drawLine(g, f, gm, k, originX, lineTop(gm, k) + baseline, page);
     }
 
     if (hasKeyboardFocus() && !readOnly_) {
-      g.setColour(colours_.caret);
+      g.setColour(page.caret);
       const float cx = originX + (float) indexToColumn(caret_.getLineNumber(), caret_.getIndexInLine()) * cw;
       g.fillRect(Rect(cx, lineTop(gm, caret_.getLineNumber()), 2.0f, lh));
     }
   }
 
 private:
+  bool followsLook() const { return !ownColours_ && lookAndFeel().coloursCodeEditors(); }
+
+  /** The colours on screen: the editor's own, or its look's. */
+  Colours drawnColours() const {
+    if (!followsLook()) return colours_;
+    const LookAndFeel& lf = lookAndFeel();
+    Colours c;
+    c.background = lf.background().interpolatedTo(lf.panel(), 0.3f);
+    c.defaultText = lf.text().withMultipliedAlpha(0.92f);
+    c.highlight = lf.accent().withMultipliedAlpha(0.32f);
+    c.lineNumberBackground = lf.text().withMultipliedAlpha(0.04f);
+    c.lineNumberText = lf.dimText().withMultipliedAlpha(0.6f);
+    c.caret = lf.accent();
+    return c;
+  }
+
+  /** A token's colour on `page`. The tokenisers' own are made for white paper
+   *  and cannot be read on a dark page, so there they are swapped by name. */
+  Colour drawnTokenColour(int type, const Colours& page) const {
+    if (type < 0 || type >= (int) scheme_.types.size()) return page.defaultText;
+    const ColourScheme::TokenType& t = scheme_.types[(size_t) type];
+    if (!followsLook() || page.background.brightness() >= 0.5f) return t.colour;
+    static const struct {
+      const char* name;
+      uint32_t rgb;
+    } kOnDark[] = {{"Error", 0xFF5C6C},   {"Comment", 0x7F8794}, {"Keyword", 0x8AA1FF},  {"Operator", 0xB9C0D4},
+                   {"Integer", 0xFFB86B}, {"Float", 0xFFB86B},   {"String", 0x59D499},   {"Bracket", 0xA1A1AA},
+                   {"Punctuation", 0xA1A1AA}, {"Preprocessor Text", 0x56C2FF}};
+    for (const auto& dark : kOnDark)
+      if (t.name == dark.name) return Colour::fromRGB(dark.rgb);
+    return page.defaultText;
+  }
+
   enum class Action { None, Typing, Deleting, Other };
   enum class DragMode { None, Characters, Words, Lines };
 
@@ -4076,7 +4114,8 @@ private:
    * line off its grid. A control character is drawn as a box: invisible, it
    * would still take a column, and a caret stepping over nothing confuses.
    */
-  void drawLine(Graphics& g, const Font& f, const Geometry& gm, int line, float originX, float baseline) {
+  void drawLine(Graphics& g, const Font& f, const Geometry& gm, int line, float originX, float baseline,
+                const Colours& page) {
     const std::u32string& s = document_.getLineCodePoints(line);
     if (s.empty()) return;
     tokens_.clear();
@@ -4089,7 +4128,7 @@ private:
     int col = 0;
     std::string run;
     int runColumn = 0;
-    Colour runColour = colours_.defaultText;
+    Colour runColour = page.defaultText;
     auto flush = [&] {
       if (run.empty()) return;
       g.setColour(runColour);
@@ -4100,8 +4139,8 @@ private:
       if (col > lastColumn) break;
       const char32_t c = s[i];
       while (tk < tokens_.size() && (size_t) (tokens_[tk].start + tokens_[tk].length) <= i) ++tk;
-      const Colour colour = (tk < tokens_.size() && (size_t) tokens_[tk].start <= i) ? getColourForTokenType(tokens_[tk].type)
-                                                                                     : colours_.defaultText;
+      const Colour colour = (tk < tokens_.size() && (size_t) tokens_[tk].start <= i) ? drawnTokenColour(tokens_[tk].type, page)
+                                                                                     : page.defaultText;
       if (c == '\t') {
         flush();
         col += tabSize_ - col % tabSize_;
@@ -4156,6 +4195,7 @@ private:
   CodeDocument::Position caret_, anchor_;
   ColourScheme scheme_;
   Colours colours_;
+  bool ownColours_ = false; // setColours or setColourScheme was called
   ScrollBar vertical_{true};
   ScrollBar horizontal_{false};
   float scrollX_ = 0.0f, scrollY_ = 0.0f;

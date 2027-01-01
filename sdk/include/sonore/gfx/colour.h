@@ -185,10 +185,13 @@ inline PremulColour over(PremulColour src, PremulColour dst, uint8_t coverage = 
           (uint8_t) (src.b + scale(dst.b, inv)), (uint8_t) (src.a + scale(dst.a, inv))};
 }
 
-/** A few colours the default LookAndFeel is built from, so a plugin that
- *  names none of its own still looks deliberate rather than grey. */
+/** The colours the plain LookAndFeel is built from, and the ground of a window
+ *  nothing has been painted on. */
 namespace palette {
-/** 0x0D1014: the window's ground. */
+/** 0x050507: behind everything, where an editor leaves it bare. The same as
+ *  the default look's background. */
+inline Colour ground() { return Colour::fromRGB(0x050507); }
+/** 0x0D1014: an editor's ground. */
 inline Colour background() { return Colour::fromRGB(0x0D1014); }
 /** 0x131922: a control's body. */
 inline Colour panel() { return Colour::fromRGB(0x131922); }

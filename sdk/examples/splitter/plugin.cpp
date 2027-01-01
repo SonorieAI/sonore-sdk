@@ -7,11 +7,16 @@
 // aux buses takes process(ctx, params) rather than one of the simple forms,
 // and reaches the extra buses through ctx.auxOut(i).
 #define SONORE_NUM_PARAMS 3
+#define SONORE_UI_WIDTH 640
+#define SONORE_UI_HEIGHT 400
 
 #include <sonore/dsp.h>
 #include <sonore/effects.h>
 
+#include "../feeds.h"
+
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   // Two crossovers in series: the low split feeds the high split, which is
   // what keeps the three bands summing back to the input.
   sonore::LinkwitzRiley lowSplit[2], highSplit[2];
@@ -46,6 +51,7 @@ struct SonoreDsp {
     outSm.snap(1.0f);
     lastLow = lastHigh = -1.0f;
     arrived = false;
+    feeds.prepare(spec.sampleRate);
   }
 
   void process(sonore::ProcessContext& ctx, const float* p) {
@@ -119,10 +125,16 @@ struct SonoreDsp {
         if (highCh[c]) highCh[c][i] = highBand * g;
       }
     }
+    feeds.push(ctx.main); // the Low band: the other two are on buses of their own
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"low", "Low/Mid", "Hz", 40.0f, 2000.0f, 200.0f, 0},
@@ -156,5 +168,10 @@ static const sonore::PluginDescriptor kDesc = {
     kAuxOutputs,
     (int) (sizeof(kAuxOutputs) / sizeof(kAuxOutputs[0])),
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as

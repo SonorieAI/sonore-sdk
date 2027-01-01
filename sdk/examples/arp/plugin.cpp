@@ -9,10 +9,15 @@
 // the note port, the event bus, the atom sequence, the AU callback -- is the
 // wrapper's problem, per format.
 #define SONORE_NUM_PARAMS 3
+#define SONORE_UI_WIDTH 560
+#define SONORE_UI_HEIGHT 290
 
 #include <sonore/dsp.h>
 
+#include "../feeds.h"
+
 struct SonoreDsp {
+  example::Feeds feeds; // the keys the panel shows as held
   // Held notes, lowest first. 16 is past any hand.
   int held[16] = {};
   int numHeld = 0;
@@ -35,6 +40,7 @@ struct SonoreDsp {
     phase = 1.0;
     if (soundingNote >= 0) owedNoteOff = soundingNote;
     soundingNote = -1;
+    feeds.prepare(spec.sampleRate);
   }
 
   void hold(int note) {
@@ -57,6 +63,8 @@ struct SonoreDsp {
 
   void process(sonore::ProcessContext& ctx, const float* p) {
     const size_t n = ctx.getNumSamples();
+
+    feeds.watch(ctx.midi);
 
     // The audio side is silence: an arpeggiator makes no sound of its own.
     ctx.main.clear();
@@ -146,9 +154,14 @@ struct SonoreDsp {
       }
     }
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"rate", "Rate", "Hz", 0.5f, 20.0f, 8.0f, 0},
@@ -177,5 +190,10 @@ static const sonore::PluginDescriptor kDesc = {
     0,
     true, // …but it DOES emit MIDI
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds, /*showsSound=*/false));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as

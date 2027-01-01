@@ -835,9 +835,11 @@ static void testProgressWindow() {
       const PremulColour filled = shot.pixelAt((int) std::lround((at.x + bar.w * 0.25f) * s), y);
       const PremulColour empty = shot.pixelAt((int) std::lround((at.x + bar.w * 0.75f) * s), y);
       const Colour accent = LookAndFeel::defaultLookAndFeel().accent();
-      const bool accentLeft = std::abs((int) filled.r - accent.r) <= 3 &&
-                              std::abs((int) filled.g - accent.g) <= 3 &&
-                              std::abs((int) filled.b - accent.b) <= 3;
+      // Near it, not on it: the default look's fill turns from the accent
+      // towards a second blue along the bar.
+      const bool accentLeft = std::abs((int) filled.r - accent.r) <= 20 &&
+                              std::abs((int) filled.g - accent.g) <= 20 &&
+                              std::abs((int) filled.b - accent.b) <= 20;
       const bool trackRight = std::abs((int) empty.r - accent.r) > 20 ||
                               std::abs((int) empty.g - accent.g) > 20 ||
                               std::abs((int) empty.b - accent.b) > 20;

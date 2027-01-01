@@ -35,7 +35,7 @@ function scene3d(renderer) {
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x0e1013);
+  scene.background = new THREE.Color(0x050507);
   // Image-based light from a room three.js builds itself: real reflections on
   // the metal with no image file to ship. An HDRI in the folder would do the
   // same through HDRLoader, fetched by relative URL.
@@ -49,9 +49,9 @@ function scene3d(renderer) {
   // The panel, and a key light for the shadows that make a knob stand up.
   const panel = new THREE.Mesh(
     new THREE.PlaneGeometry(20, 12),
-    // Satin and dim in the room's light: a panel that mirrors the room
-    // glares, and the knobs are what should catch it.
-    new THREE.MeshStandardMaterial({ color: 0x1d2126, metalness: 0.3, roughness: 0.6, envMapIntensity: 0.35 }),
+    // Matt and nearly black, with nothing of the room in it: the knobs are
+    // what should catch the light.
+    new THREE.MeshLambertMaterial({ color: 0x0e0e14 }),
   );
   panel.receiveShadow = true;
   scene.add(panel);
@@ -63,13 +63,19 @@ function scene3d(renderer) {
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   scene.add(key);
 
-  // A knob: a turned aluminium cap on a skirt, with an engraved line.
+  // A knob: a turned black-metal cap on a skirt, with a white line.
   const capShape = [[0, 0], [0.95, 0], [0.95, 0.12], [0.86, 0.2], [0.8, 0.95], [0.74, 1.05], [0, 1.05]]
     .map(([x, y]) => new THREE.Vector2(x, y));
   const capGeo = new THREE.LatheGeometry(capShape, 96);
   capGeo.rotateX(Math.PI / 2); // the knob's axis points at the camera
-  const metal = new THREE.MeshPhysicalMaterial({ color: 0xc9ced4, metalness: 1, roughness: 0.28, clearcoat: 0.3 });
-  const ink = new THREE.MeshStandardMaterial({ color: 0x111316, roughness: 0.6 });
+  const metal = new THREE.MeshPhysicalMaterial({ color: 0x2a2a32, metalness: 1, roughness: 0.32, clearcoat: 0.3 });
+  const ink = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.6, roughness: 0.6 });
+
+  // A part of the knob's three quarters of a circle, and the turn that puts
+  // its beginning at the lower left.
+  const sweep = (part) => new THREE.TorusGeometry(1.32, 0.035, 12, 96, THREE.MathUtils.degToRad(270 * part));
+  const sweepStart = (part) => THREE.MathUtils.degToRad(225 - 270 * part);
+  const quiet = new THREE.Color(0x6e8bff), loud = new THREE.Color(0xbfe6ff);
 
   const knobs = sonore.params.map((p, i) => {
     const group = new THREE.Group();
@@ -82,18 +88,19 @@ function scene3d(renderer) {
     const line = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.6, 0.02), ink);
     line.position.set(0, 0.42, 1.06);
     turn.add(line);
-    // A ring around it that glows with the output level.
-    const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(1.32, 0.04, 16, 96),
-      new THREE.MeshStandardMaterial({ color: 0x15171a, emissive: 0xff8a3d, emissiveIntensity: 0 }),
-    );
-    group.add(ring);
+    // Around it the whole travel, barely there, and over that the value: an
+    // arc that brightens with the output level.
+    const travel = new THREE.Mesh(sweep(1), new THREE.MeshBasicMaterial({ color: 0x2a2a31, toneMapped: false }));
+    travel.rotation.z = sweepStart(1);
+    const arc = new THREE.Mesh(sweep(1), new THREE.MeshBasicMaterial({ toneMapped: false }));
+    arc.position.z = 0.01;
+    group.add(travel, arc);
     scene.add(group);
     const label = document.createElement("div");
     label.className = "label";
     labelLayer.appendChild(label);
     cap.userData.index = i;
-    return { p, i, turn, ring, cap, label, shown: "" };
+    return { p, i, turn, arc, cap, label, shown: "", at: -1 };
   });
 
   // ── Drawing on demand ────────────────────────────────────────────────────
@@ -102,14 +109,22 @@ function scene3d(renderer) {
 
   function place(k) {
     const value = sonore.get(k.i);
-    k.turn.rotation.z = THREE.MathUtils.degToRad(135 - 270 * sonore.toNormalised(k.i, value));
-    const text = `${k.p.label.toUpperCase()}<b>${sonore.format(k.i, value)}</b>`;
+    const at = sonore.toNormalised(k.i, value);
+    if (at !== k.at) {
+      k.at = at;
+      k.turn.rotation.z = THREE.MathUtils.degToRad(135 - 270 * at);
+      k.arc.visible = at > 0;
+      k.arc.geometry.dispose(); // the GPU's copy, which nothing else frees
+      k.arc.geometry = sweep(at);
+      k.arc.rotation.z = sweepStart(at);
+    }
+    const text = `${k.p.label}<b>${sonore.format(k.i, value)}</b>`;
     if (text !== k.shown) k.label.innerHTML = k.shown = text;
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    // The ring's glow eases toward the level, so it animates; nothing else does.
+    // The arc's glow eases toward the level, so it animates; nothing else does.
     const easing = Math.abs(level - glow) > 0.002;
     if (document.hidden || (!wanted && !easing) || now - last < 33) return;
     last = now;
@@ -118,8 +133,8 @@ function scene3d(renderer) {
     const box = stage.getBoundingClientRect();
     for (const k of knobs) {
       place(k);
-      k.ring.material.emissiveIntensity = 1.6 * glow;
-      // The label hangs under the ring: a point just below it, on screen.
+      k.arc.material.color.lerpColors(quiet, loud, glow);
+      // The label hangs under the arc: a point just below it, on screen.
       const at = k.turn.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, -1.6, 0)).project(camera);
       k.label.style.left = `${(at.x * 0.5 + 0.5) * box.width}px`;
       k.label.style.top = `${(-at.y * 0.5 + 0.5) * box.height}px`;

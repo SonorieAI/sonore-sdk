@@ -71,7 +71,6 @@ loads.
 #define SONORE_UI_WIDTH 360 // the window a host opens
 #define SONORE_UI_HEIGHT 240
 #include <sonore/dsp.h>
-#include <sonore/gfx/lookandfeel_versions.h>
 #include <sonore/gfx/plugin_editor.h>
 #include <sonore/gfx/preset_bar.h>
 
@@ -116,10 +115,6 @@ static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
 class TrimEditor : public gfx::AudioProcessorEditor {
 public:
   explicit TrimEditor(const gfx::EditorHost& host) : presets_(host.presets) {
-    // Set once here, inherited by every child: a scheme change is one call.
-    look_.setColourScheme(gfx::LookAndFeel_V4::getMidnightColourScheme());
-    setLookAndFeel(&look_);
-
     for (int i = 0; i < SONORE_NUM_PARAMS; ++i) {
       Knob& k = knobs_[i];
       k.name.setText(kParamTable[i].label);
@@ -168,8 +163,6 @@ private:
     gfx::Slider slider{gfx::Slider::Style::Rotary};
     std::unique_ptr<gfx::SliderAttachment> binding;
   };
-  // Declared first, destroyed last: the children draw with it.
-  gfx::LookAndFeel_V4 look_;
   gfx::PresetBar presets_;
   Knob knobs_[SONORE_NUM_PARAMS];
 };
@@ -189,6 +182,9 @@ static const sonore::PluginDescriptor kDesc = {
 
 ## Widgets
 
+[Components](components.md) shows every control with its picture and the code that
+makes it, and ends with the editor of a whole synthesiser.
+
 `gfx/widgets.h` has the basics: `sonore::gfx::Slider` (rotary, linear and bar
 styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
 `sonore::gfx::ComboBox`. The other headers under `gfx/` add:
@@ -201,6 +197,7 @@ styles), `sonore::gfx::Button`, `sonore::gfx::Label` and
   modulation wheel's too),
 - images: PNG, JPEG, GIF, and SVG through `sonore::gfx::Drawable`,
 - layout helpers: `sonore::gfx::FlexBox` and `sonore::gfx::Grid`,
+- a level meter, `sonore::gfx::LevelMeter` in `gfx/level_meter.h`,
 - audio displays in `gfx/audio_display.h`: `sonore::gfx::AudioVisualiser` (a
   scope), `sonore::gfx::WaveformView` (a recording with a playhead) and
   `sonore::gfx::SpectrumView` (an analyzer).
@@ -211,6 +208,55 @@ Each header's comment says what it is for, and the
 A `ComboBox` opens its list through the editor: set
 `box.onOpenMenu = [this](gfx::ComboBox& b) { openComboMenu(b); };`, and the
 window drops it down as a real menu.
+
+## Choosing a look
+
+Every control is drawn by a `LookAndFeel`, and everything inside a component
+inherits the one set on it. Until you set one, that is `LookAndFeel_Sonore`, the
+look of the controls on sonore.dev, in its dark scheme. For the light one:
+
+```cpp
+// In the editor: a member, declared before the controls that use it.
+gfx::LookAndFeel_Sonore look_{gfx::LookAndFeel_Sonore::Light};
+
+// In its constructor:
+setLookAndFeel(&look_);
+```
+
+`look_.setScheme(...)` switches it while the editor is open; repaint the editor
+after. Paint the editor's ground with `lookAndFeel().background()` and it
+follows.
+
+For your own colour, subclass it and override `accent()` and `glow()`. For your
+own knob, override `drawRotarySlider`. The same goes for every other control.
+`LookAndFeel_V1` to `LookAndFeel_V4` are four classic looks, and a plain
+`LookAndFeel` is the one 1.0 had.
+
+## Showing the level
+
+`LevelMeter` draws one bar per channel from the peaks a `sonore::LevelFeed`
+carries out of `process()`:
+
+```cpp
+// In SonoreDsp: a member, and the end of process() feeds it.
+sonore::LevelFeed level;
+// ...
+const float* ch[2] = {io.getChannelPointer(0),
+                      io.getNumChannels() > 1 ? io.getChannelPointer(1) : nullptr};
+level.push(ch, 2, (uint32_t) io.getNumSamples());
+
+// In the editor: gfx::LevelMeter meter_; then, in the constructor:
+meter_.setFeed(&dsp.level);
+addChild(&meter_);
+
+// And in editorTick(double now):
+meter_.update(now - last_);  // double last_ = 0.0; is a member
+last_ = now;
+```
+
+A bar rises at once and falls 24 dB a second (`setFallRate`), its highest level
+stays marked (`setPeakHold`), and a channel that reached full scale keeps its
+clip light on until the meter is clicked. Each meter needs a feed of its own.
 
 ## Showing the spectrum
 
@@ -379,12 +425,14 @@ context ends with it, and an embedded window is handed back.
 ## LookAndFeel
 
 Appearance lives in a `sonore::gfx::LookAndFeel`, separately from behaviour.
-`setLookAndFeel()` on a widget applies to it and everything inside it.
-`sonore::gfx::LookAndFeel_V4` draws from nine colours, with four built-in
-schemes: `getDarkColourScheme()`, `getMidnightColourScheme()`,
-`getGreyColourScheme()` and `getLightColourScheme()`. For a look of your own,
-derive from `LookAndFeel` and override the `draw...` methods you want, such as
+`setLookAndFeel()` on a widget applies to it and everything inside it. For a look
+of your own, derive from `sonore::gfx::LookAndFeel_Sonore`, or from `LookAndFeel`
+to start from less, and override the `draw...` methods you want, such as
 `drawRotarySlider`, `drawButton` and `drawLinearSlider`.
+
+Of the classic looks, `sonore::gfx::LookAndFeel_V4` draws from nine colours, with
+four built-in schemes: `getDarkColourScheme()`, `getMidnightColourScheme()`,
+`getGreyColourScheme()` and `getLightColourScheme()`.
 
 ## The preset bar
 

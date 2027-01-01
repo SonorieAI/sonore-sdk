@@ -194,8 +194,8 @@ const RULES = [
 
   ["A meter or an analyzer shows what the plugin measured.",
    "A web page reads `onLevel`, `onVU`, `onGR` and `onSpectrum` from the " +
-   "bridge; a native editor reads an `AudioScopeBuffer` or a `SpectrumFeed` " +
-   "that `process()` fills. Gain reduction comes from the DSP declaring " +
+   "bridge; a native editor reads a `LevelFeed`, an `AudioScopeBuffer` or a " +
+   "`SpectrumFeed` that `process()` fills. Gain reduction comes from the DSP declaring " +
    "`float gainReduction() const`, in positive dB. A display animated with " +
    "random numbers looks alive and tells the user nothing."],
 

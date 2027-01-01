@@ -17,6 +17,8 @@
 // Both are declared here, and both are checked by the host tests against the
 // numbers this plugin actually produces.
 #define SONORE_NUM_PARAMS 4
+#define SONORE_UI_WIDTH 640
+#define SONORE_UI_HEIGHT 400
 
 #include <atomic>
 #include <string>
@@ -29,6 +31,8 @@
 #include <sonore/state_bag.h>
 #include <sonore/waveform.h>
 
+#include "../feeds.h"
+
 // 512-sample partitions, 192 of them: half a second of impulse at 192 kHz, and
 // two seconds at 48. There were 48 of them, which was half a second at 48 kHz
 // only: at 96 the end of the room was missing, and at 192 most of it was. Those
@@ -37,6 +41,7 @@
 using RoomConvolver = sonore::Convolver<512, 192>;
 
 struct SonoreDsp {
+  example::Feeds feeds; // what the panel shows
   /** The two convolvers, as ONE object the audio thread can be handed whole.
    *
    *  A state load is [main-thread] and may come while process() runs -- CLAP
@@ -128,6 +133,7 @@ struct SonoreDsp {
     outSm.setup((float) spec.sampleRate, 12.0f);
     preDelaySm.setup((float) spec.sampleRate, 60.0f);
     sendSm.setup((float) spec.sampleRate, 20.0f);
+    feeds.prepare(spec.sampleRate);
     snapControls = true;
     mixer.setSampleRate((float) spec.sampleRate);
     mixer.setWetLatency((int) RoomConvolver::latency());
@@ -337,7 +343,11 @@ struct SonoreDsp {
       L[i] = mixer.process(0, dryL, wetL * send) * gain;
       R[i] = mixer.process(1, dryR, wetR * send) * gain;
     }
+    feeds.push(io);
   }
+
+  // The panel: defined below, once the descriptor exists.
+  std::unique_ptr<sonore::gfx::AudioProcessorEditor> createEditor(const sonore::gfx::EditorHost& host);
 };
 
 // A test may want the DSP WITHOUT the wrappers -- tests/reverb_stress_test.cpp
@@ -346,6 +356,8 @@ struct SonoreDsp {
 #if !defined(SONORE_EXAMPLE_DSP_ONLY)
 
 #include <sonore/plugin.h>
+
+#include "../panel.h"
 
 static const sonore::ParamInfo kParamTable[SONORE_NUM_PARAMS] = {
     {"predelay", "Pre-delay", "ms", 0.0f, 200.0f, 12.0f, 0, "Space"},
@@ -368,6 +380,11 @@ static const sonore::PluginDescriptor kDesc = {
     0,
     "reverb",
 };
+
+inline std::unique_ptr<sonore::gfx::AudioProcessorEditor> SonoreDsp::createEditor(
+    const sonore::gfx::EditorHost& host) {
+  return std::unique_ptr<sonore::gfx::AudioProcessorEditor>(new example::Panel(kDesc, host, &feeds));
+}
 
 #include <sonore/formats.h> // CLAP, and every format this target is built as
 

@@ -212,7 +212,7 @@ public:
     lf.drawLabel(g, Rect(panel.x + kPad, panel.y + kPad, panel.w - kPad * 2.0f, kLine), title_, font(),
                  Justify::Left, stateFor(false));
     if (!message_.empty()) {
-      g.setColour(Colour::fromRGB(0xff6b6b));
+      g.setColour(Colour::fromRGB(lf.background().brightness() < 0.5f ? 0xff6b6b : 0xc4283c));
       font().drawIn(g, message_,
                     Rect(panel.x + kPad, field_.bounds().bottom() + kPad * 0.25f, panel.w - kPad * 2.0f, kLine),
                     Justify::Left);
@@ -722,7 +722,8 @@ public:
 
   void paint(Graphics& g) override {
     LookAndFeel& lf = lookAndFeel();
-    g.setColour(lf.panel().darkened(0.15f));
+    // A step back from the editor; the same step on a light panel is a grey band.
+    g.setColour(lf.panel().darkened(lf.panel().brightness() < 0.5f ? 0.15f : 0.03f));
     g.fillRect(localBounds());
     g.setColour(lf.outline());
     g.drawLine(0.0f, localBounds().h - 0.5f, localBounds().w, localBounds().h - 0.5f, 1.0f);
