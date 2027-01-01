@@ -36,6 +36,17 @@ structural rather than component-level, the header must say so plainly (see
 paperwork: it is what stops the library from growing capabilities nobody can
 discover.
 
+## Where things are
+
+```
+sdk/        the framework: headers, CMake helpers, docs, examples, tests, third-party headers
+scripts/    the checks below, and the generators of llms.txt, the skill and the API reference
+skills/     the skill for coding agents, generated
+.github/    CI, on every platform
+```
+
+Run every command from the root of the repository.
+
 ## The gate
 
 ```
@@ -57,7 +68,17 @@ npm run verify:unclaimed    # no public type is undocumented
 npm run verify:headers      # header hygiene (windows.h, include rules)
 npm run verify:namespaces   # no duplicate free functions across headers
 npm run verify:rt           # real-time-safety rules on audio-thread entry points
+npm run verify:parity       # every audited reference class carries a decision
+npm run verify:llms         # llms.txt, llms-full.txt and the skill match the headers
+npm run verify:mcp          # the MCP server finds every public type, and answers as MCP says
 ```
+
+`npm run llms` writes the files `verify:llms` checks: run it after changing a header, a guide or
+the README of a generated project.
+
+The industry validators, `clap-validator` and `pluginval`, are downloads that are not committed.
+On Windows, put `clap-validator.exe` and `pluginval.exe` into `sdk/tools/` and `verify:sdk` uses
+them; without them it says that it skips those steps. CI fetches both for its Linux and Windows jobs.
 
 And the slow one, for a change that touches a wrapper, a parser, or anything
 two threads share:

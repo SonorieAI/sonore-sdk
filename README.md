@@ -1,101 +1,140 @@
-# Sonore SDK
+![Sonore SDK](.github/images/banner.jpg)
 
-A header-only C++17 audio plugin framework. One plugin source file builds a
-`.clap`, a `.vst3`, an AUv2 `.component`, an `.lv2` bundle and a standalone
-application, with a software-rasterised native UI, and an `.aaxplugin` for Pro
-Tools when the build is given Avid's AAX SDK. No framework runtime, no
-framework licence.
+Sonore SDK is an open-source, header-only C++17 framework for audio plugins and
+the applications around them. One source file builds CLAP, VST3, Audio Unit,
+AUv3, LV2 and AAX plugins and a standalone application, on Windows, macOS,
+Linux, iOS and Android. It has its own DSP library, native user interface
+toolkit and plugin host, and it is free to use in commercial and closed-source
+products under the [Apache License 2.0](LICENSE).
 
-**The framework itself lives in [`sdk/`](sdk/), and so does
-[its real README](sdk/README.md)**: what's in it, how to write a plugin, how
-everything is verified. This file only explains the repository around it.
+[Website](https://sonore.dev) ·
+[Documentation](https://sonore.dev/docs/) ·
+[Releases](https://github.com/SonorieAI/sonore-sdk/releases) ·
+[Changelog](sdk/CHANGELOG.md) ·
+[Discord](https://discord.gg/4bvsn8r8CG)
 
-## Layout
+## Features
+
+- **Plugin formats**: CLAP, VST3, AU, AUv3, LV2 and AAX from one source, with
+  parameters, state, presets, sidechains, latency and MIDI handled the same way
+  in each.
+- **DSP**: filters, dynamics, equalisers, reverbs, delays, distortion, analogue
+  circuit models, oversampling, convolution, FFT, metering, synthesis and
+  sampling.
+- **User interface**: native widgets with look-and-feel themes, text shaping and
+  accessibility, or a web page as the plugin's editor.
+- **MIDI**: MPE, per-note expression, MIDI 2.0 and MIDI files.
+- **Applications**: audio and MIDI devices, plugin hosting, audio graphs, audio
+  files and networking.
+- **Coding agents**: a plugin for Claude Code and Codex that lets them look the
+  API up instead of guessing it.
+
+<p align="center">
+  <img src=".github/images/showcase.png" width="700" alt="The showcase example's native editor"><br>
+  <em>The <a href="sdk/examples/showcase">showcase example</a>, drawn with the SDK's own widgets.</em>
+</p>
+
+## Getting Started
+
+The [main](https://github.com/SonorieAI/sonore-sdk/tree/main) branch is always
+the newest stable release. New work lands on
+[develop](https://github.com/SonorieAI/sonore-sdk/tree/develop) and reaches
+`main` in [tagged releases](https://github.com/SonorieAI/sonore-sdk/releases).
+
+Clone the repository, and run the commands below from its root folder:
 
 ```
-sdk/        the framework: headers, examples, tests, vendored third-party
-scripts/    the verification instruments (run from the repo root, see below)
-.github/    three-platform CI
+git clone https://github.com/SonorieAI/sonore-sdk
+cd sonore-sdk
 ```
 
-The `sdk/` prefix is kept rather than hoisted to the root: the framework sits
-beside the verification instruments in `scripts/`, and every script and
-workflow refers to paths under `sdk/`.
-
-## Verifying
+### Create a plugin
 
 ```
-npm run verify:sdk        # the whole gate: build, DSP measurements, host tests,
-                          # validators, wasm round-trip, Linux leg under WSL
-npm run verify:sanitize   # slow, opt-in: every wrapper, the suites and the parser
-                          # fuzzer under ASan+UBSan, the sampler handover under TSan
-npm run verify:features   # every capability the feature map claims still exists
-npm run verify:unclaimed  # every public type in the headers appears in the map
-npm run verify:parity     # every audited reference class carries a decision
-npm run verify:reaper     # every example, CLAP, VST3 and LV2, inside REAPER (if installed):
-                          # scan, renders against our own host, automation, a saved
-                          # session reopened, latency, editors
-npm run verify:clang      # Windows: clang's front end over every translation unit, with
-                          # only Visual Studio installed -- errors and header warnings fail
-npm run verify:llms       # llms.txt and llms-full.txt still match the headers
+cmake -DNAME="My Filter" -DVENDOR="My Company" -P sdk/cmake/sonore_new_plugin.cmake
+cmake -S MyFilter -B MyFilter/build
+cmake --build MyFilter/build --config Release
+ctest --test-dir MyFilter/build -C Release
 ```
 
-The three map checks are how "as many features as the frameworks people know"
-stays a measured claim instead of a remembered one;
-`scripts/reference-index.mjs` explains the method and
-names its own blind spots.
+This writes a complete project to `MyFilter/`, builds it in every format your
+system has and runs its self-checks. Add `-DTYPE=instrument` to the first
+command to start from a synthesiser. The
+[getting started guide](sdk/docs/guides/getting-started.md) goes through
+the plugin's code and how to load it into a DAW.
 
-The industry validators (`clap-validator`, `pluginval`) are fetched binaries,
-not committed. On Windows, drop `clap-validator.exe` and `pluginval.exe` into
-`sdk/tools/` and the gate uses them; without them it skips those legs loudly
-rather than silently. On Linux and macOS the gate does not run them; CI fetches
-both for its Linux and Windows jobs.
+### Add the SDK to a CMake project
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(sonore_sdk_source
+  GIT_REPOSITORY https://github.com/SonorieAI/sonore-sdk.git
+  GIT_TAG        v1.0.0 # or any newer release
+  GIT_SHALLOW    TRUE
+  SOURCE_SUBDIR  sdk)
+FetchContent_MakeAvailable(sonore_sdk_source)
+
+sonore_add_plugin(MyPlugin SOURCES plugin.cpp
+  CLAP MyPlugin  VST3 MyPluginVST3  LV2 MyPluginLV2
+  BUNDLE_ID com.mycompany.myplugin  VERSION 1.0.0)
+```
+
+`add_subdirectory(sdk)` and `find_package(SonoreSDK)` work too. The CMake
+functions and their options are described in the
+[SDK reference](sdk/README.md#building).
+
+### Build the examples
+
+```
+cmake -S sdk -B sdk/build
+cmake --build sdk/build --config Release --target SonoreShowcaseApp
+```
+
+`SonoreShowcaseApp` runs the showcase without a DAW. Leave `--target` out to
+build every example, in every format.
+
+| Example | What it shows |
+| --- | --- |
+| [showcase](sdk/examples/showcase) | a waveshaper with a native editor, menus and presets |
+| [saturator](sdk/examples/saturator) | an effect with a web page as its editor |
+| [three](sdk/examples/three) | an editor that is a three.js scene |
+| [synth](sdk/examples/synth), [sampler](sdk/examples/sampler) | instruments |
+| [arp](sdk/examples/arp) | MIDI output |
+| [ducker](sdk/examples/ducker), [splitter](sdk/examples/splitter) | a sidechain input, and auxiliary outputs |
+| [reverb](sdk/examples/reverb), [trim](sdk/examples/trim) | convolution, and flexible channel layouts |
+| [player](sdk/examples/player) | a desktop application rather than a plugin |
+
+## Documentation
+
+Guides and the API reference are at [sonore.dev/docs](https://sonore.dev/docs/),
+where each minor version keeps its own. The same guides are in this repository:
+
+- [Getting started](sdk/docs/guides/getting-started.md)
+- [Parameters and state](sdk/docs/guides/parameters-and-state.md) and
+  [presets](sdk/docs/guides/presets.md)
+- [The native editor](sdk/docs/guides/native-editor.md) and
+  [the web editor](sdk/docs/guides/web-editor.md)
+- [MIDI and MPE](sdk/docs/guides/midi-and-mpe.md)
+- [Hosting plugins](sdk/docs/guides/hosting.md)
+- [Testing your plugin](sdk/docs/guides/testing.md)
+- [Platforms and formats](sdk/docs/guides/platforms-and-formats.md)
+- [Coding agents](sdk/docs/guides/coding-agents.md)
+- [Versions and compatibility](sdk/docs/guides/versions.md)
+
+The [SDK reference](sdk/README.md) covers every part of the framework in depth,
+and the headers in [`sdk/include/sonore`](sdk/include/sonore) document each class
+where it is declared.
+
+The SDK follows [Semantic Versioning](https://semver.org). Within 1.x, code that
+builds keeps building and saved sessions keep loading. The
+[changelog](sdk/CHANGELOG.md) lists what changed in each release.
 
 ## Writing plugins with a coding agent
 
-Three things in this repository exist for language models rather than for people,
-because the way an unfamiliar C++ library usually fails an agent is not refusal,
-it is invention: a class name that sounds like it should exist, a real class
-given a method from a different library, and code that reads perfectly and does
-not compile.
-
-**[llms.txt](llms.txt)** is the map, in the [llmstxt.org](https://llmstxt.org)
-convention: what this is, the shape of a plugin, the rules that cannot be
-guessed from the API, and one line per header.
-**[llms-full.txt](llms-full.txt)** adds every class and struct in every header,
-which is the part that settles whether a class exists. Both are generated from
-the headers by `scripts/llms-txt.mjs`, so they cannot describe an API the code
-does not have, and `npm run verify:llms` fails if they have drifted.
-
-**An MCP server** lets an agent ask instead of guess. It has no dependencies, is
-plain JSON-RPC over stdio, speaks both MCP 2026-07-28 and the legacy
-`initialize` protocol, and every tool only reads.
-
-| Tool | What it answers |
-| --- | --- |
-| `sonore_search` | Does this class, function, alias or concept exist here, and where. Words match in any order ("ladder filter" finds `LadderFilter`). An empty result is a real answer. |
-| `sonore_declaration` | The actual declaration of a class, function, alias or enum, with the comment explaining why it exists. |
-| `sonore_header` | What one header is for, its public types, and the include line. |
-| `sonore_headers` | Every header with a one-line purpose. |
-| `sonore_example` | A complete working plugin, one file per call, then the local headers it includes by name: effect, instrument, sidechain, aux outputs, MIDI output, sampler, flexible channels, reverb, native editor, or the player app. |
-| `sonore_rules` | The shape of a plugin, which `process` signature takes what, latency reporting, and what is forbidden on the audio thread. |
-
-"An empty result is a real answer" holds only if search never misses a name the
-headers have, so `npm run verify:mcp` checks it: every public type reads back
-through `sonore_declaration`, every name the rules of a plugin use is found by
-`sonore_search`, and both protocol eras answer as the spec says.
-
-**[A skill](skills/sonore-sdk/SKILL.md)** puts the same map in the agent's own
-context, in the [Agent Skills](https://agentskills.io) format that Claude Code,
-Codex, Cursor and Antigravity read, with the part a map does not have: look a
-name up before writing it, start from a generated project, and do not call a
-plugin done until the validators have run. The same script generates it, so it
-cannot drift either.
-
-### Installing both for your agent
-
-Claude Code and Codex take both as one plugin, which brings its own copy of the
-SDK and moves to each new release. The server needs [Node.js](https://nodejs.org).
+Coding agents tend to invent names in a library they do not know. The SDK comes
+with a plugin that gives them its rules and a local, read-only server to look up
+every class, declaration and example. It answers from the version of the SDK
+your project uses, and needs [Node.js](https://nodejs.org).
 
 **Claude Code**
 
@@ -104,11 +143,6 @@ claude plugin marketplace add SonorieAI/sonore-sdk
 claude plugin install sonore-sdk@sonorie
 ```
 
-Claude Code updates a marketplace by itself only when told to: in a session, run
-`/plugin`, open **Marketplaces**, choose `sonorie` and turn auto-update on. By
-hand it is `claude plugin marketplace update sonorie`, then
-`claude plugin update sonore-sdk@sonorie`.
-
 **Codex**
 
 ```
@@ -116,96 +150,74 @@ codex plugin marketplace add SonorieAI/sonore-sdk
 codex plugin add sonore-sdk@sonorie
 ```
 
-Codex looks for a new release when it starts. By hand it is
-`codex plugin marketplace upgrade sonorie`.
+The [coding agents guide](sdk/docs/guides/coding-agents.md) covers updates,
+Cursor, Antigravity and other agents. [`llms.txt`](llms.txt) and
+[`llms-full.txt`](llms-full.txt) index the whole API for any other tool.
 
-Installed them one by one before there was a plugin? Remove those, or the agent
-has everything twice: `npx skills remove sonore-sdk -g`, and
-`claude mcp remove --scope user sonore-sdk` or `codex mcp remove sonore-sdk`.
+## System Requirements
 
-**Cursor** and **Antigravity**: the skill with `-a cursor` or `-a antigravity`,
+#### Building
 
-```
-npx skills add SonorieAI/sonore-sdk --skill sonore-sdk -a cursor -g
-```
+- **CMake** 3.21 or newer
+- **Windows**: Visual Studio 2022 or newer, with MSVC or clang-cl
+- **macOS and iOS**: Xcode
+- **Linux**: GCC with C++17 support
+- **Android**: the Android SDK and NDK, and a JDK
 
-and the server from a clone of the SDK, in `~/.cursor/mcp.json` (Cursor) or
-`~/.gemini/config/mcp_config.json` (Antigravity), with its full path; JSON does
-not expand `$HOME`. Any other MCP client takes the same:
+#### Deployment targets
 
-```json
-{
-  "mcpServers": {
-    "sonore-sdk": {
-      "command": "node",
-      "args": ["/path/to/sonore-sdk/scripts/mcp-server.mjs"]
-    }
-  }
-}
-```
+- **macOS**: macOS 11 or later, on Apple silicon and Intel
+- **Windows**: 64-bit Windows
+- **Linux**: the distribution the plugin is built on, or a newer one
+- **iOS and iPadOS**: 15 or later
+- **Android**: Android 9 (API 28) or later
 
-These two are updated by hand: `npx skills update sonore-sdk -g`, and `git pull`
-in the clone. Without the `skills` CLI, copy `skills/sonore-sdk` into
-`~/.agents/skills/` (Cursor) or `~/.gemini/config/skills/` (Antigravity).
+#### Tested with
 
-**The version it describes** is your project's. The server looks for the SDK your
-project builds with, in its CMake cache, its `CMakeLists.txt` and its folders,
-and answers from that copy, so a plugin newer than your project does not
-recommend a class your project lacks. Where it finds none it answers from its
-own. Every answer ends with the version and the folder it came from.
+Every change is built and tested on Windows, Linux, macOS, an iOS simulator and
+an Android emulator, and checked with clap-validator, pluginval and Apple's
+`auval`. The example plugins have also been run in:
 
-## Status
+- **Logic Pro 11** on macOS, as Audio Units
+- **REAPER 7** on macOS, as Audio Units, VST3, CLAP and LV2
+- **FL Studio 2025** on Windows, as VST3 and CLAP
 
-Windows and Linux are built and tested continuously: unit tests and our own
-host tests, with clap-validator and pluginval (strictness 5, advisory) run on
-CI over the saturator and the synth. macOS is built and tested by CI too: the same
-unit and host tests, plus Apple's `auval` over the nine example Audio Units
-with zero warnings. The same suite also passes on a
-real Mac, an Intel MacBook on macOS 15 (since 2026-12): CoreAudio on its own
-output device, CoreMIDI through virtual ports, plugins hosted as Audio Units,
-and the Cocoa, WKWebView, OpenGL and Metal windows.
+## AAX Plugins
 
-The example plugins have also been tested inside three DAWs (2026-12), with
-their editors open:
+AAX plugins for Pro Tools are built with Avid's AAX SDK, which Avid gives to
+[registered developers](https://developer.avid.com/aax/) and this repository does
+not include. Point the build at your copy with `-DSONORE_AAX_SDK_ROOT=<folder>`.
 
-- **Logic Pro 11** (macOS): Audio Units
-- **REAPER 7** (macOS): Audio Units, VST3, CLAP and LV2
-- **FL Studio 2025** (Windows): VST3 and CLAP
+Pro Tools Developer, available from your Avid account, loads unsigned plugins for
+testing. Retail versions of Pro Tools load only plugins that Avid has approved
+and that are signed with PACE's tools. To request them, write to
+[audiosdk@avid.com](mailto:audiosdk@avid.com). See
+[AAX, for Pro Tools](sdk/docs/guides/platforms-and-formats.md#aax-for-pro-tools)
+for the details.
 
-## Getting help
+## Support
 
-**[Discord](https://discord.gg/4bvsn8r8CG)**: questions about writing a
-plugin, a wrapper that behaves oddly in some host, or a measurement that
-disagrees with yours. That last one is the most useful thing you can bring:
-every claim in this repository is meant to be reproducible, so a number that
-does not reproduce is a bug report.
+- **Questions**: ask on [Discord](https://discord.gg/4bvsn8r8CG).
+- **Bugs and feature requests**: open an
+  [issue](https://github.com/SonorieAI/sonore-sdk/issues).
+- **Security**: report vulnerabilities privately, as described in
+  [`SECURITY.md`](SECURITY.md).
 
-Bugs and feature requests belong in the issue tracker, where they can be
-found again. Security reports go through [`SECURITY.md`](SECURITY.md).
+## Contributing
 
-## Licence
+Contributions are welcome. Please read the
+[contribution guidelines](CONTRIBUTING.md) first. Pull requests go to `develop`.
 
-Apache License 2.0 (see [`LICENSE`](LICENSE)). Use it in closed-source and
-commercial products; the patent grant and its termination clause come with it.
+## Licensing
 
-Two files are worth reading before you ship something built with this:
+Sonore SDK is licensed under the [Apache License 2.0](LICENSE). You can use it in
+open-source, commercial and closed-source products, without fees or royalties.
 
-- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md): the vendored headers
-  (CLAP, LV2, VST3 C API, minimp3, stb_vorbis) and their licences, the notices
-  of HarfBuzz, Unicode and Microsoft that the native editor's text needs, plus the
-  format obligations no software licence can grant you: AAX requires Avid's
-  approval and a PACE signature on every build, Steinberg's terms govern the
-  VST name and logo, and VST2 is deliberately impossible.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md): the two rules this repository is
-  strict about (every claim is measured; every public type is in the feature
-  map), and the DCO sign-off contributions use.
+Third-party components and their licences are listed in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), together with the notices a
+plugin has to include and what each plugin format's owner asks of you.
 
-Security reports go through [`SECURITY.md`](SECURITY.md), not the issue
-tracker.
-
-The Sonore SDK is built and maintained as the plugin framework behind
-[Sonorie](https://sonorie.com). "Sonore" and "Sonorie" are names, not part of
-the licence grant: build what you like with it, just don't call your fork the
-official one.
-
-Licensing or naming questions: **legal@sonorie.com**.
+Sonore SDK is developed by [Sonorie](https://sonorie.com). The names "Sonore" and
+"Sonorie" are not part of the licence, so please give a fork a name of its own.
+For licensing and naming questions, write to
+[legal@sonorie.com](mailto:legal@sonorie.com).
